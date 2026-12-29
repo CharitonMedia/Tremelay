@@ -18,7 +18,7 @@ import (
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 )
 
-const sshAgentUsage = "usage: tremelay ssh-agent --token-file PATH [--socket /absolute/path]"
+const sshAgentUsage = "usage: tremelay ssh-agent --token-file PATH [--socket /absolute/path] [--daemon-socket /absolute/path] [--broker-uid UID]"
 
 var (
 	errSSHAgentForeignPeer = errors.New("ssh-agent connection refused")
@@ -30,6 +30,8 @@ func cmdSSHAgent(args []string, getenv func(string) string, stdout, stderr io.Wr
 	fs.SetOutput(io.Discard) // Never reflect flag values or token bytes.
 	tokenFile := fs.String("token-file", "", "this agent's token file")
 	socket := fs.String("socket", "", "absolute path for the agent socket")
+	daemonSocket := fs.String("daemon-socket", "", "absolute path to the daemon socket")
+	brokerUID := fs.String("broker-uid", "", "expected isolated broker OS UID (Linux only)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *tokenFile == "" ||
 		(*socket != "" && !filepath.IsAbs(*socket)) {
 		fmt.Fprintln(stderr, sshAgentUsage)
@@ -37,18 +39,26 @@ func cmdSSHAgent(args []string, getenv func(string) string, stdout, stderr io.Wr
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveSSHAgentSocket(ctx, getenv, *tokenFile, *socket, stdout, stderr)
+	target := daemonTarget{socket: *daemonSocket, brokerUID: *brokerUID}
+	return serveSSHAgentSocketTarget(ctx, getenv, *tokenFile, *socket, target, stdout, stderr)
 }
 
-// serveSSHAgentSocket publishes an ssh-agent endpoint for one agent token.
+func serveSSHAgentSocket(ctx context.Context, getenv func(string) string, tokenFile, socket string, stdout, stderr io.Writer) int {
+	return serveSSHAgentSocketTarget(ctx, getenv, tokenFile, socket, daemonTarget{}, stdout, stderr)
+}
+
+// serveSSHAgentSocketTarget publishes an ssh-agent endpoint for one agent token.
 // This process holds no vault state: every frame is answered by the daemon,
 // which owns the unlocked session, the grants and the private key. The
 // endpoint's custody is the daemon's: a 0700 directory and a 0600 socket this
 // uid owns, plus a kernel peer-uid check on every connection.
-func serveSSHAgentSocket(ctx context.Context, getenv func(string) string, tokenFile, socket string, stdout, stderr io.Writer) int {
+func serveSSHAgentSocketTarget(ctx context.Context, getenv func(string) string, tokenFile, socket string, target daemonTarget, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
+	}
+	if err := validateDaemonTarget(getenv, target); err != nil {
+		return fail(daemonDialDiagnostic(err))
 	}
 	token, err := readAgentToken(tokenFile)
 	if err != nil {
@@ -56,11 +66,11 @@ func serveSSHAgentSocket(ctx context.Context, getenv func(string) string, tokenF
 	}
 	defer vault.Wipe(token)
 	if socket == "" {
-		socket = sshAgentDefaultSocket(getenv)
+		socket = sshAgentDefaultSocketFor(getenv, target)
 	}
 	// Refuse now rather than at the first git push: without an unlocked
 	// daemon this socket can never sign anything.
-	probe, err := daemonDial(getenv)
+	probe, err := daemonDialTarget(getenv, target)
 	if err != nil {
 		return fail(daemonDialDiagnostic(err))
 	}
@@ -88,7 +98,7 @@ func serveSSHAgentSocket(ctx context.Context, getenv func(string) string, tokenF
 			// session, so shutdown closes it rather than waiting for it.
 			release := context.AfterFunc(ctx, func() { conn.Close() })
 			defer release()
-			if err := relaySSHAgent(getenv, conn, token); err != nil && ctx.Err() == nil {
+			if err := relaySSHAgent(getenv, target, conn, token); err != nil && ctx.Err() == nil {
 				fmt.Fprintln(stderr, err.Error())
 			}
 		}()
@@ -105,11 +115,11 @@ func serveSSHAgentSocket(ctx context.Context, getenv func(string) string, tokenF
 // relaySSHAgent gives one SSH client its own authenticated daemon connection,
 // so each client gets a fresh conversation with no state from another. The
 // protocol bytes are copied, never inspected, rewritten, or logged.
-func relaySSHAgent(getenv func(string) string, conn net.Conn, token []byte) error {
+func relaySSHAgent(getenv func(string) string, target daemonTarget, conn net.Conn, token []byte) error {
 	if !daemonPeerAllowed(conn) {
 		return errSSHAgentForeignPeer // A foreign peer gets no answer and no bytes.
 	}
-	up, err := daemonDial(getenv)
+	up, err := daemonDialTarget(getenv, target)
 	if err != nil {
 		return errDaemonReach
 	}

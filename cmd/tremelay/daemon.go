@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--idle-timeout 1h] [--alert-command /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--idle-timeout 1h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -95,7 +95,11 @@ func daemonDialDiagnostic(err error) string {
 		return ""
 	}
 	var tooLong *daemonSocketTooLongError
-	if errors.As(err, &tooLong) || errors.Is(err, errDaemonSocketRelative) {
+	if errors.As(err, &tooLong) ||
+		errors.Is(err, errDaemonSocketRelative) ||
+		errors.Is(err, errIsolatedUnsupported) ||
+		errors.Is(err, errIsolatedBrokerUID) ||
+		errors.Is(err, errIsolatedSocketRequired) {
 		return err.Error()
 	}
 	return errDaemonReach.Error()
@@ -107,8 +111,25 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	path := fs.String("vault", "", "vault file")
 	idle := fs.Duration("idle-timeout", time.Hour, "lock and exit after this much idle time")
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
+	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
+	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
 		*idle < minIdleTimeout || *idle > maxIdleTimeout {
+		fmt.Fprintln(stderr, daemonUsage)
+		return 2
+	}
+	switch *mode {
+	case daemonModeDesktop:
+		if *isolatedCfg != "" {
+			fmt.Fprintln(stderr, daemonUsage)
+			return 2
+		}
+	case daemonModeIsolated:
+		if *isolatedCfg == "" {
+			fmt.Fprintln(stderr, daemonUsage)
+			return 2
+		}
+	default:
 		fmt.Fprintln(stderr, daemonUsage)
 		return 2
 	}
@@ -122,6 +143,9 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stopPipe()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *mode == daemonModeIsolated {
+		return serveIsolatedDaemon(ctx, *path, *idle, *alert, *isolatedCfg, getenv, stdin, stdout, stderr)
+	}
 	return serveDaemon(ctx, *path, *idle, *alert, getenv, stdin, stdout, stderr)
 }
 
@@ -242,13 +266,17 @@ type daemon struct {
 // accept serves until shutdown. An endpoint that stays dead locks the daemon:
 // an unlocked vault nobody can reach could not be locked either.
 func (d *daemon) accept(listener net.Listener) {
+	d.acceptWith(listener, d.handle)
+}
+
+func (d *daemon) acceptWith(listener net.Listener, handler func(net.Conn)) {
 	err := acceptLoop(d.ctx, listener, acceptRetryLimit, func(conn net.Conn) {
 		d.enter()
 		d.conns.Add(1)
 		go func() {
 			defer d.conns.Done()
 			defer d.leave()
-			d.handle(conn)
+			handler(conn)
 		}()
 	})
 	if err != nil {
@@ -348,6 +376,10 @@ func (d *daemon) handle(conn net.Conn) {
 		_, _ = io.WriteString(conn, daemonErr)
 		return
 	}
+	d.serveAuthenticated(conn, verb, principal)
+}
+
+func (d *daemon) serveAuthenticated(conn net.Conn, verb string, principal *vault.AgentPrincipal) {
 	if verb == daemonVerbSSHAgent {
 		d.serveSSHAgent(conn, principal)
 		return
@@ -480,6 +512,10 @@ func cmdLock(args []string, getenv func(string) string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, lockUsage)
 		return 2
 	}
+	if _, isolated, _ := parseIsolatedBrokerUID("", getenv); isolated {
+		fmt.Fprintln(stderr, errIsolatedLockRefused.Error())
+		return 1
+	}
 	conn, err := daemonDial(getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
@@ -500,14 +536,18 @@ func cmdLock(args []string, getenv func(string) string, stdout, stderr io.Writer
 // relayDaemonMCP is the stdio command an MCP client launches. It authenticates
 // with the agent's own token and then relays protocol bytes; it holds no vault
 // state, derives no identity, and cannot name an agent.
-func relayDaemonMCP(getenv func(string) string, tokenFile string, stdin io.Reader, stdout, stderr io.Writer) int {
+func relayDaemonMCP(getenv func(string) string, tokenFile string, target daemonTarget, stdin io.Reader, stdout, stderr io.Writer) int {
+	if err := validateDaemonTarget(getenv, target); err != nil {
+		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
+		return 1
+	}
 	token, err := readAgentToken(tokenFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	defer vault.Wipe(token)
-	conn, err := daemonDial(getenv)
+	conn, err := daemonDialTarget(getenv, target)
 	if err != nil {
 		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
 		return 1

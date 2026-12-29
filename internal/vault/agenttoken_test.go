@@ -156,3 +156,142 @@ func TestAgentTokenRequiresMintedAgent(t *testing.T) {
 		t.Fatalf("valid stored digest rejected: %v", err)
 	}
 }
+
+// TestAuthenticateBoundAgentToken verifies ADR 0033's bound authentication
+// contract: a bearer token must resolve to the exact agent ID mapped from the
+// kernel-verified OS peer identity. Presenting another agent's valid token
+// fails closed with an unattributed daemon_auth denial, never attributes to
+// the victim agent, and preserves token rotation/revocation enforcement.
+func TestAuthenticateBoundAgentToken(t *testing.T) {
+	var logs bytes.Buffer
+	path, pass, session := mustCreate(t, log.New(&logs, "", 0))
+	agentA, err := session.CreateAgent("isolated-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenA := append([]byte(nil), agentA.Token...)
+	Wipe(agentA.Token)
+
+	agentB, err := session.CreateAgent("isolated-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenB := append([]byte(nil), agentB.Token...)
+	Wipe(agentB.Token)
+
+	if ok, err := session.HasAgent(agentA.ID); err != nil || !ok {
+		t.Fatalf("HasAgent(A) = %v, %v", ok, err)
+	}
+	if ok, err := session.HasAgent("00000000000000000000000000000000"); err != nil || ok {
+		t.Fatalf("HasAgent(unknown) = %v, %v", ok, err)
+	}
+	if ok, err := session.HasAgent("*"); err != nil || ok {
+		t.Fatalf("HasAgent(wildcard) = %v, %v", ok, err)
+	}
+
+	// Matching agent ID + valid token authenticates.
+	principalA, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenA)
+	if err != nil || principalA == nil || principalA.id != agentA.ID {
+		t.Fatalf("bound auth for A failed: %v", err)
+	}
+
+	// Agent A presenting Agent B's valid token fails closed without attribution.
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenB); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("A presenting B's token authenticated: %v", err)
+	}
+	// Agent B presenting Agent A's valid token fails closed without attribution.
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentB.ID, tokenA); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("B presenting A's token authenticated: %v", err)
+	}
+	// Wildcard or malformed expected agent ID fails closed before touching audit.
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), "*", tokenA); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("wildcard expected agent authenticated: %v", err)
+	}
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), "", tokenA); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("empty expected agent authenticated: %v", err)
+	}
+	// Unknown token fails closed without attribution.
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, randBytesT(t, AgentTokenLen)); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("unknown token authenticated: %v", err)
+	}
+
+	// Rotation invalidates the already-bound principal on its next call and
+	// rejects the old token on new bound handshakes.
+	rotated, err := session.RotateAgentToken(agentA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenA2 := append([]byte(nil), rotated.Token...)
+	Wipe(rotated.Token)
+	if _, err := principalA.Capabilities(); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("principal authenticated before rotation still served: %v", err)
+	}
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenA); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("rotated-away token authenticated: %v", err)
+	}
+	if p, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenA2); err != nil || p.id != agentA.ID {
+		t.Fatalf("rotated token failed bound auth: %v", err)
+	}
+
+	// Suspended agent with its own matching token records denied_agent;
+	// presenting another agent's token stays unattributed denied.
+	for i := range session.agents {
+		if session.agents[i].ID == agentA.ID {
+			session.agents[i].State = agentStateSuspended
+		}
+	}
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenA2); !errors.Is(err, ErrDeniedAgent) {
+		t.Fatalf("suspended agent authenticated: %v", err)
+	}
+	if _, err := session.AuthenticateBoundAgentToken(t.Context(), agentA.ID, tokenB); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("suspended agent with B's token returned wrong error: %v", err)
+	}
+
+	rows, err := session.AuditHistory(AuditFilter{Action: "daemon_auth", Limit: auditPageMax})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.Result+"/"+row.AgentID)
+		if row.GrantID != "" || row.Operation != "" || row.CredentialID != "" {
+			t.Fatal("daemon_auth row carries capability metadata")
+		}
+	}
+	want := []string{
+		"allowed/" + agentA.ID,      // A + tokenA
+		"denied/",                   // A + tokenB (no false attribution to A or B)
+		"denied/",                   // B + tokenA
+		"denied/",                   // A + unknown
+		"denied_agent/" + agentA.ID, // principalA.Capabilities() after rotation
+		"denied/",                   // A + stale tokenA
+		"allowed/" + agentA.ID,      // A + rotated tokenA2
+		"denied_agent/" + agentA.ID, // suspended A + tokenA2
+		"denied/",                   // suspended A + tokenB
+	}
+	if len(got) != len(want) {
+		t.Fatalf("daemon_auth rows = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("daemon_auth row %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	session.Lock()
+	if _, err := session.HasAgent(agentA.ID); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("locked HasAgent = %v", err)
+	}
+	sealed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range [][]byte{tokenA, tokenA2, tokenB, pass} {
+		if bytes.Contains(sealed, secret) || bytes.Contains(logs.Bytes(), secret) {
+			t.Fatal("vault or logs contain raw token or passphrase")
+		}
+	}
+	if _, err := VerifyAudit(path, pass); err != nil {
+		t.Fatalf("VerifyAudit failed: %v", err)
+	}
+}

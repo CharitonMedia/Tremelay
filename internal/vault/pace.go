@@ -80,13 +80,24 @@ func (s *Session) paceAgent(ctx context.Context, agentID string) {
 // holds is charged to that agent, so a flood of unknown tokens never delays a
 // real agent's login. The decision itself is made afterwards, under begin.
 func (s *Session) paceLogin(ctx context.Context, token []byte) {
+	s.paceBoundLogin(ctx, "", token)
+}
+
+// paceBoundLogin spaces out a login bound to expectedAgentID (or any agent when
+// empty). A token belonging to a different agent is charged to the shared
+// unknown-token budget so one OS identity presenting a stolen token cannot
+// exhaust another agent's login budget.
+func (s *Session) paceBoundLogin(ctx context.Context, expectedAgentID string, token []byte) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	id := ""
 	if i := s.tokenAgent(token); i >= 0 {
-		id = s.agents[i].ID
+		matched := s.agents[i].ID
+		if expectedAgentID == "" || matched == expectedAgentID {
+			id = matched
+		}
 	}
 	s.mu.Unlock()
 	if id == "" {

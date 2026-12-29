@@ -227,6 +227,26 @@ network attempts use the existing `broker_http` audit and response controls.
 The synthetic protected-upstream fixture proves actual MCP dispatch and broker
 credential use, not live GitHub or stock-CLI/default-network interoperability.
 
+## Isolated local broker service limits
+
+[ADR 0033](docs/adr/0033-isolated-broker-mode.md) adds an opt-in Linux
+isolated service mode (`tremelay daemon --mode isolated --isolated-config PATH`)
+that separates the broker into a dedicated non-administrator OS identity from
+per-agent non-administrator OS identities while keeping desktop mode unchanged.
+Each agent receives its own broker-owned socket in a `2750` setgid directory
+with a distinct per-agent GID, kernel `SO_PEERCRED` verification gates both
+server acceptance and client dialing before any token byte is sent, and
+`Session.AuthenticateBoundAgentToken` binds the bearer token to the statically
+mapped agent ID so a stolen token presented by another OS identity fails closed
+with an unattributed `daemon_auth` denial. Administrative verbs (`LOCK`) are
+restricted to a separate `0700`/`0600` broker-only control socket, process
+memory is enforced non-dumpable (`PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`), and
+`TREMELAY_PASSPHRASE` in the environment is refused. Host administrator
+(`root`), kernel compromise, or administrator misconfiguration that places
+agents in shared or privileged groups remain outside this boundary. Isolated
+mode fails closed on Windows and macOS until platform-specific peer-identity
+and ACL controls are independently designed and verified.
+
 ## MCP SSH authentication-signing limits
 
 [ADR 0023](docs/adr/0023-mcp-ssh-userauth.md) carries the existing hostbound SSH

@@ -382,7 +382,24 @@ func (s *Session) tokenAgent(token []byte) int {
 // endpoint already restricts callers to the vault owner's uid. Upgrade path:
 // a keyed index plus a daemon_auth failure class in the M5 lookback.
 func (s *Session) AuthenticateAgentToken(ctx context.Context, token []byte) (*AgentPrincipal, error) {
-	s.paceLogin(ctx, token)
+	return s.authenticateAgentToken(ctx, "", token)
+}
+
+// AuthenticateBoundAgentToken resolves one active agent principal from a bearer
+// token and requires it to match expectedAgentID, which the caller derived from
+// a kernel-verified OS peer mapping rather than wire input (ADR 0033). A valid
+// token belonging to another agent fails closed with an unattributed
+// daemon_auth denial so one OS identity cannot impersonate another agent or
+// attribute denials to it.
+func (s *Session) AuthenticateBoundAgentToken(ctx context.Context, expectedAgentID string, token []byte) (*AgentPrincipal, error) {
+	if safeID(expectedAgentID) == "" {
+		return nil, ErrUnauthenticated
+	}
+	return s.authenticateAgentToken(ctx, expectedAgentID, token)
+}
+
+func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID string, token []byte) (*AgentPrincipal, error) {
+	s.paceBoundLogin(ctx, expectedAgentID, token)
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
@@ -391,7 +408,7 @@ func (s *Session) AuthenticateAgentToken(ctx context.Context, token []byte) (*Ag
 	if i := s.tokenAgent(token); i >= 0 {
 		matched, active, gen = s.agents[i].ID, s.agents[i].State == agentStateActive, s.agents[i].tokenGen()
 	}
-	if matched == "" {
+	if matched == "" || (expectedAgentID != "" && matched != expectedAgentID) {
 		return nil, s.finish(auditEvent{Action: actionDaemonAuth, Result: resultDenied}, ErrUnauthenticated)
 	}
 	if !active {
@@ -403,6 +420,20 @@ func (s *Session) AuthenticateAgentToken(ctx context.Context, token []byte) (*Ag
 	// The principal is bound to this token, not just to its agent: see
 	// requireAgentToken.
 	return &AgentPrincipal{view: agentBinder{s: s, gen: gen}, id: matched}, nil
+}
+
+// HasAgent reports whether an agent with id exists in the vault. It reveals no
+// secrets or token digests and is used by isolated broker startup to verify
+// that every admin-provisioned peer mapping names an existing agent.
+func (s *Session) HasAgent(id string) (bool, error) {
+	if err := s.begin(); err != nil {
+		return false, err
+	}
+	defer s.end()
+	if safeID(id) == "" {
+		return false, nil
+	}
+	return s.agentIndex(id) >= 0, nil
 }
 
 // requireAgentToken refuses a call whose principal was authenticated by a

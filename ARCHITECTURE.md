@@ -104,6 +104,21 @@ re-verified by the resident session with the key it already holds, so new
 grants and rotated or revoked agent tokens take effect on the next call, and
 only a file that fails that verification locks the daemon.
 
+## Isolated local broker service mode
+
+[ADR 0033](docs/adr/0033-isolated-broker-mode.md) adds an opt-in Linux local
+service mode (`tremelay daemon --mode isolated --isolated-config PATH`) for
+deployments that separate the broker from agents across distinct
+non-administrator OS accounts. The broker owns the vault, configuration,
+`0700`/`0600` control socket, and per-agent `2750`/`0660` sockets, enforces
+non-dumpable memory and rejects environment passphrases, and requires both
+kernel `SO_PEERCRED` matching and bound bearer-token verification for every
+agent connection. Agents verify the broker's UID before transmitting their
+token (`--broker-uid` / `TREMELAY_BROKER_UID`). Desktop mode remains unchanged,
+and isolated mode explicitly fails closed on Windows and macOS. See
+[docs/isolated-broker-mode.md](docs/isolated-broker-mode.md) for provisioning
+and recovery.
+
 ## SSH agent socket
 
 [ADR 0026](docs/adr/0026-ssh-agent-socket.md) gives that daemon one more
