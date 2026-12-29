@@ -150,29 +150,6 @@ func serveDaemon(ctx context.Context, path string, idle time.Duration, alertComm
 	if err != nil {
 		return fail("vault unlock failed")
 	}
-	// The owner's alert command, when one is named. Without it high-risk
-	// events are audited and nobody is told. The sink outlives the lock below
-	// so the events of the last moments still reach the command.
-	stopAlerts := func() {}
-	if alertCommand != "" {
-		sink := newAlertSink(alertCommand, stderr)
-		alertCtx, cancelAlerts := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sink.run(alertCtx, session)
-		}()
-		stopAlerts = sync.OnceFunc(func() {
-			cancelAlerts()
-			<-done
-			if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
-				return sink.deliver(context.Background(), notes, alertFinalTimeout)
-			}); err != nil {
-				fmt.Fprintln(stderr, "alert audit update failed")
-			}
-		})
-	}
-	defer stopAlerts()
 	connCtx, cancelConns := context.WithCancel(ctx)
 	d := &daemon{
 		session: session,
@@ -183,6 +160,44 @@ func serveDaemon(ctx context.Context, path string, idle time.Duration, alertComm
 		locked:  make(chan struct{}),
 	}
 	defer d.timer.Stop()
+	// The owner's alert command, when one is named. Without it high-risk
+	// events are audited and nobody is told. One final bounded attempt runs
+	// before the session locks below.
+	stopAlerts := func() {}
+	if alertCommand != "" {
+		sink := newAlertSink(alertCommand, stderr)
+		alertCtx, cancelAlerts := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sink.run(alertCtx, session, d.checkTerminal)
+		}()
+		stopAlerts = sync.OnceFunc(func() {
+			cancelAlerts()
+			<-done
+			if d.fault.Load() {
+				return
+			}
+			select {
+			case <-session.Rekeyed():
+				return
+			default:
+			}
+			if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
+				return sink.deliver(context.Background(), notes, alertFinalTimeout)
+			}); err != nil {
+				d.checkTerminal(err)
+				if !d.fault.Load() {
+					select {
+					case <-session.Rekeyed():
+					default:
+						fmt.Fprintln(stderr, "alert audit update failed")
+					}
+				}
+			}
+		})
+	}
+	defer stopAlerts()
 	d.conns.Go(func() { d.accept(listener) })
 	if _, err := fmt.Fprintln(stdout, endpoint); err != nil {
 		cancelConns()

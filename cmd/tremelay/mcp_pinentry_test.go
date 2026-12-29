@@ -126,10 +126,17 @@ func TestPinentryDiagnosticPrecedence(t *testing.T) {
 // arguments or environment credentials. Its passphrase is generated only
 // inside the helper and transported solely through the private data pipe.
 func TestMain(m *testing.M) {
-	mode := strings.TrimPrefix(filepath.Base(os.Args[0]), "tremelay-pinentry-test-")
-	if mode != filepath.Base(os.Args[0]) {
+	base := filepath.Base(os.Args[0])
+	if mode := strings.TrimPrefix(base, "tremelay-pinentry-test-"); mode != base {
 		mode = strings.TrimSuffix(mode, ".exe")
 		os.Exit(testPinentryHelper(mode))
+	}
+	if mode := strings.TrimPrefix(base, "tremelay-alert-test-"); mode != base {
+		mode = strings.TrimSuffix(mode, ".exe")
+		os.Exit(testAlertHelper(mode))
+	}
+	if base == "tremelay-daemon-test" || base == "tremelay-daemon-test.exe" {
+		os.Exit(run(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())
 }

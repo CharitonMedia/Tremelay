@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -31,8 +32,11 @@ var (
 // The vault audit chain is the pending queue. A successful helper exit
 // acknowledges the entire batch; ambiguous or failed runs can be retried.
 type alertSink struct {
-	command string
-	stderr  io.Writer
+	command  string
+	stderr   io.Writer
+	interval time.Duration
+	poll     time.Duration
+	timeout  time.Duration
 }
 
 // checkAlertCommand refuses a command the daemon could not run later, before
@@ -48,30 +52,69 @@ func checkAlertCommand(path string) error {
 	if _, err := exec.LookPath(path); err != nil {
 		return errAlertCommand
 	}
+	if runtime.GOOS == "windows" && !hasWindowsExecExt(path) {
+		return errAlertCommand
+	}
 	return nil
 }
 
+func hasWindowsExecExt(path string) bool {
+	ext := filepath.Ext(path)
+	if ext == "" {
+		return false
+	}
+	exts := os.Getenv("PATHEXT")
+	if exts == "" {
+		exts = ".COM;.EXE;.BAT;.CMD"
+	}
+	for _, e := range strings.Split(exts, ";") {
+		if e != "" && strings.EqualFold(ext, e) {
+			return true
+		}
+	}
+	return false
+}
+
 func newAlertSink(command string, stderr io.Writer) *alertSink {
-	return &alertSink{command: command, stderr: stderr}
+	return &alertSink{
+		command:  command,
+		stderr:   stderr,
+		interval: alertMinInterval,
+		poll:     alertPollInterval,
+		timeout:  alertCommandTimeout,
+	}
 }
 
 // run polls durable decisions without holding up agent calls. Batches are
 // bounded by the vault and separated by the existing minimum interval.
-func (a *alertSink) run(ctx context.Context, session *vault.Session) {
+func (a *alertSink) run(ctx context.Context, session *vault.Session, onTerminal func(error)) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		count, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
-			return a.deliver(ctx, notes, alertCommandTimeout)
+			return a.deliver(ctx, notes, a.timeout)
 		})
 		if err != nil {
+			if errors.Is(err, vault.ErrCorrupt) || errors.Is(err, vault.ErrAudit) {
+				if onTerminal != nil {
+					onTerminal(err)
+				}
+				return
+			}
+			select {
+			case <-session.Rekeyed():
+				return
+			default:
+			}
+			if errors.Is(err, vault.ErrUnauthenticated) {
+				return
+			}
 			fmt.Fprintln(a.stderr, "alert audit update failed")
-			return
 		}
-		delay := alertPollInterval
+		delay := a.poll
 		if count > 0 {
-			delay = alertMinInterval
+			delay = a.interval
 		}
 		select {
 		case <-ctx.Done():

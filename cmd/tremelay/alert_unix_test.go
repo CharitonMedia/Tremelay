@@ -92,6 +92,7 @@ func TestDaemonAlertCommandReceivesHighRiskEvents(t *testing.T) {
 	if strings.Contains(string(raw), token) || strings.Contains(string(raw), f.pass) {
 		t.Fatal("alert disclosed the agent token or passphrase")
 	}
+	waitAuditNotify(t, f.path, []byte(f.pass), uint64(got["audit_seq"].(float64)), 1, 1, 0)
 	agent.finish(t)
 	f.cancel()
 	if code := f.wait(t, 15*time.Second); code != 0 {
@@ -99,6 +100,9 @@ func TestDaemonAlertCommandReceivesHighRiskEvents(t *testing.T) {
 	}
 	if strings.Contains(f.stderr.String(), errAlertFailed.Error()) {
 		t.Fatalf("alert command reported failed: %q", f.stderr.String())
+	}
+	if _, err := vault.VerifyAudit(f.path, []byte(f.pass)); err != nil {
+		t.Fatalf("VerifyAudit: %v", err)
 	}
 }
 
