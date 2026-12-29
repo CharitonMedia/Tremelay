@@ -336,6 +336,8 @@ func (d *daemon) handle(conn net.Conn) {
 	if !daemonPeerAllowed(conn) {
 		return // A foreign peer gets no answer and no audit attribution.
 	}
+	stopHandshake := context.AfterFunc(d.ctx, func() { conn.Close() })
+	defer func() { stopHandshake() }()
 	if conn.SetDeadline(time.Now().Add(daemonHelloReadWait)) != nil {
 		return
 	}
@@ -366,6 +368,9 @@ func (d *daemon) handle(conn net.Conn) {
 		return
 	}
 	if verb == daemonVerbSSHAgent {
+		if !stopHandshake() {
+			return
+		}
 		d.serveSSHAgent(conn, principal)
 		return
 	}
@@ -384,6 +389,9 @@ func (d *daemon) handle(conn net.Conn) {
 	}
 	// The handshake deadline must not expire under a long-lived MCP session.
 	if conn.SetDeadline(time.Time{}) != nil {
+		return
+	}
+	if !stopHandshake() {
 		return
 	}
 	bounded := &idleConn{Conn: conn, idle: d.idle}

@@ -94,6 +94,11 @@ func (f *daemonFixture) exited() bool {
 // once in the daemon. No prompt, helper, or display is involved afterwards.
 func startDaemon(t *testing.T, idle time.Duration) *daemonFixture {
 	t.Helper()
+	return startDaemonWithLifetime(t, idle, defaultUnlockLifetime)
+}
+
+func startDaemonWithLifetime(t *testing.T, idle, lifetime time.Duration) *daemonFixture {
+	t.Helper()
 	dir := t.TempDir()
 	f := &daemonFixture{
 		t:      t,
@@ -144,7 +149,7 @@ func startDaemon(t *testing.T, idle time.Duration) *daemonFixture {
 		f.agents = append(f.agents, a)
 	}
 
-	f.launch(t, idle)
+	f.launchWithLifetime(t, idle, lifetime)
 	return f
 }
 
@@ -152,13 +157,18 @@ func startDaemon(t *testing.T, idle time.Duration) *daemonFixture {
 // A test that saw the daemon exit can launch it again on the same vault.
 func (f *daemonFixture) launch(t *testing.T, idle time.Duration) {
 	t.Helper()
+	f.launchWithLifetime(t, idle, defaultUnlockLifetime)
+}
+
+func (f *daemonFixture) launchWithLifetime(t *testing.T, idle, lifetime time.Duration) {
+	t.Helper()
 	f.stdout, f.stderr = &daemonOutput{}, &daemonOutput{}
 	f.exit, f.once, f.endpoint = make(chan int, 1), sync.Once{}, ""
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	exit, stdout, stderr := f.exit, f.stdout, f.stderr
 	go func() {
-		exit <- serveDaemon(ctx, f.path, idle, f.alertCommand, envGet(f.env), strings.NewReader(""), stdout, stderr)
+		exit <- serveDaemonWithLifetime(ctx, f.path, idle, lifetime, f.alertCommand, envGet(f.env), strings.NewReader(""), stdout, stderr)
 	}()
 	t.Cleanup(func() { cancel(); f.wait(t, 15*time.Second) })
 	deadline := time.Now().Add(20 * time.Second)
@@ -1279,6 +1289,10 @@ func TestDaemonAndLockUsage(t *testing.T) {
 		{"daemon"},
 		{"daemon", "--vault", "/tmp/x", "--idle-timeout", "0s"},
 		{"daemon", "--vault", "/tmp/x", "--idle-timeout", "48h"},
+		{"daemon", "--vault", "/tmp/x", "--max-unlock-time", "0s"},
+		{"daemon", "--vault", "/tmp/x", "--max-unlock-time", "500ms"},
+		{"daemon", "--vault", "/tmp/x", "--max-unlock-time", "48h"},
+		{"daemon", "--vault", "/tmp/x", "--max-unlock-time", "-1s"},
 		{"daemon", "--vault", "/tmp/x", "extra"},
 		{"lock", "--now"},
 		{"mcp", "--daemon"},
@@ -1342,4 +1356,110 @@ func TestDaemonConnectionAdmissionBound(t *testing.T) {
 	if !d.enter() {
 		t.Fatal("did not recover slot")
 	}
+}
+
+// TestDaemonAbsoluteUnlockExpiryWithActiveConnection proves ADR 0030's
+// absolute unlock ceiling: actively transacting clients and a stalled
+// handshake cannot prevent the daemon from locking, zeroising, and closing
+// its endpoint when --max-unlock-time elapses.
+func TestDaemonAbsoluteUnlockExpiryWithActiveConnection(t *testing.T) {
+	const lifetime = 2 * time.Second
+	f := startDaemonWithLifetime(t, time.Hour, lifetime)
+	worker := f.agents[0]
+	token := f.token(t, worker)
+
+	active := f.relay(t, worker.tokenFile)
+	if listed := active.capabilities(t); !strings.Contains(listed, worker.resource) {
+		t.Fatalf("capability call before expiry: %q", listed)
+	}
+	// A peer stalled mid-handshake must be interrupted by shutdown rather than
+	// delaying vault lock for daemonHelloReadWait (10s).
+	stalled, err := daemonDial(envGet(f.env))
+	if err != nil {
+		t.Fatalf("dial stalled peer: %v", err)
+	}
+	defer stalled.Close()
+
+	stopActive := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for id := 3; ; id++ {
+			select {
+			case <-stopActive:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`+"\n", id)
+			if _, err := io.WriteString(active.in, frame); err != nil {
+				return
+			}
+			if _, err := active.out.ReadString('\n'); err != nil {
+				return
+			}
+		}
+	}()
+	halt := sync.OnceFunc(func() {
+		close(stopActive)
+		active.in.Close()
+		wg.Wait()
+	})
+	defer halt()
+
+	if code := f.wait(t, 8*time.Second); code != 0 {
+		t.Fatalf("daemon exited %d on absolute unlock expiry: %q", code, f.stderr.String())
+	}
+	select {
+	case code := <-active.exit:
+		if code != 1 || !strings.Contains(active.stderr.String(), errDaemonEnded.Error()) {
+			t.Fatalf("active relay after absolute expiry exited %d: %q", code, active.stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("active relay did not exit after absolute unlock expiry")
+	}
+	halt()
+
+	if conn, err := daemonDial(envGet(f.env)); err == nil {
+		conn.Close()
+		t.Fatal("expired daemon left its endpoint reachable")
+	}
+	after := f.relay(t, worker.tokenFile)
+	if code := after.finish(t); code != 1 || !strings.Contains(after.stderr.String(), errDaemonReach.Error()) {
+		t.Fatalf("call after absolute expiry exited %d: %q", code, after.stderr.String())
+	}
+	if strings.Contains(f.stdout.String()+f.stderr.String()+active.stderr.String(), token) ||
+		strings.Contains(f.stdout.String()+f.stderr.String()+active.stderr.String(), f.pass) {
+		t.Fatal("output disclosed agent token or passphrase")
+	}
+	f.assertAudit(t, map[string]int{worker.id: 1}, 0)
+}
+
+// TestDaemonSilentAuthenticatedPeerExpiresAndLocks proves that an open,
+// silent authenticated connection times out on the real platform transport
+// instead of suspending the daemon idle timer indefinitely.
+func TestDaemonSilentAuthenticatedPeerExpiresAndLocks(t *testing.T) {
+	f := startDaemon(t, 500*time.Millisecond)
+	worker := f.agents[0]
+
+	silent := f.relay(t, worker.tokenFile)
+	if listed := silent.capabilities(t); !strings.Contains(listed, worker.resource) {
+		t.Fatalf("capability call before idle: %q", listed)
+	}
+	select {
+	case code := <-silent.exit:
+		if code != 1 || !strings.Contains(silent.stderr.String(), errDaemonEnded.Error()) {
+			t.Fatalf("silent relay after idle timeout exited %d: %q", code, silent.stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("silent authenticated peer was not timed out")
+	}
+	if code := f.wait(t, 10*time.Second); code != 0 {
+		t.Fatalf("idle daemon after silent peer exited %d: %q", code, f.stderr.String())
+	}
+	after := f.relay(t, worker.tokenFile)
+	if code := after.finish(t); code != 1 || !strings.Contains(after.stderr.String(), errDaemonReach.Error()) {
+		t.Fatalf("call after silent-peer lock exited %d: %q", code, after.stderr.String())
+	}
+	f.assertAudit(t, map[string]int{worker.id: 1}, 0)
 }
