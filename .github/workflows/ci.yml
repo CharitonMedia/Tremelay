@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
   # A quiet branch stays green while new advisories land against its pinned
   # toolchain and modules, so the default branch is re-checked every Monday.
   schedule:
