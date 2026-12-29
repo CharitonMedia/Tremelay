@@ -728,18 +728,6 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 			return fail(errIsolatedAgentUnknown.Error())
 		}
 	}
-	stopAlerts := func() {}
-	if resolvedAlert != "" {
-		sink := newAlertSink(resolvedAlert, stderr)
-		if session.SetNotifier(sink) != nil {
-			session.Lock()
-			return fail("vault unlock failed")
-		}
-		alertCtx, cancelAlerts := context.WithCancel(context.Background())
-		go sink.run(alertCtx)
-		stopAlerts = func() { cancelAlerts(); <-sink.done }
-	}
-	defer stopAlerts()
 	connCtx, cancelConns := context.WithCancel(ctx)
 	d := &daemon{
 		session: session,
@@ -750,6 +738,8 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 		locked:  make(chan struct{}),
 	}
 	defer d.timer.Stop()
+	stopAlerts := startDaemonAlerts(resolvedAlert, session, d, stderr)
+	defer stopAlerts()
 	agentSlots := newIsolatedAdmission(isolatedMaxGlobalConns, isolatedMaxPerAgentConns)
 	controlSlots := newIsolatedAdmission(isolatedMaxControlConns, isolatedMaxControlConns)
 	d.conns.Go(func() {
@@ -767,6 +757,7 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 		cancelConns()
 		endpoints.Close()
 		d.conns.Wait()
+		stopAlerts()
 		session.Lock()
 		return fail("daemon endpoint could not be reported")
 	}
@@ -780,6 +771,7 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 	cancelConns()
 	endpoints.Close()
 	d.conns.Wait()
+	stopAlerts()
 	session.Lock()
 	if d.fault.Load() {
 		return 1

@@ -235,15 +235,14 @@ somewhere is enough:
 tee -a "$HOME/tremelay-alerts.jsonl" | curl -fsS -X POST --data-binary @- https://example.invalid/your-hook
 ```
 
-Alerts arrive in batches: the command runs at most once every 30 seconds with
-everything since its last run, up to 100 alerts. Beyond 100 the rest are
-recorded in the audit log as not delivered and the next batch ends with
-`{"dropped":N}`. A run that takes longer than 30 seconds is ended. If the
-command fails the daemon prints one line saying so; the alerts it was given
-are still in the audit log.
-
-Only what the daemon itself handles is alerted, which is everything agents do
-through it. Your own CLI commands are not.
+Alerts arrive in batches of up to 100 durable pending decisions. The command
+runs at most once every 30 seconds during normal operation, with a 30-second
+execution deadline. A batch is audited as delivered only after a successful
+helper exit. Failed or interrupted batches can be retried, up to the existing
+two-attempt limit per event. Pending decisions survive restart while retained
+in the audit history; a helper must tolerate duplicate audit sequence/hash
+pairs if its side effect succeeds before the acknowledgement is committed.
+The daemon makes one final bounded attempt while locking.
 
 ## What gets audited
 
