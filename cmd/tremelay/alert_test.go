@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -194,12 +195,25 @@ func waitFile(t *testing.T, path string, timeout time.Duration) {
 	}
 }
 
+func unlockRetryStale(t *testing.T, vaultPath string, pass []byte) *vault.Session {
+	t.Helper()
+	for range 50 {
+		s, err := vault.Unlock(vaultPath, pass, nil)
+		if err == nil {
+			return s
+		}
+		if !errors.Is(err, vault.ErrStale) {
+			t.Fatalf("unlock %s: %v", vaultPath, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("unlock %s never won CAS against live daemon", vaultPath)
+	return nil
+}
+
 func auditNotifyCounts(t *testing.T, vaultPath string, pass []byte, refSeq uint64) (attempted, delivered, failed int) {
 	t.Helper()
-	s, err := vault.Unlock(vaultPath, pass, nil)
-	if err != nil {
-		t.Fatalf("unlock for audit inspect: %v", err)
-	}
+	s := unlockRetryStale(t, vaultPath, pass)
 	defer s.Lock()
 	rows, err := s.AuditHistory(vault.AuditFilter{Action: "notify", Limit: 100})
 	if err != nil {
@@ -239,10 +253,7 @@ func waitAuditNotify(t *testing.T, vaultPath string, pass []byte, refSeq uint64,
 
 func latestReplaySeq(t *testing.T, vaultPath string, pass []byte) uint64 {
 	t.Helper()
-	s, err := vault.Unlock(vaultPath, pass, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := unlockRetryStale(t, vaultPath, pass)
 	defer s.Lock()
 	rows, err := s.AuditHistory(vault.AuditFilter{Class: vault.ClassReplay, Limit: 100})
 	if err != nil {
@@ -416,7 +427,7 @@ func TestDaemonAlertPartialFailureAndRestartRecovery(t *testing.T) {
 	worker := f.agents[0]
 	agent := f.relay(t, worker.tokenFile)
 	before := capabilityEntries(t, agent.capabilities(t))
-	f.cli(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker.id, worker.resource))
+	f.cliRetryStale(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker.id, worker.resource))
 	if frame, signed := agent.attest(t, 4, before[0].Handle); signed {
 		t.Fatalf("revoked grant signed: %q", frame)
 	}
@@ -520,7 +531,7 @@ func TestDaemonAlertHardCrashAndRestartRecovery(t *testing.T) {
 	// (meaning notify/attempted is already durable on disk).
 	agent := f.relay(t, worker.tokenFile)
 	before := capabilityEntries(t, agent.capabilities(t))
-	f.cli(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker.id, worker.resource))
+	f.cliRetryStale(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker.id, worker.resource))
 	if frame, signed := agent.attest(t, 4, before[0].Handle); signed {
 		t.Fatalf("revoked grant signed: %q", frame)
 	}
@@ -602,7 +613,7 @@ func TestDaemonAlertSlowHelperDoesNotBlockAgentsOrControlPlane(t *testing.T) {
 	caps1 := capabilityEntries(t, agent1.capabilities(t))
 
 	// Trigger high-risk event on agent0 and wait for slow-ok helper to block.
-	f.cli(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker0.id, worker0.resource))
+	f.cliRetryStale(t, "grant", "revoke", "--path", f.path, "--id", f.grantIDFor(t, worker0.id, worker0.resource))
 	if frame, signed := agent0.attest(t, 4, caps0[0].Handle); signed {
 		t.Fatalf("revoked grant signed: %q", frame)
 	}
