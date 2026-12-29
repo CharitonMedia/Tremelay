@@ -163,21 +163,6 @@ func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time
 		}
 		return fail("vault unlock failed")
 	}
-	// The owner's alert command, when one is named. Without it high-risk
-	// events are audited and nobody is told. The sink outlives the lock below
-	// so the events of the last moments still reach the command.
-	stopAlerts := func() {}
-	if alertCommand != "" {
-		sink := newAlertSink(alertCommand, stderr)
-		if session.SetNotifier(sink) != nil {
-			session.Lock()
-			return fail("vault unlock failed")
-		}
-		alertCtx, cancelAlerts := context.WithCancel(context.Background())
-		go sink.run(alertCtx)
-		stopAlerts = func() { cancelAlerts(); <-sink.done }
-	}
-	defer stopAlerts()
 	connCtx, cancelConns := context.WithCancel(ctx)
 	d := &daemon{
 		session: session,
@@ -188,11 +173,50 @@ func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time
 		locked:  make(chan struct{}),
 	}
 	defer d.timer.Stop()
+	// The owner's alert command, when one is named. Without it high-risk
+	// events are audited and nobody is told. One final bounded attempt runs
+	// before the session locks below.
+	stopAlerts := func() {}
+	if alertCommand != "" {
+		sink := newAlertSink(alertCommand, stderr)
+		alertCtx, cancelAlerts := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sink.run(alertCtx, session, d.checkTerminal)
+		}()
+		stopAlerts = sync.OnceFunc(func() {
+			cancelAlerts()
+			<-done
+			if d.fault.Load() {
+				return
+			}
+			select {
+			case <-session.Rekeyed():
+				return
+			default:
+			}
+			if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
+				return sink.deliver(context.Background(), notes, alertFinalTimeout)
+			}); err != nil {
+				d.checkTerminal(err)
+				if !d.fault.Load() {
+					select {
+					case <-session.Rekeyed():
+					default:
+						fmt.Fprintln(stderr, "alert audit update failed")
+					}
+				}
+			}
+		})
+	}
+	defer stopAlerts()
 	d.conns.Go(func() { d.accept(listener) })
 	if _, err := fmt.Fprintln(stdout, endpoint); err != nil {
 		cancelConns()
 		listener.Close()
 		d.conns.Wait()
+		stopAlerts()
 		session.Lock()
 		return fail("daemon endpoint could not be reported")
 	}
@@ -208,6 +232,7 @@ func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time
 	cancelConns()
 	listener.Close()
 	d.conns.Wait()
+	stopAlerts()
 	session.Lock()
 	if d.fault.Load() {
 		return 1
