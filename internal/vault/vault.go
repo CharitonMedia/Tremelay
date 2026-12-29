@@ -1295,14 +1295,23 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 	h.AuditSeq = tip.Seq
 	fresh := len(s.audit) == 0
 	var prevWitness witnessState
+	var unlockW func()
+	releaseWitness := func() {
+		if unlockW != nil {
+			fn := unlockW
+			unlockW = nil
+			fn()
+		}
+	}
+	defer releaseWitness()
 	if s.witness != "" {
 		if !witnessHeld {
-			unlockW, werr := lockWitness(s.witness)
+			var werr error
+			unlockW, werr = lockWitness(s.witness)
 			if werr != nil {
 				s.defunct = true
 				return ErrWitness
 			}
-			defer unlockW()
 		}
 		if fresh {
 			prepared := witnessState{
@@ -1452,6 +1461,10 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 		applyNotice(s.notices, row)
 		s.suspensions.apply(s.audit, row)
 	}
+	// Release the exclusive witness lock before delivering notifications:
+	// deliverCommitted persists notice-delivery audit rows through
+	// commitBatchWrapInner and would deadlock if this non-reentrant lock stayed held.
+	releaseWitness()
 	s.deliverCommitted(events)
 	return nil
 }

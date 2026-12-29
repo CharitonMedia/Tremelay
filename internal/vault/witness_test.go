@@ -999,3 +999,88 @@ func TestWitnessEmergencyRecoveryProcedure(t *testing.T) {
 		t.Fatalf("VerifyAuditWithWitness after ResetWitness: %v", err)
 	}
 }
+
+type witnessTestNotifier struct {
+	mu     sync.Mutex
+	alerts []Notification
+}
+
+func (n *witnessTestNotifier) Notify(a Notification) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.alerts = append(n.alerts, a)
+	return nil
+}
+
+// Regression: delivering an alert on a witness-enabled session commits notice
+// rows through commitBatchWrapInner and must not deadlock on the witness lock.
+func TestWitnessNotifierDeliveryDoesNotDeadlock(t *testing.T) {
+	env := newWitnessEnv(t)
+	s, err := CreateWithWitness(env.vaultPath, env.witness, env.pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Lock()
+	n := &witnessTestNotifier{}
+	if err := s.SetNotifier(n); err != nil {
+		t.Fatalf("SetNotifier: %v", err)
+	}
+	keyCred, err := s.Put("k", CredTypeEd25519, syntheticEd25519Key(t), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := s.CreateAgent("alert-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.IssueGrant(GrantSpec{
+		AgentID:      ag.ID,
+		CredentialID: keyCred.ID,
+		Operations:   []string{OpLocalArtifactAttest},
+		Resource:     "build/alert",
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeGrant(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.Agent(ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Using a revoked grant is a high-risk replay event that triggers
+	// deliverCommitted -> writeNotice -> commitBatchWrapInner.
+	done := make(chan error, 1)
+	go func() {
+		_, aerr := p.LocalAttest(LocalAttestRequest{
+			CredentialID: keyCred.ID,
+			Resource:     "build/alert",
+			Payload:      []byte("revoked-call"),
+		})
+		done <- aerr
+	}()
+	select {
+	case aerr := <-done:
+		if !errors.Is(aerr, ErrDeniedRevoked) {
+			t.Fatalf("revoked LocalAttest: got %v, want ErrDeniedRevoked", aerr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("witness-enabled notifier delivery deadlocked")
+	}
+	n.mu.Lock()
+	gotAlerts := len(n.alerts)
+	n.mu.Unlock()
+	if gotAlerts != 1 {
+		t.Fatalf("expected 1 delivered alert, got %d", gotAlerts)
+	}
+	// Subsequent session operation proceeds normally and witness matches final tip.
+	if _, err := s.List(); err != nil {
+		t.Fatalf("List after alert delivery: %v", err)
+	}
+	s.Lock()
+	if _, _, err := VerifyAuditWithWitness(env.vaultPath, env.witness, env.pass); err != nil {
+		t.Fatalf("VerifyAuditWithWitness after alert delivery: %v", err)
+	}
+}
