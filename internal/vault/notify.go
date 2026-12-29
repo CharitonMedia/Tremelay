@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -167,6 +168,139 @@ func (s *Session) DeliverPending() error {
 		sent++
 	}
 	return nil
+}
+
+// DeliverPendingBatch delivers a bounded batch of durable notification decisions.
+// All attempt reservations commit atomically before the sink receives any alert.
+// Only an acknowledged batch is recorded as delivered; a failed batch stays
+// eligible for the existing bounded retry. No sink error text is persisted.
+func (s *Session) DeliverPendingBatch(notify func([]Notification) error) (int, error) {
+	if notify == nil {
+		return 0, ErrInvalid
+	}
+	if err := s.begin(); err != nil {
+		return 0, err
+	}
+	defer s.end()
+	if s.responding {
+		return 0, nil
+	}
+	s.responding = true
+	defer func() { s.responding = false }()
+
+	const (
+		maxBatch     = 100
+		staleRetries = 5
+	)
+	type pending struct {
+		event auditEvent
+		class Classification
+	}
+	collect := func() ([]pending, []Notification) {
+		if s.notices == nil {
+			s.notices = noticeIndex(s.audit)
+		}
+		var batch []pending
+		var notes []Notification
+		for _, ev := range s.audit {
+			if len(batch) >= maxBatch {
+				break
+			}
+			st := s.notices[ev.Seq]
+			if noticeAction(ev.Action) || !st.chosen() || st.delivered || st.attempts >= notifyAttemptLimit {
+				continue
+			}
+			class := noticeAlertClass(ev, st)
+			if !class.alert() {
+				continue
+			}
+			batch = append(batch, pending{ev, class})
+			notes = append(notes, notificationFrom(ev, class))
+		}
+		return batch, notes
+	}
+	commitNotices := func(items []pending, result string) error {
+		if len(items) == 0 {
+			return nil
+		}
+		rows := make([]auditEvent, 0, len(items))
+		prev := s.audit[len(s.audit)-1:]
+		for _, p := range items {
+			ev, err := nextAudit(prev, s.id, noticePartial(actionNotify, result, p.event, p.class))
+			if err != nil {
+				return err
+			}
+			rows = append(rows, ev)
+			prev = rows[len(rows)-1:]
+		}
+		if err := s.commitBatch(rows, s.creds, s.agents, s.grants, false, nil); err != nil {
+			return err
+		}
+		for _, ev := range rows {
+			s.logf("%s agent=%s grant=%s result=%s", ev.Action, ev.AgentID, ev.GrantID, ev.Result)
+		}
+		return nil
+	}
+
+	var batch []pending
+	var notes []Notification
+	for try := 0; ; try++ {
+		batch, notes = collect()
+		if len(batch) == 0 {
+			return 0, nil
+		}
+		err := commitNotices(batch, resultAttempted)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, ErrStale) && !s.defunct && try < staleRetries {
+			if aerr := s.adoptLocked(); aerr != nil {
+				return 0, aerr
+			}
+			continue
+		}
+		return 0, err
+	}
+
+	var sinkErr error
+	s.duringCallback(func() { sinkErr = notify(notes) })
+
+	if err := s.live(); err != nil {
+		return len(batch), err
+	}
+	if err := s.adoptLocked(); err != nil {
+		return len(batch), err
+	}
+
+	result := resultDelivered
+	if sinkErr != nil {
+		result = resultFailed
+	}
+	for try := 0; ; try++ {
+		var kept []pending
+		if len(s.audit) > 0 {
+			firstSeq := s.audit[0].Seq
+			for _, p := range batch {
+				if p.event.Seq >= firstSeq {
+					kept = append(kept, p)
+				}
+			}
+		}
+		if len(kept) == 0 {
+			return len(batch), nil
+		}
+		err := commitNotices(kept, result)
+		if err == nil {
+			return len(batch), nil
+		}
+		if errors.Is(err, ErrStale) && !s.defunct && try < staleRetries {
+			if aerr := s.adoptLocked(); aerr != nil {
+				return len(batch), aerr
+			}
+			continue
+		}
+		return len(batch), err
+	}
 }
 
 // deliverCommitted sends alerts chosen by this commit. Health alerts use the
