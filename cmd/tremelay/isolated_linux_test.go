@@ -675,18 +675,22 @@ func TestIsolatedBrokerRealOSIdentities(t *testing.T) {
 	if err := daemonCmd.Start(); err != nil {
 		t.Fatalf("start isolated daemon: %v", err)
 	}
-	daemonExited := make(chan error, 1)
-	go func() { daemonExited <- daemonCmd.Wait() }()
+	daemonDone := make(chan struct{})
+	var daemonWaitErr error
+	go func() {
+		daemonWaitErr = daemonCmd.Wait()
+		close(daemonDone)
+	}()
 	t.Cleanup(func() {
 		select {
-		case <-daemonExited:
+		case <-daemonDone:
 		default:
 			_ = daemonCmd.Process.Signal(syscall.SIGTERM)
 			select {
-			case <-daemonExited:
+			case <-daemonDone:
 			case <-time.After(10 * time.Second):
 				_ = daemonCmd.Process.Kill()
-				<-daemonExited
+				<-daemonDone
 			}
 		}
 	})
@@ -792,8 +796,8 @@ func TestIsolatedBrokerRealOSIdentities(t *testing.T) {
 		"PROBE_SOCKET": sockA,
 	})
 	select {
-	case err := <-daemonExited:
-		t.Fatalf("daemon exited after agent crafted LOCK: %v", err)
+	case <-daemonDone:
+		t.Fatalf("daemon exited after agent crafted LOCK: %v", daemonWaitErr)
 	default:
 	}
 
@@ -923,9 +927,9 @@ func TestIsolatedBrokerRealOSIdentities(t *testing.T) {
 		t.Fatalf("broker lock output = %q", lockOut)
 	}
 	select {
-	case err := <-daemonExited:
-		if err != nil {
-			t.Fatalf("isolated daemon exited with error after lock: %v (stderr=%q)", err, daemonStderr.String())
+	case <-daemonDone:
+		if daemonWaitErr != nil {
+			t.Fatalf("isolated daemon exited with error after lock: %v (stderr=%q)", daemonWaitErr, daemonStderr.String())
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("isolated daemon did not exit after control-plane lock")
