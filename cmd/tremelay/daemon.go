@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -43,10 +43,12 @@ const (
 
 	minIdleTimeout = time.Second
 	// A failed Accept is retried from floor to cap for at most limit.
-	acceptRetryFloor = 5 * time.Millisecond
-	acceptRetryCap   = time.Second
-	acceptRetryLimit = 30 * time.Second
-	maxIdleTimeout   = 24 * time.Hour
+	acceptRetryFloor      = 5 * time.Millisecond
+	acceptRetryCap        = time.Second
+	acceptRetryLimit      = 30 * time.Second
+	maxIdleTimeout        = 24 * time.Hour
+	maxDaemonConnections  = 64
+	defaultUnlockLifetime = 24 * time.Hour
 )
 
 // Client wait for daemon OK after sending the hello. Must cover one
@@ -111,11 +113,12 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	path := fs.String("vault", "", "vault file")
 	witness := fs.String("witness", "", "independent rollback witness file")
 	idle := fs.Duration("idle-timeout", time.Hour, "lock and exit after this much idle time")
+	lifetime := fs.Duration("max-unlock-time", defaultUnlockLifetime, "absolute unlock lifetime")
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
 	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
 	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
-		*idle < minIdleTimeout || *idle > maxIdleTimeout {
+		*idle < minIdleTimeout || *idle > maxIdleTimeout || *lifetime < minIdleTimeout || *lifetime > defaultUnlockLifetime {
 		fmt.Fprintln(stderr, daemonUsage)
 		return 2
 	}
@@ -146,19 +149,27 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stop()
 	witnessPath := resolveWitness(*witness, getenv)
 	if *mode == daemonModeIsolated {
-		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *alert, *isolatedCfg, getenv, stdin, stdout, stderr)
+		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, getenv, stdin, stdout, stderr)
 	}
-	return serveDaemonWithWitness(ctx, *path, witnessPath, *idle, *alert, getenv, stdin, stdout, stderr)
+	return serveDaemonWithOptions(ctx, *path, witnessPath, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }
 
 func serveDaemon(ctx context.Context, path string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return serveDaemonWithWitness(ctx, path, resolveWitness("", getenv), idle, alertCommand, getenv, stdin, stdout, stderr)
+	return serveDaemonWithOptions(ctx, path, resolveWitness("", getenv), idle, defaultUnlockLifetime, alertCommand, getenv, stdin, stdout, stderr)
 }
 
-// serveDaemonWithWitness unlocks once from the human's terminal and then holds
+func serveDaemonWithLifetime(ctx context.Context, path string, idle, lifetime time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return serveDaemonWithOptions(ctx, path, resolveWitness("", getenv), idle, lifetime, alertCommand, getenv, stdin, stdout, stderr)
+}
+
+func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return serveDaemonWithOptions(ctx, path, witness, idle, defaultUnlockLifetime, alertCommand, getenv, stdin, stdout, stderr)
+}
+
+// serveDaemonWithOptions unlocks once from the human's terminal and then holds
 // that Session in memory only. Nothing writes the passphrase or the unlocked
 // state to disk, so losing the process (including a reboot) locks the vault.
-func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveDaemonWithOptions(ctx context.Context, path, witness string, idle, lifetime time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -188,6 +199,8 @@ func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time
 		}
 		return fail("vault unlock failed")
 	}
+	absolute := time.NewTimer(lifetime)
+	defer absolute.Stop()
 	connCtx, cancelConns := context.WithCancel(ctx)
 	d := &daemon{
 		session: session,
@@ -216,6 +229,7 @@ func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time
 	case <-ctx.Done():
 	case <-d.locked:
 	case <-d.timer.C:
+	case <-absolute.C:
 	case <-session.Rekeyed():
 		fmt.Fprintln(stderr, errDaemonRekeyed.Error())
 	}
@@ -317,7 +331,10 @@ func (d *daemon) accept(listener net.Listener) {
 
 func (d *daemon) acceptWith(listener net.Listener, handler func(net.Conn)) {
 	err := acceptLoop(d.ctx, listener, acceptRetryLimit, func(conn net.Conn) {
-		d.enter()
+		if !d.enter() {
+			conn.Close()
+			return
+		}
 		d.conns.Add(1)
 		go func() {
 			defer d.conns.Done()
@@ -364,13 +381,17 @@ func acceptLoop(ctx context.Context, listener net.Listener, limit time.Duration,
 // enter and leave keep the idle deadline running only while no agent is
 // connected. A connection arriving exactly at expiry may still lose the race
 // and find a locked session, which is the fail-closed direction.
-func (d *daemon) enter() {
+func (d *daemon) enter() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.live >= maxDaemonConnections {
+		return false
+	}
 	d.live++
 	if d.live == 1 {
 		d.timer.Stop()
 	}
+	return true
 }
 
 func (d *daemon) leave() {
@@ -393,6 +414,8 @@ func (d *daemon) handle(conn net.Conn) {
 	if !daemonPeerAllowed(conn) {
 		return // A foreign peer gets no answer and no audit attribution.
 	}
+	stopHandshake := context.AfterFunc(d.ctx, func() { conn.Close() })
+	defer func() { stopHandshake() }()
 	if conn.SetDeadline(time.Now().Add(daemonHelloReadWait)) != nil {
 		return
 	}
@@ -422,11 +445,14 @@ func (d *daemon) handle(conn net.Conn) {
 		_, _ = io.WriteString(conn, daemonErr)
 		return
 	}
-	d.serveAuthenticated(conn, verb, principal)
+	d.serveAuthenticated(conn, verb, principal, stopHandshake)
 }
 
-func (d *daemon) serveAuthenticated(conn net.Conn, verb string, principal *vault.AgentPrincipal) {
+func (d *daemon) serveAuthenticated(conn net.Conn, verb string, principal *vault.AgentPrincipal, stopHandshake func() bool) {
 	if verb == daemonVerbSSHAgent {
+		if !stopHandshake() {
+			return
+		}
 		d.serveSSHAgent(conn, principal)
 		return
 	}
@@ -447,7 +473,11 @@ func (d *daemon) serveAuthenticated(conn net.Conn, verb string, principal *vault
 	if conn.SetDeadline(time.Time{}) != nil {
 		return
 	}
-	if err := endpoint.Serve(d.ctx, conn, conn); err != nil && !errors.Is(err, context.Canceled) {
+	if !stopHandshake() {
+		return
+	}
+	bounded := &idleConn{Conn: conn, idle: d.idle}
+	if err := endpoint.Serve(d.ctx, bounded, bounded); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(d.stderr, errDaemonSession.Error())
 		d.checkTerminal(err)
 	}
@@ -475,10 +505,30 @@ func (d *daemon) serveSSHAgent(conn net.Conn, principal *vault.AgentPrincipal) {
 	}
 	stop := context.AfterFunc(d.ctx, func() { conn.Close() })
 	defer stop()
-	if err := agent.Serve(conn); err != nil && d.ctx.Err() == nil {
+	if err := agent.Serve(&idleConn{Conn: conn, idle: d.idle}); err != nil && d.ctx.Err() == nil {
 		fmt.Fprintln(d.stderr, errDaemonSession.Error())
 		d.checkTerminal(err)
 	}
+}
+
+// idleConn bounds each blocked read or write once authentication completes.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleConn) Read(p []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *idleConn) Write(p []byte) (int, error) {
+	if err := c.Conn.SetWriteDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
 }
 
 // checkTerminal locks and exits when this session can never serve again.

@@ -19,7 +19,7 @@ func validateIsolatedTargetPlatform(_ func(string) string, _ string, _ uint32) e
 // Isolated broker mode requires Linux-specific peer-credential and file-custody
 // verification (ADR 0033). Other platforms explicitly fail closed and never
 // silently fall back to desktop mode.
-func serveIsolatedDaemon(_ context.Context, _, _ string, _ time.Duration, _, _ string, _ func(string) string, _ io.Reader, _, stderr io.Writer) int {
+func serveIsolatedDaemon(_ context.Context, _, _ string, _, _ time.Duration, _, _ string, _ func(string) string, _ io.Reader, _, stderr io.Writer) int {
 	fmt.Fprintln(stderr, errIsolatedUnsupported.Error())
 	return 1
 }

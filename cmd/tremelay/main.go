@@ -93,7 +93,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay grant revoke --path PATH --id ID
   tremelay capability list --path PATH --agent ID
   tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE
-  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
+  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
   tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay ssh-agent --token-file PATH [--socket /absolute/path] [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay lock

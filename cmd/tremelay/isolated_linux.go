@@ -661,7 +661,7 @@ func readPipePassphrase(ctx context.Context, r io.Reader) ([]byte, error) {
 	}
 }
 
-func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle time.Duration, alertCommand, configPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -728,6 +728,8 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 			return fail(errIsolatedAgentUnknown.Error())
 		}
 	}
+	absolute := time.NewTimer(lifetime)
+	defer absolute.Stop()
 	connCtx, cancelConns := context.WithCancel(ctx)
 	d := &daemon{
 		session: session,
@@ -765,6 +767,7 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 	case <-ctx.Done():
 	case <-d.locked:
 	case <-d.timer.C:
+	case <-absolute.C:
 	case <-session.Rekeyed():
 		fmt.Fprintln(stderr, errDaemonRekeyed.Error())
 	}
@@ -810,6 +813,8 @@ func (d *daemon) handleControl(conn net.Conn) {
 	if !daemonPeerAllowed(conn) {
 		return
 	}
+	stopHandshake := context.AfterFunc(d.ctx, func() { conn.Close() })
+	defer func() { stopHandshake() }()
 	if conn.SetDeadline(time.Now().Add(daemonHelloReadWait)) != nil {
 		return
 	}
@@ -832,6 +837,8 @@ func (d *daemon) handleIsolatedAgent(conn net.Conn, binding isolatedAgentBinding
 	if binding.UID == 0 || binding.UID == uint32(os.Getuid()) || !peerHasUID(conn, binding.UID) {
 		return // Unmapped or foreign peer gets no answer and no audit attribution.
 	}
+	stopHandshake := context.AfterFunc(d.ctx, func() { conn.Close() })
+	defer func() { stopHandshake() }()
 	if conn.SetDeadline(time.Now().Add(daemonHelloReadWait)) != nil {
 		return
 	}
@@ -851,9 +858,12 @@ func (d *daemon) handleIsolatedAgent(conn net.Conn, binding isolatedAgentBinding
 		_, _ = io.WriteString(conn, daemonErr)
 		return
 	}
-	d.enter()
+	if !d.enter() {
+		_, _ = io.WriteString(conn, daemonErr)
+		return
+	}
 	defer d.leave()
-	d.serveAuthenticated(conn, verb, principal)
+	d.serveAuthenticated(conn, verb, principal, stopHandshake)
 }
 
 // daemonDialIsolated connects an agent client to an isolated broker socket and
