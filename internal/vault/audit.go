@@ -53,6 +53,11 @@ const (
 	// a version-1 row: no field of it names what was archived. The cut is in
 	// the sealed document. See ADR 0029.
 	actionArchive = "audit_archive"
+	// actionWitnessInit and actionWitnessReset record hardened rollback-witness
+	// enrollment and explicit owner-authorized emergency reset. Both are
+	// version-1 rows carrying no filesystem paths or secrets. See ADR 0034.
+	actionWitnessInit  = "witness_init"
+	actionWitnessReset = "witness_reset"
 
 	resultAllowed           = "allowed"
 	resultDenied            = "denied"
@@ -159,19 +164,27 @@ func VerifyAuditArchive(vaultPath string, passphrase []byte, archives ...string)
 }
 
 func verifyAudit(vaultPath string, passphrase []byte) (string, *auditBase, string, error) {
-	db, header, events, err := loadVaultForVerify(vaultPath)
+	tip, header, _, base, err := verifyAuditFull(vaultPath, passphrase)
 	if err != nil {
 		return "", nil, "", err
 	}
+	return tip, base, header.ID, nil
+}
+
+func verifyAuditFull(vaultPath string, passphrase []byte) (string, fileHeader, []auditEvent, *auditBase, error) {
+	db, header, events, err := loadVaultForVerify(vaultPath)
+	if err != nil {
+		return "", fileHeader{}, nil, nil, err
+	}
 	defer db.Close()
 	if err := validatePassphrase(passphrase); err != nil {
-		return "", nil, "", err
+		return "", fileHeader{}, nil, nil, err
 	}
 	kek := deriveKEK(passphrase, header.KDF)
 	defer wipe(kek)
 	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAAD(header.ID))
 	if err != nil {
-		return "", nil, "", ErrUnauthenticated
+		return "", fileHeader{}, nil, nil, ErrUnauthenticated
 	}
 	defer wipe(dek)
 	// openDocument authenticates the sealed document under the plaintext audit
@@ -180,10 +193,10 @@ func verifyAudit(vaultPath string, passphrase []byte) (string, *auditBase, strin
 	// verification here, not a clean tip.
 	doc, _, err := openDocument(dek, header, events)
 	if err != nil {
-		return "", nil, "", ErrAudit
+		return "", fileHeader{}, nil, nil, ErrAudit
 	}
 	defer wipeCredentials(doc.Credentials)
-	return events[len(events)-1].Hash, doc.AuditBase, header.ID, nil
+	return events[len(events)-1].Hash, header, events, doc.AuditBase, nil
 }
 
 func eventHash(prev []byte, seq uint64, timeStr, action, vaultID, credID, credType, result string) []byte {
@@ -450,7 +463,7 @@ func knownAction(action string) bool {
 		actionDaemonAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
 		actionBroker, actionLocalAttest, actionSSHUserAuth, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
-		actionHealthGet, actionHealthList, actionArchive:
+		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
 	default:
 		return false
@@ -497,6 +510,9 @@ func validAuditShape(ev auditEvent) error {
 			return ErrAudit
 		}
 		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" {
+			return ErrAudit
+		}
+		if (ev.Action == actionWitnessInit || ev.Action == actionWitnessReset) && (ev.CredID != "" || ev.CredType != "") {
 			return ErrAudit
 		}
 		return nil

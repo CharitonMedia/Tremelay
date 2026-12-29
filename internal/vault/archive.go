@@ -142,7 +142,7 @@ func (s *Session) ArchiveAudit(outPath string, keep int) (AuditArchive, error) {
 		// A commit that retired the session says more than the refusal to
 		// adopt that follows from it.
 		cause := err
-		if aerr != nil && !errors.Is(err, ErrCorrupt) {
+		if aerr != nil && !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrWitness) {
 			cause = aerr
 		}
 		// Rows at or before the base this session holds left in a cut made

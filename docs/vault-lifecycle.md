@@ -157,9 +157,103 @@ Exit status:
 - 4 on restore: publication rollback durability is uncertain; the target may reappear after a crash, so inspect and reconcile before any retry or cutover
 
 No command automatically activates the restored vault. Run only one active instance.
-A successful restore is not proof of freshness: an old snapshot with its original
-old checkpoint still restores. A newer checkpoint rejects an older artifact. This
-cannot recover a lost passphrase, lost checkpoint, lost owner, or compromised host.
-Windows directory-entry durability remains bounded by OS/filesystem support.
-See [ADR 0019](adr/0019-human-vault-lifecycle.md) and
-[the backup design](m9b-local-backup.md) for exact limits.
+In legacy mode (without a rollback witness), a successful restore is not proof of
+freshness: an old snapshot with its original old checkpoint still restores. A newer
+checkpoint rejects an older artifact. In hardened witness mode below, an older
+snapshot paired with its valid historical checkpoint is refused on both restore and
+fresh unlock. This cannot recover a lost passphrase, lost checkpoint, lost owner, or
+compromised host. Windows directory-entry durability remains bounded by OS/filesystem
+support. See [ADR 0019](adr/0019-human-vault-lifecycle.md),
+[the backup design](m9b-local-backup.md), and
+[ADR 0034](adr/0034-independent-rollback-witness.md) for exact limits.
+
+## Independent rollback witness (hardened mode)
+
+Without a rollback witness (desktop/legacy mode), restoring an authentic older
+vault copy together with its historical checkpoint can reinstate grants or
+agent tokens that were revoked later. Hardened mode pairs a vault with an
+independently protected monotonic witness file recording the vault identity and
+latest authenticated audit sequence and hash ([ADR 0034](adr/0034-independent-rollback-witness.md)).
+
+### Provision and enroll
+
+Place the witness directory outside the vault directory (not a sibling file and
+not a subdirectory of the vault directory) with owner-only permissions (`0700`
+on Unix; a protected owner-only DACL on Windows). In isolated service mode,
+provision the witness directory under the broker account outside any
+agent-writable location.
+
+```sh
+tremelay witness mkdir --dir /canonical/protected-witness
+
+# Create a new hardened vault bound to the witness:
+tremelay vault create --path /canonical/vaults/vault.db --witness /canonical/protected-witness/vault.witness
+
+# Or enroll an existing legacy vault:
+tremelay witness init --path /canonical/vaults/vault.db --witness /canonical/protected-witness/vault.witness
+```
+
+Once enrolled, the vault seals `witness_required` inside its encrypted document.
+Pass `--witness /canonical/protected-witness/vault.witness` (or set
+`TREMELAY_WITNESS`) on `tremelay daemon`, human CLI commands, `vault
+change-passphrase`, `audit archive`, `audit verify`, and `vault restore`.
+Omitting `--witness` on a hardened vault fails closed rather than silently
+downgrading to legacy mode.
+
+Inspect witness status without unlocking:
+
+```sh
+tremelay witness status --witness /canonical/protected-witness/vault.witness
+```
+
+### Backup, restore, archive, and rekey with a witness
+
+- `vault backup` remains read-only and produces a `Checkpoint` as usual.
+- `vault restore --input SNAP.db --path /canonical/restored/vault.db --checkpoint-file SNAP.cp --witness /canonical/protected-witness/vault.witness`
+  verifies the checkpoint, passphrase, and witness before publishing. An older
+  snapshot paired with its valid historical checkpoint is refused.
+- `audit archive --witness ...`, `audit verify --witness ... --archive ...`, and
+  `vault change-passphrase --witness ...` all keep the witness synchronized
+  through the crash-recoverable prepare/commit/finalize protocol.
+
+### Emergency recovery when only an older backup survives
+
+Normal restore and unlock never silently bless an older backup. If the live
+vault is permanently lost and you knowingly choose to recover from an older
+snapshot (accepting that revocations or rotations performed after that snapshot
+must be re-applied before agents resume):
+
+```sh
+# 1. Restore the older snapshot explicitly without witness verification.
+#    The vault remains witness-required and still refuses normal unlock.
+tremelay vault restore \
+  --input /canonical/backups/old.db \
+  --path /canonical/restored/vault.db \
+  --checkpoint-file /independent/checkpoints/old.cp \
+  --allow-emergency-unwitnessed-restore
+
+# 2. Explicitly authorize resetting the witness (authenticates passphrase and
+#    appends a witness_reset audit row).
+tremelay witness reset \
+  --path /canonical/restored/vault.db \
+  --witness /canonical/protected-witness/vault.witness \
+  --confirm-rollback-reset
+
+# 3. Verify, then re-apply any revocations/rotations before starting the daemon.
+tremelay audit verify \
+  --path /canonical/restored/vault.db \
+  --witness /canonical/protected-witness/vault.witness
+```
+
+### Remaining security limitations
+
+- The witness is a local OS-protected file. A same-host OS administrator or a
+  whole-machine/VM snapshot rollback that reverts both the vault and witness
+  together is outside this local boundary; resisting full-host rollback requires
+  an off-host witness.
+- On a single-user desktop where agents run under your own OS account, the
+  witness stops accidental stale restores and enforces separate-directory
+  custody; preventing an agent process from writing the witness requires OS
+  account isolation.
+- On Windows, directory-entry crash durability depends on OS/filesystem support
+  (file buffers are flushed on every write).

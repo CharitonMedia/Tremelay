@@ -61,7 +61,14 @@ func cmdRestore(args []string, getenv func(string) string, stdin io.Reader, stdo
 	input := fs.String("input", "", "backup artifact")
 	path := fs.String("path", "", "new destination vault file")
 	checkpointFile := fs.String("checkpoint-file", "", "independently retained current checkpoint")
+	witness := fs.String("witness", "", "independent rollback witness file")
+	allowEmergency := fs.Bool("allow-emergency-unwitnessed-restore", false, "explicit emergency recovery restore without witness verification")
 	if err := fs.Parse(args); err != nil || *input == "" || *path == "" || *checkpointFile == "" || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "invalid vault restore arguments")
+		return 2
+	}
+	w := resolveWitness(*witness, getenv)
+	if *allowEmergency && w != "" {
 		fmt.Fprintln(stderr, "invalid vault restore arguments")
 		return 2
 	}
@@ -82,7 +89,15 @@ func cmdRestore(args []string, getenv func(string) string, stdin io.Reader, stdo
 	safeErr := vault.RedactingWriter{Dst: stderr, Redactor: red}
 	logger := log.New(safeErr, "", 0)
 	// Restore authenticates without opening a session or changing the artifact.
-	err = vault.Restore(*input, *path, pass, cp, logger)
+	switch {
+	case w != "":
+		err = vault.RestoreWithWitness(*input, *path, w, pass, cp, logger)
+	case *allowEmergency:
+		fmt.Fprintln(safeErr, "warning: emergency unwitnessed restore does not verify rollback freshness; run tremelay witness reset before unlocking")
+		err = vault.RestoreForEmergencyRecovery(*input, *path, pass, cp, true, logger)
+	default:
+		err = vault.Restore(*input, *path, pass, cp, logger)
+	}
 	return reportRestoreResult(err, stdout, safeErr)
 }
 

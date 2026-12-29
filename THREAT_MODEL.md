@@ -130,7 +130,39 @@ undecided and out of scope.
 
 M9b copies one local SQLite vault with the driver's online backup API and restores that copy only when the host presents the existing passphrase and a checkpoint kept outside the file. The checkpoint binds vault identity, the audit tip including a valid locked-denial suffix, and the artifact digest. A filename, a sibling manifest, or a successful decrypt does not establish that the snapshot is current.
 
-The host is trusted to supply the current checkpoint, quiesce the source, and run one active instance. This reference does not enforce those duties across other processes or machines. An old authentic snapshot and the checkpoint issued for it still match. That pair is not detected as stale. A checkpoint the host treats as newer rejects every older artifact. Restore does not merge stale state, reissue authority, or fail over. It does not recover a lost passphrase or a compromised host. Backup and restore are not agent operations and do not append an audit row. A later unlock of a restored file remains an ordinary open.
+The host is trusted to supply the current checkpoint, quiesce the source, and run one active instance. This reference does not enforce those duties across other processes or machines. In desktop/legacy mode (without a rollback witness), an old authentic snapshot and the checkpoint issued for it still match and are not detected as stale. In hardened witness mode ([ADR 0034](docs/adr/0034-independent-rollback-witness.md)), `RestoreWithWitness` and fresh unlock refuse any older or divergent snapshot even when paired with its valid historical checkpoint. A checkpoint the host treats as newer rejects every older artifact. Restore does not merge stale state, reissue authority, or fail over. It does not recover a lost passphrase or a compromised host. Backup and restore are not agent operations and do not append an audit row. A later unlock of a restored file remains an ordinary open.
+
+## Independent rollback witness limits
+
+[ADR 0034](docs/adr/0034-independent-rollback-witness.md) adds an opt-in
+hardened mode backed by an independently protected persistent witness file
+recording vault identity and authenticated audit sequence/hash, synchronized
+with vault commits via an exclusive cross-process lock and a crash-recoverable
+prepare/commit/finalize state machine. Hardened vaults seal `witness_required`
+inside the DEK-authenticated document so legacy unlock and unwitnessed restore
+cannot silently downgrade them. Fresh unlock, daemon startup, pre-operation
+session checks, and `RestoreWithWitness` fail closed on missing, inaccessible,
+improperly protected, corrupt, stale, or divergent witnesses (including
+equal-sequence and higher-sequence forks and wrong vault IDs), preventing an
+older vault plus its valid historical checkpoint from reinstating revoked
+grants or tokens. External operations are withheld until witness finalization
+succeeds.
+
+Remaining limits: the witness is a local OS-protected file, not an external
+remote service. A same-host OS administrator or a whole-host disk/VM snapshot
+rollback that reverts both the vault and the protected witness directory
+together defeats local rollback protection; defending against administrator or
+whole-host rollback requires an off-host witness outside this design. On a
+single-user desktop where agents run under the same OS account, the witness
+prevents accidental stale restores and enforces separate-directory placement,
+while cross-principal write isolation requires running the broker under a
+separate OS account whose vault and witness directories agents cannot write.
+Windows directory-entry fsync durability remains bounded by OS/filesystem
+support (as in ADR 0016). Emergency recovery of an older backup requires
+explicit owner authorization (`--allow-emergency-unwitnessed-restore` followed
+by `tremelay witness reset --confirm-rollback-reset` with passphrase
+authentication) and records an explicit `witness_reset` audit event; it is
+never automatic and never exposed to agents.
 
 ## Passphrase-change limits
 

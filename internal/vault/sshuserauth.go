@@ -324,7 +324,7 @@ func (a *SSHUserAuth) record(ev auditEvent, result string, resp []byte) ([]byte,
 }
 
 func stopSSH(err error) bool {
-	return errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrStale) || errors.Is(err, ErrAudit) || errors.Is(err, ErrIO) || errors.Is(err, ErrCorrupt)
+	return errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrStale) || errors.Is(err, ErrAudit) || errors.Is(err, ErrIO) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrWitness)
 }
 
 // fixedStreamErr drops reader and writer text. A short frame is ErrInvalid.

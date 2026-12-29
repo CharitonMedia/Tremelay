@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -107,6 +107,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // Never reflect flag values into diagnostics.
 	path := fs.String("vault", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	idle := fs.Duration("idle-timeout", time.Hour, "lock and exit after this much idle time")
 	lifetime := fs.Duration("max-unlock-time", defaultUnlockLifetime, "absolute unlock lifetime")
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
@@ -125,17 +126,25 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stopPipe()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveDaemonWithLifetime(ctx, *path, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
+	return serveDaemonWithOptions(ctx, *path, resolveWitness(*witness, getenv), *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }
 
-// serveDaemon unlocks once from the human's terminal and then holds that
-// Session in memory only. Nothing writes the passphrase or the unlocked state
-// to disk, so losing the process (including a reboot) locks the vault.
 func serveDaemon(ctx context.Context, path string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return serveDaemonWithLifetime(ctx, path, idle, defaultUnlockLifetime, alertCommand, getenv, stdin, stdout, stderr)
+	return serveDaemonWithOptions(ctx, path, resolveWitness("", getenv), idle, defaultUnlockLifetime, alertCommand, getenv, stdin, stdout, stderr)
 }
 
 func serveDaemonWithLifetime(ctx context.Context, path string, idle, lifetime time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return serveDaemonWithOptions(ctx, path, resolveWitness("", getenv), idle, lifetime, alertCommand, getenv, stdin, stdout, stderr)
+}
+
+func serveDaemonWithWitness(ctx context.Context, path, witness string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return serveDaemonWithOptions(ctx, path, witness, idle, defaultUnlockLifetime, alertCommand, getenv, stdin, stdout, stderr)
+}
+
+// serveDaemonWithOptions unlocks once from the human's terminal and then holds
+// that Session in memory only. Nothing writes the passphrase or the unlocked
+// state to disk, so losing the process (including a reboot) locks the vault.
+func serveDaemonWithOptions(ctx context.Context, path, witness string, idle, lifetime time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -152,9 +161,17 @@ func serveDaemonWithLifetime(ctx context.Context, path string, idle, lifetime ti
 	}
 	// No logger: passphrase bytes must not become a retained redactor copy,
 	// and this process outlives every other CLI command.
-	session, err := vault.Unlock(path, pass, nil)
+	var session *vault.Session
+	if witness != "" {
+		session, err = vault.UnlockWithWitness(path, witness, pass, nil)
+	} else {
+		session, err = vault.Unlock(path, pass, nil)
+	}
 	vault.Wipe(pass)
 	if err != nil {
+		if errors.Is(err, vault.ErrWitness) {
+			return fail(vault.ErrWitness.Error())
+		}
 		return fail("vault unlock failed")
 	}
 	absolute := time.NewTimer(lifetime)
@@ -458,7 +475,7 @@ func (c *idleConn) Write(p []byte) (int, error) {
 // trusted again serves nobody, so the daemon zeroises it and says so instead
 // of refusing calls indefinitely.
 func (d *daemon) checkTerminal(err error) {
-	if errors.Is(err, vault.ErrCorrupt) || errors.Is(err, vault.ErrAudit) {
+	if errors.Is(err, vault.ErrCorrupt) || errors.Is(err, vault.ErrAudit) || errors.Is(err, vault.ErrWitness) {
 		fmt.Fprintln(d.stderr, errDaemonTerminal.Error())
 		d.fault.Store(true)
 		d.requestLock()

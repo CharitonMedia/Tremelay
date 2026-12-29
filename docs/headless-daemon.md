@@ -72,6 +72,8 @@ to reconnect for that to happen.
 
 ```sh
 tremelay daemon --vault /absolute/vault.db --idle-timeout 8h
+# Hardened rollback-witness mode (see docs/vault-lifecycle.md and ADR 0034):
+tremelay daemon --vault /absolute/vault.db --witness /absolute/protected-witness/vault.witness --idle-timeout 8h
 ```
 
 At a terminal it prompts for the passphrase with no echo (see [Passphrase from
@@ -89,11 +91,19 @@ committed at the same moment and nothing of your command was written: run it
 again.
 
 The daemon still locks and exits when it cannot verify the file — a tampered
-document, a broken audit chain, a rolled-back audit head, or a chain that no
+document, a broken audit chain, a rolled-back audit head, a missing/tampered/
+mismatched rollback witness, or a chain that no
 longer contains the audit event the daemon last served, which is what an
 older copy of the vault restored underneath it looks like. That exit, and the
 one after an endpoint that stopped accepting connections, has status 1. An
 ordinary lock, the idle timeout and a signal exit with status 0.
+
+When the vault is enrolled in hardened witness mode (`--witness` or
+`TREMELAY_WITNESS`), the daemon verifies the witness on startup and before
+every operation, synchronizes commits with the human CLI under an exclusive
+witness lock, and refuses to start against a stale or divergent vault snapshot
+even after a restart. See [vault lifecycle](vault-lifecycle.md#independent-rollback-witness-hardened-mode)
+and [ADR 0034](adr/0034-independent-rollback-witness.md).
 
 ## Passphrase from the environment
 
