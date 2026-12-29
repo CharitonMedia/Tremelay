@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,7 +24,56 @@ const (
 	isolatedModeSupported     = true
 	maxIsolatedPassphraseLine = 4096
 	maxSymlinkHops            = 16
+
+	// Admission bounds for isolated mode so a single mapped agent UID cannot
+	// exhaust broker file descriptors or starve other agents before or after
+	// token authentication.
+	isolatedMaxGlobalConns   = 64
+	isolatedMaxPerAgentConns = 8
+	isolatedMaxControlConns  = 4
 )
+
+// isolatedAdmission enforces global and per-UID connection ceilings before any
+// goroutine is spawned or handshake bytes are read.
+type isolatedAdmission struct {
+	globalCap int
+	perUIDCap int
+	mu        sync.Mutex
+	total     int
+	perUID    map[uint32]int
+}
+
+func newIsolatedAdmission(globalCap, perUIDCap int) *isolatedAdmission {
+	return &isolatedAdmission{
+		globalCap: globalCap,
+		perUIDCap: perUIDCap,
+		perUID:    make(map[uint32]int),
+	}
+}
+
+func (a *isolatedAdmission) tryAcquire(uid uint32) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.total >= a.globalCap || a.perUID[uid] >= a.perUIDCap {
+		return false
+	}
+	a.total++
+	a.perUID[uid]++
+	return true
+}
+
+func (a *isolatedAdmission) release(uid uint32) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.total > 0 {
+		a.total--
+	}
+	if n := a.perUID[uid]; n <= 1 {
+		delete(a.perUID, uid)
+	} else {
+		a.perUID[uid] = n - 1
+	}
+}
 
 func validateIsolatedTargetPlatform(getenv func(string) string, socketFlag string, brokerUID uint32) error {
 	if brokerUID == 0 || brokerUID == uint32(os.Getuid()) {
@@ -687,11 +737,15 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath string, idle time.Durati
 		locked:  make(chan struct{}),
 	}
 	defer d.timer.Stop()
-	d.conns.Go(func() { d.acceptWith(endpoints.control, d.handleControl) })
+	agentSlots := newIsolatedAdmission(isolatedMaxGlobalConns, isolatedMaxPerAgentConns)
+	controlSlots := newIsolatedAdmission(isolatedMaxControlConns, isolatedMaxControlConns)
+	d.conns.Go(func() {
+		d.acceptIsolated(endpoints.control, controlSlots, brokerUID, d.handleControl)
+	})
 	for _, ep := range endpoints.agents {
 		ep := ep
 		d.conns.Go(func() {
-			d.acceptWith(ep.listener, func(conn net.Conn) {
+			d.acceptIsolated(ep.listener, agentSlots, ep.binding.UID, func(conn net.Conn) {
 				d.handleIsolatedAgent(conn, ep.binding)
 			})
 		})
@@ -720,6 +774,30 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath string, idle time.Durati
 	return 0
 }
 
+// acceptIsolated bounds concurrent connections globally and per UID before
+// allocating a handler goroutine, and does not touch idle-timeout accounting
+// until a connection actually authenticates (stopping silent pre-auth sockets
+// from defeating --idle-timeout or exhausting broker FDs).
+func (d *daemon) acceptIsolated(listener net.Listener, slots *isolatedAdmission, bucketUID uint32, handler func(net.Conn)) {
+	err := acceptLoop(d.ctx, listener, acceptRetryLimit, func(conn net.Conn) {
+		if !slots.tryAcquire(bucketUID) {
+			_ = conn.Close()
+			return
+		}
+		d.conns.Add(1)
+		go func() {
+			defer d.conns.Done()
+			defer slots.release(bucketUID)
+			handler(conn)
+		}()
+	})
+	if err != nil {
+		fmt.Fprintln(d.stderr, err.Error())
+		d.fault.Store(true)
+		d.requestLock()
+	}
+}
+
 // handleControl serves the broker-only control socket in isolated mode. Only
 // the broker's own UID may connect, and LOCK is the sole accepted verb.
 func (d *daemon) handleControl(conn net.Conn) {
@@ -743,7 +821,7 @@ func (d *daemon) handleControl(conn net.Conn) {
 // handleIsolatedAgent serves one per-agent socket. Every accepted connection
 // must carry the exact kernel-verified UID provisioned for this endpoint, LOCK
 // is unconditionally refused, and the bearer token must resolve to the exact
-// mapped agent ID.
+// mapped agent ID. Idle accounting begins only after authentication succeeds.
 func (d *daemon) handleIsolatedAgent(conn net.Conn, binding isolatedAgentBinding) {
 	defer conn.Close()
 	if binding.UID == 0 || binding.UID == uint32(os.Getuid()) || !peerHasUID(conn, binding.UID) {
@@ -768,6 +846,8 @@ func (d *daemon) handleIsolatedAgent(conn net.Conn, binding isolatedAgentBinding
 		_, _ = io.WriteString(conn, daemonErr)
 		return
 	}
+	d.enter()
+	defer d.leave()
 	d.serveAuthenticated(conn, verb, principal)
 }
 

@@ -127,6 +127,11 @@ Before requesting the passphrase, isolated startup verifies:
   unattributed `daemon_auth / denied` row (empty `agent_id`). No `allowed` row
   is written, agent B is never falsely attributed, and pacing charges the
   shared unknown-token budget rather than agent B's budget.
+* **Pre-auth admission and idle-timeout bounds:** Isolated agent listeners
+  enforce global (`64`) and per-UID (`8`) concurrent connection ceilings before
+  spawning a handler goroutine, and idle-timeout accounting begins only after
+  bound token authentication succeeds, so silent unauthenticated sockets cannot
+  starve other agents or defeat `--idle-timeout`.
 * **Client side (`tremelay mcp --daemon`, `tremelay ssh-agent`):**
   Agents opt in explicitly via `--broker-uid UID` (or `TREMELAY_BROKER_UID`)
   plus `--daemon-socket PATH` (or `TREMELAY_DAEMON_SOCKET`). Isolated clients

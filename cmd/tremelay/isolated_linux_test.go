@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -362,6 +363,90 @@ func TestIsolatedClientVerificationLinux(t *testing.T) {
 	if got != want {
 		t.Fatalf("isolated ssh-agent default socket = %q, want %q", got, want)
 	}
+}
+
+// TestIsolatedAdmissionAndIdleAccounting verifies that pre-auth connections
+// are bounded both globally and per UID (so one agent cannot starve another)
+// and that silent unauthenticated connections do not stop --idle-timeout.
+func TestIsolatedAdmissionAndIdleAccounting(t *testing.T) {
+	adm := newIsolatedAdmission(3, 2)
+	if !adm.tryAcquire(2002) || !adm.tryAcquire(2002) {
+		t.Fatal("first two slots for agent A should succeed")
+	}
+	if adm.tryAcquire(2002) {
+		t.Fatal("third slot for agent A exceeded per-UID cap")
+	}
+	// Agent B is unaffected by Agent A hitting its per-UID cap.
+	if !adm.tryAcquire(2003) {
+		t.Fatal("agent B was starved by agent A")
+	}
+	// Global cap (3) now blocks any further connection.
+	if adm.tryAcquire(2004) {
+		t.Fatal("global cap was not enforced")
+	}
+	adm.release(2002)
+	if !adm.tryAcquire(2004) {
+		t.Fatal("released slot was not reusable")
+	}
+
+	// Verify acceptIsolated drops excess connections before spawning handlers
+	// and never stops the daemon's idle timer for unauthenticated sockets.
+	sock := filepath.Join(socketDir(t), "idle.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := &daemon{
+		stderr: io.Discard,
+		ctx:    ctx,
+		idle:   120 * time.Millisecond,
+		timer:  time.NewTimer(120 * time.Millisecond),
+		locked: make(chan struct{}),
+	}
+	defer d.timer.Stop()
+	slots := newIsolatedAdmission(2, 1)
+	releaseHandler := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	d.conns.Go(func() {
+		d.acceptIsolated(ln, slots, 2002, func(c net.Conn) {
+			defer c.Close()
+			entered <- struct{}{}
+			<-releaseHandler
+		})
+	})
+	c1, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	<-entered
+
+	// Second connection from same UID exceeds per-UID cap (1) and is closed immediately.
+	c2, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := c2.Read(one[:]); err == nil {
+		t.Fatal("excess connection above per-UID cap was not closed")
+	}
+
+	// Even with c1 open and silent, the idle timer MUST still fire because c1
+	// has not authenticated.
+	select {
+	case <-d.timer.C:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unauthenticated connection defeated idle timer")
+	}
+	close(releaseHandler)
+	cancel()
+	ln.Close()
+	d.conns.Wait()
 }
 
 // TestIsolatedBrokerRealOSIdentities proves ADR 0033 end to end on Linux using
