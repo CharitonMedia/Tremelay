@@ -519,7 +519,7 @@ func TestDeliverPendingBatchArchiveDuringCallback(t *testing.T) {
 	}()
 
 	<-started
-	archivePath := filepath.Join(t.TempDir(), "audit.jsonl")
+	archivePath := filepath.Join(canonicalExisting(t, t.TempDir()), "audit.jsonl")
 	other, err := Unlock(e.path, e.pass, nil)
 	if err != nil {
 		t.Fatal(err)
