@@ -197,19 +197,23 @@ sudo sh -c 'systemd-ask-password "Tremelay vault passphrase:" | \
 ### Hardened `systemd` service template
 
 Because `/run` is a `tmpfs` cleared on reboot, use `tmpfiles.d` to recreate
-the `0700` control directory and `2750` per-agent directories on boot:
+the `0700` control directory, a `0600` broker-owned unlock FIFO inside it, and
+the `2750` per-agent directories on boot:
 
 ```ini
 # /etc/tmpfiles.d/tremelay.conf
-d /run/tremelay                0755 root     root     -
-d /run/tremelay/control        0700 tremelay tremelay -
-d /run/tremelay/agents         0755 root     root     -
-d /run/tremelay/agents/agent-a 2750 tremelay agent-a  -
-d /run/tremelay/agents/agent-b 2750 tremelay agent-b  -
+d /run/tremelay                    0755 root     root     -
+d /run/tremelay/control            0700 tremelay tremelay -
+p /run/tremelay/control/unlock.fifo 0600 tremelay tremelay -
+d /run/tremelay/agents             0755 root     root     -
+d /run/tremelay/agents/agent-a     2750 tremelay agent-a  -
+d /run/tremelay/agents/agent-b     2750 tremelay agent-b  -
 ```
 
-Example unit (unlocks via a private pipe or administrator prompt; never uses
-`Environment=TREMELAY_PASSPHRASE=...`):
+Example unit (reads unlock input from the broker-only `0600` FIFO inside
+`/run/tremelay/control`, which `isolatedPassphrase` accepts as a private
+broker-owned pipe; never uses `Environment=TREMELAY_PASSPHRASE=...` or
+systemd's default `/dev/null` stdin):
 
 ```ini
 # /etc/systemd/system/tremelay-broker.service
@@ -221,11 +225,11 @@ After=local-fs.target systemd-tmpfiles-setup.service
 Type=simple
 User=tremelay
 Group=tremelay
-ExecStart=/usr/local/bin/tremelay daemon \
+ExecStart=/bin/sh -c 'exec /usr/local/bin/tremelay daemon \
   --vault /var/lib/tremelay/vault.db \
   --mode isolated \
   --isolated-config /etc/tremelay/isolated.json \
-  --idle-timeout 8h
+  --idle-timeout 8h < /run/tremelay/control/unlock.fifo'
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -237,6 +241,14 @@ ReadOnlyPaths=/etc/tremelay/isolated.json
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LimitCORE=0
 UMask=0077
+```
+
+Start and unlock the service as an administrator without placing the
+passphrase in environment variables, argv, or a regular file:
+
+```bash
+sudo systemctl start --no-block tremelay-broker.service
+sudo sh -c 'systemd-ask-password "Tremelay vault passphrase:" > /run/tremelay/control/unlock.fifo'
 ```
 
 ## 5. Connecting isolated agents (MCP and SSH)
