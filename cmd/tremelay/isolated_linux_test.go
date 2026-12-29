@@ -687,10 +687,7 @@ func TestIsolatedBrokerRealOSIdentities(t *testing.T) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var row struct {
-			Result  string `json:"Result"`
-			AgentID string `json:"AgentID"`
-		}
+		var row vault.AuditRecord
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			t.Fatalf("impersonation audit row %q: %v", line, err)
 		}
@@ -902,10 +899,7 @@ func TestIsolatedBrokerRealOSIdentities(t *testing.T) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var row struct {
-			Result  string `json:"Result"`
-			AgentID string `json:"AgentID"`
-		}
+		var row vault.AuditRecord
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			t.Fatalf("audit row json %q: %v", line, err)
 		}
@@ -1420,6 +1414,19 @@ func runAs(uid, gid uint32, env []string, stdin io.Reader, bin string, args ...s
 	return strings.TrimSpace(string(out)), err
 }
 
+func runAsStdout(uid, gid uint32, env []string, bin string, args ...string) (string, string, error) {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: uid, Gid: gid},
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), err
+}
+
 func runAsWithPipePass(uid, gid uint32, env []string, pass, bin string, args ...string) (string, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = env
@@ -1444,9 +1451,9 @@ func runAsWithPipePass(uid, gid uint32, env []string, pass, bin string, args ...
 
 func runAsOK(t *testing.T, uid, gid uint32, env []string, bin string, args ...string) string {
 	t.Helper()
-	out, err := runAs(uid, gid, env, nil, bin, args...)
+	out, errOut, err := runAsStdout(uid, gid, env, bin, args...)
 	if err != nil {
-		t.Fatalf("%s %v (uid=%d) failed: %v\n%s", bin, args, uid, err, out)
+		t.Fatalf("%s %v (uid=%d) failed: %v\nstdout=%s\nstderr=%s", bin, args, uid, err, out, errOut)
 	}
 	return out
 }
