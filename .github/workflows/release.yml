@@ -36,9 +36,27 @@ jobs:
         with:
           go-version: '1.26.12'
           check-latest: false
+      - name: Resolve dry-run artifact label
+        id: label
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            label=$REF_NAME
+          else
+            label=$(printf '%s' "$REF_NAME" | tr '/' '-')
+          fi
+          case $label in
+            "" | *[!A-Za-z0-9._-]*)
+              echo "release: unusable ref label '$label'" >&2
+              exit 1
+              ;;
+          esac
+          printf 'version=%s\n' "$label" >> "$GITHUB_OUTPUT"
       - name: Build binaries, archives, SBOMs and checksums
         env:
-          TREMELAY_VERSION: ${{ github.ref_name }}
+          TREMELAY_VERSION: ${{ steps.label.outputs.version }}
         run: make release-dry
       - run: ls -l dist/release && cat dist/release/SHA256SUMS
       - name: Attest exact release artifacts
@@ -52,6 +70,6 @@ jobs:
             dist/release/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: tremelay-${{ github.ref_name }}-artifacts
+          name: tremelay-${{ steps.label.outputs.version }}-artifacts
           path: dist/release
           if-no-files-found: error
