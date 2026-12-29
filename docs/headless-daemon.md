@@ -77,8 +77,7 @@ tremelay daemon --vault /absolute/vault.db --idle-timeout 8h
 At a terminal it prompts for the passphrase with no echo (see [Passphrase from
 the environment](#passphrase-from-the-environment) for `TREMELAY_PASSPHRASE`,
 which is not recommended). It then prints the endpoint path and serves.
-`--idle-timeout` accepts `1s` through `24h`, defaults to `1h`, and counts only
-time with no agent connected. There is no unattended reboot or auto-unlock: after
+`--idle-timeout` accepts `1s` through `24h`, defaults to `1h`, and bounds both disconnected time and a blocked read or write on an authenticated connection. The daemon admits at most 64 simultaneous connections. `--max-unlock-time` defaults to 24h (1s–24h) and locks even while clients remain active. There is no unattended reboot or auto-unlock: after
 a reboot you start `tremelay daemon` again and type the passphrase; see [Keeping the daemon running](#keeping-the-daemon-running).
 
 The control plane stays usable while it runs. Creating an agent, issuing a

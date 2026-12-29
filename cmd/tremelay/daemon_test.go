@@ -1311,3 +1311,35 @@ func assertEndpointRefusesPassphrase(t *testing.T, env map[string]string) {
 		t.Fatalf("unexpected endpoint diagnostic: %q", stderr.String())
 	}
 }
+
+func TestIdleConnTimeoutWithOpenPeer(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	c := &idleConn{Conn: a, idle: 50 * time.Millisecond}
+	_, err := c.Read(make([]byte, 1))
+	if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatalf("idle read did not time out: %v", err)
+	}
+	_, err = c.Write([]byte("x"))
+	if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatalf("blocked write did not time out: %v", err)
+	}
+}
+
+func TestDaemonConnectionAdmissionBound(t *testing.T) {
+	d := &daemon{idle: time.Hour, timer: time.NewTimer(time.Hour)}
+	defer d.timer.Stop()
+	for i := 0; i < maxDaemonConnections; i++ {
+		if !d.enter() {
+			t.Fatalf("connection %d refused below limit", i)
+		}
+	}
+	if d.enter() {
+		t.Fatal("admitted beyond cap")
+	}
+	d.leave()
+	if !d.enter() {
+		t.Fatal("did not recover slot")
+	}
+}
