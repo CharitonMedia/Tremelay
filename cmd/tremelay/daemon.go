@@ -156,13 +156,21 @@ func serveDaemon(ctx context.Context, path string, idle time.Duration, alertComm
 	stopAlerts := func() {}
 	if alertCommand != "" {
 		sink := newAlertSink(alertCommand, stderr)
-		if session.SetNotifier(sink) != nil {
-			session.Lock()
-			return fail("vault unlock failed")
-		}
 		alertCtx, cancelAlerts := context.WithCancel(context.Background())
-		go sink.run(alertCtx)
-		stopAlerts = func() { cancelAlerts(); <-sink.done }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sink.run(alertCtx, session)
+		}()
+		stopAlerts = sync.OnceFunc(func() {
+			cancelAlerts()
+			<-done
+			if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
+				return sink.deliver(context.Background(), notes, alertFinalTimeout)
+			}); err != nil {
+				fmt.Fprintln(stderr, "alert audit update failed")
+			}
+		})
 	}
 	defer stopAlerts()
 	connCtx, cancelConns := context.WithCancel(ctx)
@@ -180,6 +188,7 @@ func serveDaemon(ctx context.Context, path string, idle time.Duration, alertComm
 		cancelConns()
 		listener.Close()
 		d.conns.Wait()
+		stopAlerts()
 		session.Lock()
 		return fail("daemon endpoint could not be reported")
 	}
@@ -195,6 +204,7 @@ func serveDaemon(ctx context.Context, path string, idle time.Duration, alertComm
 	cancelConns()
 	listener.Close()
 	d.conns.Wait()
+	stopAlerts()
 	session.Lock()
 	if d.fault.Load() {
 		return 1

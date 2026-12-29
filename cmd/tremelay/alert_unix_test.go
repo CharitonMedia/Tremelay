@@ -102,36 +102,26 @@ func TestDaemonAlertCommandReceivesHighRiskEvents(t *testing.T) {
 	}
 }
 
-// A flood reaches the command as bounded batches. What does not fit is
-// refused, so the vault audits it as not delivered, and the next batch says
-// how many were refused.
-func TestAlertSinkBatchesAndReportsDrops(t *testing.T) {
+// The helper acknowledges an entire bounded batch only by exiting cleanly.
+// A partial write followed by failure is not acknowledged.
+func TestAlertSinkAcknowledgesHelperExit(t *testing.T) {
 	script, out := alertScript(t)
 	sink := newAlertSink(script, os.Stderr)
-	sink.interval = 50 * time.Millisecond
-	refused := 0
-	for i := 0; i < alertQueueMax+7; i++ {
-		if err := sink.Notify(vault.Notification{Class: vault.ClassSecretProbe, AuditSeq: uint64(i + 1)}); err != nil {
-			refused++
-		}
+	notes := []vault.Notification{
+		{Class: vault.ClassSecretProbe, AuditSeq: 1},
+		{Class: vault.ClassReplay, AuditSeq: 2},
 	}
-	if refused != 7 {
-		t.Fatalf("refused %d alerts, want 7", refused)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go sink.run(ctx)
-	lines := alertLines(t, out, alertQueueMax+1)
-	if n, _ := lines[alertQueueMax]["dropped"].(float64); n != 7 || len(lines) != alertQueueMax+1 {
-		t.Fatalf("%d lines, last %v", len(lines), lines[len(lines)-1])
-	}
-	// What is queued when the daemon stops is still delivered.
-	if err := sink.Notify(vault.Notification{Class: vault.ClassReplay, AuditSeq: 999}); err != nil {
+	if err := sink.deliver(context.Background(), notes, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	cancel()
-	<-sink.done
-	if last := alertLines(t, out, alertQueueMax+2)[alertQueueMax+1]; last["class"] != vault.ClassReplay {
-		t.Fatalf("final alert %v", last)
+	if lines := alertLines(t, out, 2); len(lines) != 2 {
+		t.Fatalf("got %d lines", len(lines))
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat >/dev/null\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.deliver(context.Background(), notes, time.Second); err != errAlertFailed {
+		t.Fatalf("failed helper acknowledged: %v", err)
 	}
 }
 

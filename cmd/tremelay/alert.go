@@ -11,55 +11,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 )
 
 const (
-	// alertQueueMax bounds the alerts one run of the command receives. An
-	// alert that finds the queue full is refused, and the vault audits that
-	// as a failed delivery.
-	alertQueueMax = 100
-	// alertMinInterval separates two runs of the command, so a flood of
-	// high-risk events reaches the owner as a few batches, not as one
-	// process and one message per event.
-	alertMinInterval = 30 * time.Second
-	// alertCommandTimeout ends a command that hangs.
+	alertMinInterval    = 30 * time.Second
 	alertCommandTimeout = 30 * time.Second
-	// alertFinalTimeout bounds the last run while the daemon is exiting.
-	alertFinalTimeout = 5 * time.Second
+	alertFinalTimeout   = 5 * time.Second
+	alertPollInterval   = 250 * time.Millisecond
 )
 
 var (
-	errAlertCommand   = errors.New("--alert-command must be the absolute path of an executable file")
-	errAlertQueueFull = errors.New("alert queue full")
-	errAlertFailed    = errors.New("alert command failed; the alerts it was given are in the vault audit")
+	errAlertCommand = errors.New("--alert-command must be the absolute path of an executable file")
+	errAlertFailed  = errors.New("alert command failed; the alerts it was given are in the vault audit")
 )
 
-// alertSink hands high-risk alerts to the owner's command. The vault calls
-// Notify from inside an agent's request, so Notify only queues: the command
-// runs on its own goroutine and a slow or hanging one delays nobody.
-//
-// The command gets one JSON object per line on stdin, each a secret-free
-// vault.Notification, and after them {"dropped":N} when alerts were refused
-// since the last run. It is executed directly, with no shell and no arguments.
-//
-// ponytail: the audit row "notify delivered" means the alert entered this
-// queue. A command that then fails is reported on the daemon's stderr, not in
-// the audit chain. Upgrade path: write the command's outcome back as an audit
-// row if owners need it there.
+// The vault audit chain is the pending queue. A successful helper exit
+// acknowledges the entire batch; ambiguous or failed runs can be retried.
 type alertSink struct {
-	command  string
-	stderr   io.Writer
-	interval time.Duration
-
-	mu      sync.Mutex
-	queue   []vault.Notification
-	dropped int
-	wake    chan struct{}
-	done    chan struct{}
+	command string
+	stderr  io.Writer
 }
 
 // checkAlertCommand refuses a command the daemon could not run later, before
@@ -79,76 +52,54 @@ func checkAlertCommand(path string) error {
 }
 
 func newAlertSink(command string, stderr io.Writer) *alertSink {
-	return &alertSink{
-		command:  command,
-		stderr:   stderr,
-		interval: alertMinInterval,
-		wake:     make(chan struct{}, 1),
-		done:     make(chan struct{}),
-	}
+	return &alertSink{command: command, stderr: stderr}
 }
 
-func (a *alertSink) Notify(n vault.Notification) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.queue) >= alertQueueMax {
-		a.dropped++
-		return errAlertQueueFull
-	}
-	a.queue = append(a.queue, n)
-	select {
-	case a.wake <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-// run delivers batches until ctx ends, then delivers what is left once more.
-func (a *alertSink) run(ctx context.Context) {
-	defer close(a.done)
+// run polls durable decisions without holding up agent calls. Batches are
+// bounded by the vault and separated by the existing minimum interval.
+func (a *alertSink) run(ctx context.Context, session *vault.Session) {
 	for {
-		select {
-		case <-a.wake:
-		case <-ctx.Done():
-			a.flush(alertFinalTimeout)
+		if ctx.Err() != nil {
 			return
 		}
-		a.flush(alertCommandTimeout)
-		select {
-		case <-time.After(a.interval):
-		case <-ctx.Done():
-			a.flush(alertFinalTimeout)
+		count, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
+			return a.deliver(ctx, notes, alertCommandTimeout)
+		})
+		if err != nil {
+			fmt.Fprintln(a.stderr, "alert audit update failed")
 			return
+		}
+		delay := alertPollInterval
+		if count > 0 {
+			delay = alertMinInterval
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (a *alertSink) flush(timeout time.Duration) {
-	a.mu.Lock()
-	batch, dropped := a.queue, a.dropped
-	a.queue, a.dropped = nil, 0
-	a.mu.Unlock()
-	if len(batch) == 0 && dropped == 0 {
-		return
-	}
+func (a *alertSink) deliver(parent context.Context, notes []vault.Notification, timeout time.Duration) error {
 	var input bytes.Buffer
 	enc := json.NewEncoder(&input)
-	for _, n := range batch {
-		_ = enc.Encode(n)
+	for _, n := range notes {
+		if err := enc.Encode(n); err != nil {
+			return errAlertFailed
+		}
 	}
-	if dropped > 0 {
-		_ = enc.Encode(map[string]int{"dropped": dropped})
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, a.command)
 	cmd.Stdin = &input
 	cmd.Env = alertEnv(os.Environ())
 	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
-		// Fixed text: the command's own output and error are not echoed.
 		fmt.Fprintln(a.stderr, errAlertFailed.Error())
+		return errAlertFailed
 	}
+	return nil
 }
 
 // alertEnv is the daemon's environment without the vault passphrase, which a

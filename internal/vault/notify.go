@@ -169,6 +169,67 @@ func (s *Session) DeliverPending() error {
 	return nil
 }
 
+// DeliverPendingBatch delivers a bounded batch of durable notification decisions.
+// Each attempt is committed before the sink receives any alert. Only an
+// acknowledged batch is recorded as delivered; a failed batch stays eligible
+// for the existing bounded retry. No sink error text is persisted.
+func (s *Session) DeliverPendingBatch(notify func([]Notification) error) (int, error) {
+	if notify == nil {
+		return 0, ErrInvalid
+	}
+	if err := s.begin(); err != nil {
+		return 0, err
+	}
+	defer s.end()
+	if s.responding {
+		return 0, nil
+	}
+	s.responding = true
+	defer func() { s.responding = false }()
+	const maxBatch = 100
+	type pending struct {
+		event auditEvent
+		class Classification
+	}
+	var batch []pending
+	var notes []Notification
+	for _, ev := range s.audit {
+		if len(batch) >= maxBatch {
+			break
+		}
+		st := s.notices[ev.Seq]
+		if noticeAction(ev.Action) || !st.chosen() || st.delivered || st.attempts >= notifyAttemptLimit {
+			continue
+		}
+		class := noticeAlertClass(ev, st)
+		if !class.alert() {
+			continue
+		}
+		batch = append(batch, pending{ev, class})
+		notes = append(notes, notificationFrom(ev, class))
+	}
+	for _, p := range batch {
+		if err := s.writeNotice(actionNotify, resultAttempted, p.event, p.class, s.creds, s.agents, s.grants); err != nil {
+			return 0, err
+		}
+	}
+	if len(batch) == 0 {
+		return 0, nil
+	}
+	var sinkErr error
+	s.duringCallback(func() { sinkErr = notify(notes) })
+	result := resultDelivered
+	if sinkErr != nil {
+		result = resultFailed
+	}
+	for _, p := range batch {
+		if err := s.writeNotice(actionNotify, result, p.event, p.class, s.creds, s.agents, s.grants); err != nil {
+			return len(batch), err
+		}
+	}
+	return len(batch), nil
+}
+
 // deliverCommitted sends alerts chosen by this commit. Health alerts use the
 // same reservation and two-attempt cap as M5. Containment is not applied here.
 func (s *Session) deliverCommitted(events []auditEvent) {
