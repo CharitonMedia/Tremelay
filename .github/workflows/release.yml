@@ -2,8 +2,8 @@ name: Release artifacts (dry run)
 
 # Builds the six release artifacts, their SBOMs and checksums, and uploads them
 # as workflow artifacts only. This workflow MUST NOT create or publish a GitHub
-# Release, upload release assets, sign anything, or push to the repository:
-# publishing is V1 item 9 and owner-gated. `contents: read` keeps that true.
+# Release, upload release assets or push to the repository:
+# publishing is V1 item 9 and owner-gated. Build provenance is not publication.
 # See docs/adr/0027-release-artifacts.md.
 
 on:
@@ -18,7 +18,16 @@ env:
   GOTOOLCHAIN: go1.26.12
 
 jobs:
+  security-gate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
   artifacts:
+    needs: security-gate
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     name: Build artifacts
     runs-on: ubuntu-latest
     steps:
@@ -32,6 +41,15 @@ jobs:
           TREMELAY_VERSION: ${{ github.ref_name }}
         run: make release-dry
       - run: ls -l dist/release && cat dist/release/SHA256SUMS
+      - name: Attest exact release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
+            dist/release/*.mcpb
+            dist/release/*.cdx.json
+            dist/release/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tremelay-${{ github.ref_name }}-artifacts
