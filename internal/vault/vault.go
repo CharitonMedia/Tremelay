@@ -272,6 +272,9 @@ type document struct {
 	// AuditBase is absent until the owner archives audit rows. It names the
 	// last archived row, which the first row still in the vault must follow.
 	AuditBase *auditBase `json:"audit_base,omitempty"`
+	// WitnessRequired marks a hardened vault bound to an independent rollback
+	// witness (ADR 0034). Legacy unlock and unwitnessed restore fail closed.
+	WitnessRequired bool `json:"witness_required,omitempty"`
 }
 
 // Session is an unlocked vault. Lock zeroes the master key and cached secrets.
@@ -279,10 +282,12 @@ type Session struct {
 	path string
 	// file identifies the file opened at path, so a later replacement of
 	// that path can be told from a transient read failure.
-	file   os.FileInfo
-	id     string
-	dek    []byte
-	header fileHeader
+	file            os.FileInfo
+	id              string
+	dek             []byte
+	witness         string
+	witnessRequired bool
+	header          fileHeader
 	creds  []credential
 	agents []agentRecord
 	grants []grantRecord
@@ -546,6 +551,11 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 			wipeCredentials(doc.Credentials)
 		}
 	}()
+	if doc.WitnessRequired {
+		// Hardened vaults never downgrade silently to legacy mode (ADR 0034).
+		wipe(dek)
+		return nil, ErrWitness
+	}
 	red := &Redactor{}
 	// A logger cannot be attached later. A logger-free host (including stdio)
 	// must not retain an unnecessary passphrase copy for the session lifetime.
@@ -780,6 +790,9 @@ func (s *Session) adoptLocked() error {
 	if s == nil || s.defunct {
 		return ErrStale
 	}
+	if s.witness != "" {
+		return s.adoptWithWitnessLocked()
+	}
 	var seq, tip int64
 	var head string
 	if err := s.db.QueryRow(`SELECT audit_seq, audit_head, COALESCE((SELECT seq FROM audit ORDER BY seq DESC LIMIT 1), 0) FROM vault WHERE id=?`, s.id).Scan(&seq, &head, &tip); err != nil {
@@ -808,6 +821,74 @@ func (s *Session) adoptLocked() error {
 		return ErrCorrupt
 	}
 	return s.reloadLocked()
+}
+
+// adoptWithWitnessLocked enforces witness continuity before any operation on a
+// hardened session, reconciling an unambiguous crash-interrupted pending state
+// under the exclusive witness lock and retiring the session on any divergence,
+// rollback, custody failure, or missing witness.
+func (s *Session) adoptWithWitnessLocked() error {
+	unlockW, err := lockWitness(s.witness)
+	if err != nil {
+		s.defunct = true
+		return ErrWitness
+	}
+	defer unlockW()
+	w, err := readWitnessState(s.witness)
+	if err != nil || w.VaultID != s.id {
+		s.defunct = true
+		return ErrWitness
+	}
+	var seq, tip int64
+	var head string
+	if err := s.db.QueryRow(`SELECT audit_seq, audit_head, COALESCE((SELECT seq FROM audit ORDER BY seq DESC LIMIT 1), 0) FROM vault WHERE id=?`, s.id).Scan(&seq, &head, &tip); err != nil {
+		if errors.Is(err, sql.ErrNoRows) || s.fileReplaced() {
+			s.defunct = true
+			return ErrCorrupt
+		}
+		return ErrIO
+	}
+	if seq < 0 || tip < 0 {
+		s.defunct = true
+		return ErrAudit
+	}
+	if w.Pending != nil {
+		snapH, snapEv, serr := readVaultSnapshot(s.db, false)
+		if errors.Is(serr, ErrIO) {
+			return serr
+		}
+		if serr != nil {
+			s.defunct = true
+			return serr
+		}
+		w, err = reconcileWitnessLocked(s.witness, w, snapH, snapEv)
+		if err != nil {
+			s.defunct = true
+			return ErrWitness
+		}
+		seq = int64(snapH.AuditSeq)
+		head = snapH.AuditHead
+		tip = int64(snapEv[len(snapEv)-1].Seq)
+	}
+	if uint64(seq) != w.Committed.Seq || head != w.Committed.Hash {
+		s.defunct = true
+		return ErrWitness
+	}
+	switch {
+	case w.Committed.Seq == s.header.AuditSeq && w.Committed.Hash == s.header.AuditHead && uint64(tip) == s.header.AuditSeq:
+		return nil
+	case w.Committed.Seq < s.header.AuditSeq || uint64(tip) < s.header.AuditSeq:
+		s.defunct = true
+		return ErrWitness
+	}
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	if s.header.AuditSeq != w.Committed.Seq || s.header.AuditHead != w.Committed.Hash {
+		s.defunct = true
+		return ErrWitness
+	}
+	return nil
 }
 
 func fileIdentity(path string) os.FileInfo {
@@ -890,6 +971,12 @@ func (s *Session) reloadLocked() error {
 	if err != nil {
 		return fail(err)
 	}
+	if doc.WitnessRequired && s.witness == "" {
+		// Vault was enrolled into hardened witness mode while this legacy
+		// session was open; retire rather than bypass the witness.
+		wipeCredentials(doc.Credentials)
+		return fail(ErrWitness)
+	}
 	for i := range doc.Credentials {
 		s.redactor.Add(doc.Credentials[i].Secret)
 	}
@@ -903,6 +990,7 @@ func (s *Session) reloadLocked() error {
 	s.grants = doc.Grants
 	s.audit = events
 	s.base = doc.AuditBase
+	s.witnessRequired = doc.WitnessRequired
 	s.detection = doc.Detection
 	s.denials = idx
 	s.notices = noticeIndex(events)
@@ -1109,6 +1197,20 @@ type dekRotation struct {
 // chain now follows. The caller has those rows on file, and onFile is asked
 // inside the transaction whether it still does.
 func (s *Session) commitBatchWrap(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool) error {
+	return s.commitBatchWrapInner(events, creds, agents, grants, withResp, policy, wrap, rot, cut, onFile, false)
+}
+
+// commitBatchWrapNoWitness commits to SQLite without running the automatic
+// prepare/finalize witness protocol. Used only by InitWitness and ResetWitness,
+// which manage the witness file explicitly under the exclusive witness lock.
+func (s *Session) commitBatchWrapNoWitness(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool) error {
+	saved := s.witness
+	s.witness = ""
+	defer func() { s.witness = saved }()
+	return s.commitBatchWrapInner(events, creds, agents, grants, withResp, policy, wrap, rot, cut, onFile, false)
+}
+
+func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
 	if s == nil || s.db == nil || len(s.dek) != keyLen {
 		return ErrUnauthenticated
 	}
@@ -1164,7 +1266,7 @@ func (s *Session) commitBatchWrap(events []auditEvent, creds []credential, agent
 	tip := events[len(events)-1]
 	plain, err := json.Marshal(document{
 		Credentials: creds, Agents: agents, Grants: grants, Detection: det, HealthPolicy: pol,
-		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase,
+		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase, WitnessRequired: s.witnessRequired,
 	})
 	if err != nil {
 		return ErrIO
@@ -1191,7 +1293,101 @@ func (s *Session) commitBatchWrap(events []auditEvent, creds []credential, agent
 	h.Data = ct
 	h.AuditHead = tip.Hash
 	h.AuditSeq = tip.Seq
-	if err := writeTx(s.db, h, s.header.AuditSeq, events, len(s.audit) == 0, trim, onFile, s.commitFault); err != nil {
+	fresh := len(s.audit) == 0
+	var prevWitness witnessState
+	var unlockW func()
+	releaseWitness := func() {
+		if unlockW != nil {
+			fn := unlockW
+			unlockW = nil
+			fn()
+		}
+	}
+	defer releaseWitness()
+	if s.witness != "" {
+		if !witnessHeld {
+			var werr error
+			unlockW, werr = lockWitness(s.witness)
+			if werr != nil {
+				s.defunct = true
+				return ErrWitness
+			}
+		}
+		if fresh {
+			prepared := witnessState{
+				Version:   witnessFormatVersion,
+				VaultID:   s.id,
+				Committed: witnessHead{},
+				Pending: &witnessPending{
+					Prev: witnessHead{},
+					Next: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
+				},
+			}
+			if err := writeWitnessAtomic(s.witness, prepared, "init"); err != nil {
+				return ErrWitness
+			}
+		} else {
+			w, werr := readWitnessState(s.witness)
+			if werr != nil || w.VaultID != s.id {
+				s.defunct = true
+				return ErrWitness
+			}
+			if w.Pending != nil {
+				snapH, snapEv, serr := readVaultSnapshot(s.db, false)
+				if errors.Is(serr, ErrIO) {
+					return serr
+				}
+				if serr != nil {
+					s.defunct = true
+					return serr
+				}
+				w, werr = reconcileWitnessLocked(s.witness, w, snapH, snapEv)
+				if werr != nil {
+					s.defunct = true
+					return ErrWitness
+				}
+			}
+			if w.Committed.Seq > s.header.AuditSeq {
+				return ErrStale
+			}
+			if w.Committed.Seq != s.header.AuditSeq || w.Committed.Hash != s.header.AuditHead {
+				s.defunct = true
+				return ErrWitness
+			}
+			prevWitness = w
+			prepared := witnessState{
+				Version:   witnessFormatVersion,
+				VaultID:   s.id,
+				Committed: w.Committed,
+				Pending: &witnessPending{
+					Prev: w.Committed,
+					Next: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
+				},
+			}
+			if err := writeWitnessAtomic(s.witness, prepared, "prepare"); err != nil {
+				return ErrWitness
+			}
+		}
+	}
+	if err := writeTx(s.db, h, s.header.AuditSeq, events, fresh, trim, onFile, s.commitFault); err != nil {
+		if s.witness != "" {
+			if fresh {
+				if _, rerr := readVaultRow(s.db); rerr != nil {
+					_ = os.Remove(s.witness)
+				}
+			} else if cur, rerr := readVaultRow(s.db); rerr == nil {
+				switch {
+				case cur.AuditSeq == prevWitness.Committed.Seq && cur.AuditHead == prevWitness.Committed.Hash:
+					_ = writeWitnessAtomic(s.witness, prevWitness, "recover")
+				case cur.AuditSeq == tip.Seq && cur.AuditHead == tip.Hash:
+					_ = writeWitnessAtomic(s.witness, witnessState{
+						Version:   witnessFormatVersion,
+						VaultID:   s.id,
+						Committed: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
+					}, "finalize")
+				}
+			}
+		}
 		if errors.Is(err, ErrCorrupt) {
 			// The vault row no longer matches what this session can account
 			// for. The cache must not approve, restore, or sign from its old
@@ -1211,6 +1407,21 @@ func (s *Session) commitBatchWrap(events []auditEvent, creds []credential, agent
 			}
 		}
 		return err
+	}
+	if s.witness != "" {
+		if witnessFaultStep("after-vault-commit") != nil {
+			s.defunct = true
+			return ErrWitness
+		}
+		finalized := witnessState{
+			Version:   witnessFormatVersion,
+			VaultID:   s.id,
+			Committed: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
+		}
+		if err := writeWitnessAtomic(s.witness, finalized, "finalize"); err != nil {
+			s.defunct = true
+			return ErrWitness
+		}
 	}
 	if s.postCommitFault != nil {
 		if err := s.postCommitFault(); err != nil {
@@ -1250,6 +1461,10 @@ func (s *Session) commitBatchWrap(events []auditEvent, creds []credential, agent
 		applyNotice(s.notices, row)
 		s.suspensions.apply(s.audit, row)
 	}
+	// Release the exclusive witness lock before delivering notifications:
+	// deliverCommitted persists notice-delivery audit rows through
+	// commitBatchWrapInner and would deadlock if this non-reentrant lock stayed held.
+	releaseWitness()
 	s.deliverCommitted(events)
 	return nil
 }

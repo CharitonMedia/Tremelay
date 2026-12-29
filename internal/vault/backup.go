@@ -202,7 +202,11 @@ func Backup(srcPath, artifactPath string, passphrase []byte, logger *log.Logger)
 // replacement, or containment does not match a later
 // checkpoint. The checkpoint issued for that older snapshot still matches
 // it; Restore cannot detect that older pair as stale.
-func Restore(artifactPath, destPath string, passphrase []byte, want Checkpoint, logger *log.Logger) (err error) {
+func Restore(artifactPath, destPath string, passphrase []byte, want Checkpoint, logger *log.Logger) error {
+	return restoreWithPolicy(artifactPath, destPath, passphrase, want, logger, nil, false)
+}
+
+func restoreWithPolicy(artifactPath, destPath string, passphrase []byte, want Checkpoint, logger *log.Logger, checkWitness func(snapshotView) error, allowUnwitnessed bool) (err error) {
 	defer func() {
 		logLine(logger, resultLine("vault_restore", err))
 	}()
@@ -237,6 +241,9 @@ func Restore(artifactPath, destPath string, passphrase []byte, want Checkpoint, 
 	if err = want.matches(view); err != nil {
 		return err
 	}
+	if err = enforceRestoreWitness(view, checkWitness, allowUnwitnessed); err != nil {
+		return err
+	}
 	after, err := fileSHA256(artifact)
 	if err != nil {
 		return err
@@ -244,7 +251,17 @@ func Restore(artifactPath, destPath string, passphrase []byte, want Checkpoint, 
 	if after != before {
 		return ErrIO
 	}
-	return publish(artifact, dest, passphrase, want)
+	return publish(artifact, dest, passphrase, want, checkWitness, allowUnwitnessed)
+}
+
+func enforceRestoreWitness(view snapshotView, checkWitness func(snapshotView) error, allowUnwitnessed bool) error {
+	if checkWitness != nil {
+		return checkWitness(view)
+	}
+	if view.witnessRequired && !allowUnwitnessed {
+		return ErrWitness
+	}
+	return nil
 }
 
 func (c Checkpoint) canonical() error {
@@ -325,9 +342,12 @@ func (c *Checkpoint) UnmarshalText(text []byte) error {
 }
 
 type snapshotView struct {
-	id  string
-	seq uint64
-	tip string
+	id              string
+	seq             uint64
+	tip             string
+	header          fileHeader
+	events          []auditEvent
+	witnessRequired bool
 }
 
 // readSnapshot authenticates one artifact without writing it.
@@ -379,7 +399,14 @@ func readSnapshot(path string, passphrase []byte) (snapshotView, error) {
 	if tip.Seq == 0 || tip.VaultID != header.ID || !canonicalHexN(tip.Hash, 64) {
 		return snapshotView{}, ErrAudit
 	}
-	return snapshotView{id: header.ID, seq: tip.Seq, tip: tip.Hash}, nil
+	return snapshotView{
+		id:              header.ID,
+		seq:             tip.Seq,
+		tip:             tip.Hash,
+		header:          header,
+		events:          events,
+		witnessRequired: doc.WitnessRequired,
+	}, nil
 }
 
 type sqliteBackuper interface {
@@ -485,7 +512,7 @@ func sqliteFileURI(path string) (string, error) {
 	return (&url.URL{Scheme: "file", Path: slash, RawQuery: q.Encode()}).String(), nil
 }
 
-func publish(artifact, dest string, passphrase []byte, want Checkpoint) error {
+func publish(artifact, dest string, passphrase []byte, want Checkpoint, checkWitness func(snapshotView) error, allowUnwitnessed bool) error {
 	stagingFile, staging, err := createStaging(filepath.Dir(dest))
 	if err != nil {
 		return err
@@ -516,6 +543,9 @@ func publish(artifact, dest string, passphrase []byte, want Checkpoint) error {
 		return err
 	}
 	if err := want.matches(view); err != nil {
+		return err
+	}
+	if err := enforceRestoreWitness(view, checkWitness, allowUnwitnessed); err != nil {
 		return err
 	}
 	if restorePublishFault != nil {
@@ -555,8 +585,14 @@ func publish(artifact, dest string, passphrase []byte, want Checkpoint) error {
 		if err == nil {
 			err = want.matches(view)
 		}
+		if err == nil {
+			err = enforceRestoreWitness(view, checkWitness, allowUnwitnessed)
+		}
 	}
 	if err != nil || sum != want.Digest {
+		if errors.Is(err, ErrWitness) {
+			return rollbackPublish(staging, dest, ErrWitness)
+		}
 		return rollbackPublish(staging, dest, ErrCheckpoint)
 	}
 	// ponytail: an owner-equivalent process can still mutate the destination
