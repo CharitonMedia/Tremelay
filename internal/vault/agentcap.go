@@ -620,7 +620,7 @@ func (s *Session) prepareExactAttest(agentID, grantID string) (ed25519.PrivateKe
 }
 
 func capHost(err error) bool {
-	return errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrStale) || errors.Is(err, ErrAudit) || errors.Is(err, ErrIO) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrConflict)
+	return errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrStale) || errors.Is(err, ErrAudit) || errors.Is(err, ErrIO) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrConflict) || errors.Is(err, ErrWitness)
 }
 
 func capFromErr(err error) string {
