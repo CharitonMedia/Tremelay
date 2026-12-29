@@ -49,6 +49,8 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 		return cmdCapability(args[1:], getenv, stdin, stdout, stderr)
 	case "audit":
 		return cmdAudit(args[1:], getenv, stdin, stdout, stderr)
+	case "witness":
+		return cmdWitness(args[1:], getenv, stdin, stdout, stderr)
 	case "mcp":
 		return cmdMCP(args[1:], getenv, stdin, stdout, stderr)
 	case "daemon":
@@ -67,11 +69,15 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `tremelay is the human control plane for a local vault.
 Agent and grant commands manage capability authority. They do not retrieve raw secrets.
 
-  tremelay vault create --path PATH
-  tremelay vault change-passphrase --path PATH
+  tremelay vault create --path PATH [--witness PATH]
+  tremelay vault change-passphrase --path PATH [--witness PATH]
   tremelay vault backup --path PATH --output ARTIFACT
-  tremelay vault restore --input ARTIFACT --path NEW_PATH --checkpoint-file CHECKPOINT
-  tremelay credential put --path PATH --label LABEL --type TYPE --secret-file PATH
+  tremelay vault restore --input ARTIFACT --path NEW_PATH --checkpoint-file CHECKPOINT [--witness PATH | --allow-emergency-unwitnessed-restore]
+  tremelay witness mkdir --dir PATH
+  tremelay witness init --path PATH --witness PATH
+  tremelay witness status --witness PATH
+  tremelay witness reset --path PATH --witness PATH --confirm-rollback-reset
+  tremelay credential put --path PATH --label LABEL --type TYPE --secret-file PATH [--witness PATH]
   tremelay credential get --path PATH --id ID
   tremelay credential list --path PATH
   tremelay credential replace --path PATH --id ID --secret-file PATH
@@ -87,13 +93,13 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay grant revoke --path PATH --id ID
   tremelay capability list --path PATH --agent ID
   tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE
-  tremelay daemon --vault PATH [--idle-timeout 1h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
+  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
   tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay ssh-agent --token-file PATH [--socket /absolute/path] [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay lock
-  tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]
-  tremelay audit verify --path PATH [--archive FILE ...]
-  tremelay audit archive --path PATH --out NEW_FILE [--keep N]
+  tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--witness PATH] [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]
+  tremelay audit verify --path PATH [--witness PATH] [--archive FILE ...]
+  tremelay audit archive --path PATH --out NEW_FILE [--keep N] [--witness PATH]
   tremelay audit list --path PATH [--credential ID] [--agent ID] [--action ACTION] [--class CLASS] [--since RFC3339] [--until RFC3339] [--after SEQ] [--limit N]
   tremelay audit get --path PATH --seq SEQ
   tremelay version
@@ -124,7 +130,7 @@ func cmdVault(args []string, getenv func(string) string, stdin io.Reader, stdout
 	}
 	switch args[0] {
 	case "change-passphrase":
-		return cmdChangePassphrase(args[1:], stdin, stdout, stderr)
+		return cmdChangePassphrase(args[1:], getenv, stdin, stdout, stderr)
 	case "backup":
 		return cmdBackup(args[1:], getenv, stdin, stdout, stderr)
 	case "restore":
@@ -136,6 +142,7 @@ func cmdVault(args []string, getenv func(string) string, stdin io.Reader, stdout
 	}
 	fs := newHumanFlagSet("vault create")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	if err := parseHumanFlags(fs, vaultCreateUsage, stderr, args[1:]); err != nil {
 		return 2
 	}
@@ -152,7 +159,12 @@ func cmdVault(args []string, getenv func(string) string, stdin io.Reader, stdout
 	defer vault.Wipe(pass)
 	red.Add(pass)
 	logger := log.New(vault.RedactingWriter{Dst: stderr, Redactor: red}, "", 0)
-	session, err := vault.Create(*path, pass, logger)
+	var session *vault.Session
+	if w := resolveWitness(*witness, getenv); w != "" {
+		session, err = vault.CreateWithWitness(*path, w, pass, logger)
+	} else {
+		session, err = vault.Create(*path, pass, logger)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, red.Redact(err.Error()))
 		return 1
@@ -196,13 +208,14 @@ func cmdCredential(args []string, getenv func(string) string, stdin io.Reader, s
 func cmdPut(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential put")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	label := fs.String("label", "", "label")
 	typ := fs.String("type", "", "credential type")
 	secretFile := fs.String("secret-file", "", "file containing the secret")
 	if err := parseHumanFlags(fs, credentialPutUsage, stderr, args); err != nil {
 		// --path is applied before a later bad flag. That is an attempted put.
 		// A bad flag before --path leaves the path empty and cannot name a vault.
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectPut(vault.ErrInvalid)
 		})
 	}
@@ -214,7 +227,7 @@ func cmdPut(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 		return 2
 	}
 	red := &vault.Redactor{}
-	return withSession(*path, getenv, stdin, stderr, red, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, red, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *secretFile == "" {
 			return session.RejectPut(vault.ErrInvalid)
 		}
@@ -238,9 +251,10 @@ func cmdPut(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 func cmdGet(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential get")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "credential id")
 	if err := parseHumanFlags(fs, credentialGetUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectGet(vault.ErrInvalid)
 		})
 	}
@@ -251,7 +265,7 @@ func cmdGet(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 		return 2
 	}
 	red := &vault.Redactor{}
-	return withSession(*path, getenv, stdin, stderr, red, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, red, func(session *vault.Session) error {
 		if fs.NArg() != 0 {
 			return session.RejectGet(vault.ErrInvalid)
 		}
@@ -272,8 +286,9 @@ func cmdGet(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 func cmdList(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential list")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	if err := parseHumanFlags(fs, credentialListUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectList(vault.ErrInvalid)
 		})
 	}
@@ -282,7 +297,7 @@ func cmdList(args []string, getenv func(string) string, stdin io.Reader, stdout,
 		return 2
 	}
 	red := &vault.Redactor{}
-	return withSession(*path, getenv, stdin, stderr, red, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, red, func(session *vault.Session) error {
 		if fs.NArg() != 0 {
 			return session.RejectList(vault.ErrInvalid)
 		}
@@ -320,11 +335,12 @@ func cmdList(args []string, getenv func(string) string, stdin io.Reader, stdout,
 func cmdReplace(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential replace")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "credential id")
 	secretFile := fs.String("secret-file", "", "file containing the secret")
 	opt, times := lifecycleFlags(fs)
 	if err := parseHumanFlags(fs, credentialReplaceUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectReplace(vault.ErrInvalid)
 		})
 	}
@@ -333,7 +349,7 @@ func cmdReplace(args []string, getenv func(string) string, stdin io.Reader, stdo
 		return 2
 	}
 	red := &vault.Redactor{}
-	return withSession(*path, getenv, stdin, stderr, red, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, red, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *secretFile == "" {
 			return session.RejectReplace(vault.ErrInvalid)
 		}
@@ -359,10 +375,11 @@ func cmdReplace(args []string, getenv func(string) string, stdin io.Reader, stdo
 func cmdLifecycle(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential lifecycle")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "credential id")
 	opt, times := lifecycleFlags(fs)
 	if err := parseHumanFlags(fs, credentialLifecycleUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectLifecycle(vault.ErrInvalid)
 		})
 	}
@@ -370,7 +387,7 @@ func cmdLifecycle(args []string, getenv func(string) string, stdin io.Reader, st
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *id == "" {
 			return session.RejectLifecycle(vault.ErrInvalid)
 		}
@@ -390,9 +407,10 @@ func cmdLifecycle(args []string, getenv func(string) string, stdin io.Reader, st
 func cmdHealth(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential health")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "credential id")
 	if err := parseHumanFlags(fs, credentialHealthUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectHealth(vault.ErrInvalid)
 		})
 	}
@@ -400,7 +418,7 @@ func cmdHealth(args []string, getenv func(string) string, stdin io.Reader, stdou
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 {
 			return session.RejectHealth(vault.ErrInvalid)
 		}
@@ -426,9 +444,10 @@ func cmdHealth(args []string, getenv func(string) string, stdin io.Reader, stdou
 func cmdRefresh(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential refresh")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "credential id")
 	if err := parseHumanFlags(fs, credentialRefreshUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectRefresh(vault.ErrInvalid)
 		})
 	}
@@ -436,7 +455,7 @@ func cmdRefresh(args []string, getenv func(string) string, stdin io.Reader, stdo
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 {
 			return session.RejectRefresh(vault.ErrInvalid)
 		}
@@ -451,13 +470,14 @@ func cmdRefresh(args []string, getenv func(string) string, stdin io.Reader, stdo
 func cmdPolicy(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("credential policy")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	minLen := fs.Int("min-length", 0, "minimum password length")
 	run := fs.Int("pattern-run", 0, "predictable-run length")
 	fresh := fs.String("freshness", "", "assessment freshness")
 	lead := fs.String("reminder-lead", "", "reminder lead")
 	optIn := fs.String("compromise-opt-in", "", "true or false")
 	if err := parseHumanFlags(fs, credentialPolicyUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectHealthPolicy(vault.ErrInvalid)
 		})
 	}
@@ -465,7 +485,7 @@ func cmdPolicy(args []string, getenv func(string) string, stdin io.Reader, stdou
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || (*minLen == 0 && *run == 0 && *fresh == "" && *lead == "" && *optIn == "") {
 			return session.RejectHealthPolicy(vault.ErrInvalid)
 		}
@@ -629,6 +649,7 @@ const auditArchiveKeep = 1000
 func cmdAuditArchive(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("audit archive")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	out := fs.String("out", "", "new file for the archived rows")
 	keep := fs.Int("keep", auditArchiveKeep, "newest rows to leave in the vault")
 	if err := parseHumanFlags(fs, auditArchiveUsage, stderr, args); err != nil {
@@ -638,7 +659,7 @@ func cmdAuditArchive(args []string, getenv func(string) string, stdin io.Reader,
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		info, err := session.ArchiveAudit(*out, *keep)
 		if err != nil {
 			return err
@@ -654,6 +675,7 @@ func cmdAuditArchive(args []string, getenv func(string) string, stdin io.Reader,
 func cmdAuditVerify(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("audit verify")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	var archives opsFlag
 	fs.Var(&archives, "archive", "archive file, oldest first (repeatable)")
 	if err := parseHumanFlags(fs, auditVerifyUsage, stderr, args); err != nil {
@@ -673,7 +695,9 @@ func cmdAuditVerify(args []string, getenv func(string) string, stdin io.Reader, 
 	red.Add(pass)
 	var head string
 	var covered vault.AuditArchive
-	if len(archives) == 0 {
+	if w := resolveWitness(*witness, getenv); w != "" {
+		head, covered, err = vault.VerifyAuditWithWitness(*path, w, pass, archives...)
+	} else if len(archives) == 0 {
 		head, err = vault.VerifyAudit(*path, pass)
 	} else {
 		head, covered, err = vault.VerifyAuditArchive(*path, pass, archives...)
@@ -700,6 +724,7 @@ func cmdAuditVerify(args []string, getenv func(string) string, stdin io.Reader, 
 func cmdAuditList(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("audit list")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	cred := fs.String("credential", "", "credential id")
 	agent := fs.String("agent", "", "agent id")
 	action := fs.String("action", "", "audit action")
@@ -739,7 +764,7 @@ func cmdAuditList(args []string, getenv func(string) string, stdin io.Reader, st
 		}
 		filter.Until = t
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		rows, err := session.AuditHistory(filter)
 		if err != nil {
 			return err
@@ -757,6 +782,7 @@ func cmdAuditList(args []string, getenv func(string) string, stdin io.Reader, st
 func cmdAuditGet(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("audit get")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	seq := fs.Uint64("seq", 0, "audit sequence")
 	hash := fs.String("hash", "", "expected row hash")
 	if err := parseHumanFlags(fs, auditGetUsage, stderr, args); err != nil {
@@ -766,7 +792,7 @@ func cmdAuditGet(args []string, getenv func(string) string, stdin io.Reader, std
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		row, err := session.AuditBySeq(*seq, *hash)
 		if err != nil {
 			return err
@@ -778,16 +804,22 @@ func cmdAuditGet(args []string, getenv func(string) string, stdin io.Reader, std
 
 // denyKnownVault records a metadata-free denial when parsing fails after a
 // vault path is known. An empty path cannot name a vault.
-func denyKnownVault(path string, getenv func(string) string, stdin io.Reader, stderr io.Writer, deny func(*vault.Session) error) int {
+func denyKnownVault(path, witness string, getenv func(string) string, stdin io.Reader, stderr io.Writer, deny func(*vault.Session) error) int {
 	if path == "" {
 		return 2
 	}
-	return withSession(path, getenv, stdin, stderr, &vault.Redactor{}, deny)
+	return withSession(path, witness, getenv, stdin, stderr, &vault.Redactor{}, deny)
 }
 
-func withSession(path string, getenv func(string) string, stdin io.Reader, stderr io.Writer, red *vault.Redactor, fn func(*vault.Session) error) int {
+func withSession(path, witness string, getenv func(string) string, stdin io.Reader, stderr io.Writer, red *vault.Redactor, fn func(*vault.Session) error) int {
 	if red == nil {
 		red = &vault.Redactor{}
+	}
+	unlock := func(pass []byte, logger *log.Logger) (*vault.Session, error) {
+		if witness != "" {
+			return vault.UnlockWithWitness(path, witness, pass, logger)
+		}
+		return vault.Unlock(path, pass, logger)
 	}
 	pass, err := readPassphrase(getenv, stdin, stderr)
 	if err != nil {
@@ -797,7 +829,7 @@ func withSession(path string, getenv func(string) string, stdin io.Reader, stder
 		// is ErrInvalid from Unlock and still surfaces as ErrPassphrase.
 		if errors.Is(err, vault.ErrPassphrase) {
 			logger := log.New(vault.RedactingWriter{Dst: stderr, Redactor: red}, "", 0)
-			if _, uerr := vault.Unlock(path, nil, logger); uerr != nil && !errors.Is(uerr, vault.ErrInvalid) {
+			if _, uerr := unlock(nil, logger); uerr != nil && !errors.Is(uerr, vault.ErrInvalid) {
 				err = uerr
 			}
 		}
@@ -807,7 +839,7 @@ func withSession(path string, getenv func(string) string, stdin io.Reader, stder
 	defer vault.Wipe(pass)
 	red.Add(pass)
 	logger := log.New(vault.RedactingWriter{Dst: stderr, Redactor: red}, "", 0)
-	session, err := vault.Unlock(path, pass, logger)
+	session, err := unlock(pass, logger)
 	if err != nil {
 		fmt.Fprintln(stderr, red.Redact(err.Error()))
 		return 1
@@ -830,10 +862,11 @@ func cmdAgent(args []string, getenv func(string) string, stdin io.Reader, stdout
 	}
 	fs := newHumanFlagSet("agent create")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	label := fs.String("label", "", "agent label")
 	tokenFile := fs.String("token-file", "", "write this agent's daemon token here")
 	if err := parseHumanFlags(fs, agentCreateUsage, stderr, args[1:]); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectAgentCreate(vault.ErrInvalid)
 		})
 	}
@@ -841,7 +874,7 @@ func cmdAgent(args []string, getenv func(string) string, stdin io.Reader, stdout
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *label == "" {
 			return session.RejectAgentCreate(vault.ErrInvalid)
 		}
@@ -887,6 +920,7 @@ func cmdAgentToken(verb string, args []string, getenv func(string) string, stdin
 	}
 	fs := newHumanFlagSet("agent token " + verb)
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	agent := fs.String("agent", "", "agent id")
 	tokenFile := fs.String("token-file", "", "write this agent's daemon token here")
 	usageLine := agentTokenIssueUsage
@@ -897,13 +931,13 @@ func cmdAgentToken(verb string, args []string, getenv func(string) string, stdin
 		usageLine = agentTokenRevokeUsage
 	}
 	if err := parseHumanFlags(fs, usageLine, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, reject)
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, reject)
 	}
 	if *path == "" {
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		// revoke writes no file and must not be handed one, so a mistyped
 		// command cannot leave a token on disk that authorizes nothing.
 		if fs.NArg() != 0 || *agent == "" || (*tokenFile == "") != (verb == "revoke") {
@@ -970,6 +1004,7 @@ func cmdGrant(args []string, getenv func(string) string, stdin io.Reader, stdout
 func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("grant create")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	agent := fs.String("agent", "", "agent id")
 	cred := fs.String("credential", "", "credential id")
 	class := fs.String("class", "", "credential class")
@@ -984,7 +1019,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 	var methods opsFlag
 	fs.Var(&methods, "method", "http_broker allowed method (repeatable)")
 	if err := parseHumanFlags(fs, grantCreateUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectGrantCreate("", vault.ErrInvalid)
 		})
 	}
@@ -992,7 +1027,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if err := vault.ValidateGrantCreateCLI(*agent, *cred, *class, *resource, *expires, ops, fs.NArg()); err != nil {
 			return session.RejectGrantCreate(*agent, err)
 		}
@@ -1028,9 +1063,10 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 func cmdGrantRevoke(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("grant revoke")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	id := fs.String("id", "", "grant id")
 	if err := parseHumanFlags(fs, grantRevokeUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectGrantRevoke(vault.ErrInvalid)
 		})
 	}
@@ -1038,7 +1074,7 @@ func cmdGrantRevoke(args []string, getenv func(string) string, stdin io.Reader, 
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *id == "" {
 			return session.RejectGrantRevoke(vault.ErrInvalid)
 		}
@@ -1069,9 +1105,10 @@ func cmdCapability(args []string, getenv func(string) string, stdin io.Reader, s
 func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("capability list")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	agentID := fs.String("agent", "", "agent id")
 	if err := parseHumanFlags(fs, capabilityListUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectCapabilityList(vault.ErrInvalid)
 		})
 	}
@@ -1079,7 +1116,7 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *agentID == "" {
 			return session.RejectCapabilityList(vault.ErrInvalid)
 		}
@@ -1119,12 +1156,13 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 func cmdCapabilityAuthorize(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newHumanFlagSet("capability authorize")
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	agentID := fs.String("agent", "", "agent id")
 	cred := fs.String("credential", "", "credential id")
 	operation := fs.String("operation", "", "operation")
 	resource := fs.String("resource", "", "resource scope")
 	if err := parseHumanFlags(fs, capabilityAuthorizeUsage, stderr, args); err != nil {
-		return denyKnownVault(*path, getenv, stdin, stderr, func(session *vault.Session) error {
+		return denyKnownVault(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, func(session *vault.Session) error {
 			return session.RejectAuthorize(vault.ErrInvalid)
 		})
 	}
@@ -1132,7 +1170,7 @@ func cmdCapabilityAuthorize(args []string, getenv func(string) string, stdin io.
 		usage(stderr)
 		return 2
 	}
-	return withSession(*path, getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(session *vault.Session) error {
 		if fs.NArg() != 0 || *agentID == "" || *cred == "" || *operation == "" || *resource == "" {
 			return session.RejectAuthorize(vault.ErrInvalid)
 		}

@@ -15,14 +15,14 @@ import (
 	"golang.org/x/term"
 )
 
-func cmdChangePassphrase(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdChangePassphrase(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	terminal := term.NewTerminal(struct {
 		io.Reader
 		io.Writer
 	}{stdin, io.Discard}, "")
-	return changePassphrase(args, stdout, stderr, func(prompt string) ([]byte, error) {
+	return changePassphraseWithEnv(args, getenv, stdout, stderr, func(prompt string) ([]byte, error) {
 		return readChangePassphrase(ctx, stdin, stderr, terminal, prompt)
 	})
 }
@@ -83,11 +83,16 @@ func readChangePassphrase(ctx context.Context, stdin io.Reader, stderr io.Writer
 // The prompt function is injected only for tests. The command's sole input
 // source is the no-echo terminal above, never argv, a pipe, or the environment.
 func changePassphrase(args []string, stdout, stderr io.Writer, prompt func(string) ([]byte, error)) int {
+	return changePassphraseWithEnv(args, nil, stdout, stderr, prompt)
+}
+
+func changePassphraseWithEnv(args []string, getenv func(string) string, stdout, stderr io.Writer, prompt func(string) ([]byte, error)) int {
 	fs := flag.NewFlagSet("vault change-passphrase", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // Flag diagnostics may echo secret-looking caller text.
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	if err := fs.Parse(args); err != nil || *path == "" || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: tremelay vault change-passphrase --path PATH")
+		fmt.Fprintln(stderr, "usage: tremelay vault change-passphrase --path PATH [--witness PATH]")
 		return 2
 	}
 	red := &vault.Redactor{}
@@ -103,7 +108,12 @@ func changePassphrase(args []string, stdout, stderr io.Writer, prompt func(strin
 	}
 	red.Add(oldPass)
 	logger := log.New(vault.RedactingWriter{Dst: stderr, Redactor: red}, "", 0)
-	session, err := vault.Unlock(*path, oldPass, logger)
+	var session *vault.Session
+	if w := resolveWitness(*witness, getenv); w != "" {
+		session, err = vault.UnlockWithWitness(*path, w, oldPass, logger)
+	} else {
+		session, err = vault.Unlock(*path, oldPass, logger)
+	}
 	if err != nil {
 		return fail(err)
 	}

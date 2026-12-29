@@ -104,7 +104,7 @@ carries per-platform archives named `tremelay_<version>_<os>_<arch>.tar.gz` (or
 release. It also carries one MCP Bundle per platform,
 `tremelay-mcp_<version>_<os>_<arch>.mcpb`, for clients that install MCP Bundles
 (see the [generic MCP quickstart](docs/quickstarts/generic-mcp.md#install-as-an-mcp-bundle)).
-Signed releases are not in v1. `make release-dry` builds those artifacts
+The release workflow produces GitHub build provenance for new artifacts. Historical releases without attestations remain checksum-only. For a newly attested archive or MCP bundle, verify the exact downloaded file with `gh attestation verify FILE --repo CharitonMedia/Tremelay --signer-workflow CharitonMedia/Tremelay/.github/workflows/release.yml`; also check that the source ref and digest in the verification output match the approved release tag. `make release-dry` builds those artifacts
 locally; see [ADR 0027](docs/adr/0027-release-artifacts.md). Download the archive
 you want and `SHA256SUMS` into one directory, then check that archive by name:
 

@@ -661,7 +661,7 @@ func readPipePassphrase(ctx context.Context, r io.Reader) ([]byte, error) {
 	}
 }
 
-func serveIsolatedDaemon(ctx context.Context, vaultPath string, idle time.Duration, alertCommand, configPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle time.Duration, alertCommand, configPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -690,6 +690,11 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath string, idle time.Durati
 	if err := checkVaultCustody(vaultPath, brokerUID); err != nil {
 		return fail(err.Error())
 	}
+	if witnessPath != "" {
+		if err := checkVaultCustody(witnessPath, brokerUID); err != nil {
+			return fail(err.Error())
+		}
+	}
 	cfg, err := loadIsolatedConfig(configPath, brokerUID, brokerGID, brokerGroups)
 	if err != nil {
 		return fail(err.Error())
@@ -703,9 +708,17 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath string, idle time.Durati
 	if err != nil {
 		return fail(err.Error())
 	}
-	session, err := vault.Unlock(vaultPath, pass, nil)
+	var session *vault.Session
+	if witnessPath != "" {
+		session, err = vault.UnlockWithWitness(vaultPath, witnessPath, pass, nil)
+	} else {
+		session, err = vault.Unlock(vaultPath, pass, nil)
+	}
 	vault.Wipe(pass)
 	if err != nil {
+		if errors.Is(err, vault.ErrWitness) {
+			return fail(vault.ErrWitness.Error())
+		}
 		return fail("vault unlock failed")
 	}
 	for _, binding := range cfg.Agents {

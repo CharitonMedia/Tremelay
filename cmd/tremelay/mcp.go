@@ -15,7 +15,7 @@ import (
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 )
 
-const mcpServeUsage = "usage: tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]\n   or: tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]"
+const mcpServeUsage = "usage: tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]\n   or: tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--witness PATH] [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]"
 
 var errMCPStdio = errors.New("mcp serve requires supported, close-interruptible stdin and stdout pipes")
 
@@ -30,6 +30,7 @@ func cmdMCP(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 	fs := flag.NewFlagSet("mcp serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // Never reflect flag values or helper diagnostics.
 	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "independent rollback witness file")
 	agentID := fs.String("agent", "", "host-selected agent id")
 	helper := fs.String("pinentry", "", "absolute trusted pinentry executable")
 	tty := fs.String("pinentry-tty", "", "absolute host-selected terminal")
@@ -43,7 +44,7 @@ func cmdMCP(args []string, getenv func(string) string, stdin io.Reader, stdout, 
 	defer stopPipe()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveMCP(ctx, *path, *agentID, pinentryOptions{path: *helper, tty: *tty}, *timeout, stdin, stdout, stderr)
+	return serveMCP(ctx, *path, *witness, *agentID, pinentryOptions{path: *helper, tty: *tty}, *timeout, stdin, stdout, stderr)
 }
 
 // cmdMCPDaemon is the default agent path: an already-unlocked daemon holds the
@@ -66,7 +67,7 @@ func cmdMCPDaemon(args []string, getenv func(string) string, stdin io.Reader, st
 	return relayDaemonMCP(getenv, *tokenFile, target, stdin, stdout, stderr)
 }
 
-func serveMCP(ctx context.Context, path, agentID string, options pinentryOptions, timeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveMCP(ctx context.Context, path, witness, agentID string, options pinentryOptions, timeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -94,9 +95,17 @@ func serveMCP(ctx context.Context, path, agentID string, options pinentryOptions
 	// Unlock has no context API. Finish its bounded KDF, wipe immediately, and
 	// refuse service if the prompt deadline or process cancellation has passed.
 	// No logger/redactor is needed: passphrase bytes never become diagnostics.
-	session, err := vault.Unlock(path, pass, nil)
+	var session *vault.Session
+	if witness != "" {
+		session, err = vault.UnlockWithWitness(path, witness, pass, nil)
+	} else {
+		session, err = vault.Unlock(path, pass, nil)
+	}
 	vault.Wipe(pass)
 	if err != nil {
+		if errors.Is(err, vault.ErrWitness) {
+			return fail(vault.ErrWitness.Error())
+		}
 		return fail("vault unlock failed")
 	}
 	defer session.Lock() // Serve has joined dispatch and output before this runs.

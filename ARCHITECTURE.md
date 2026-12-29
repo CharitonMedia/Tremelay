@@ -135,3 +135,22 @@ one a verified non-forwarded binding for that grant's pinned host key put on
 the same connection ([V1 item 5b](V1.md)). Servers that do not implement the
 host-bound method, github.com among them, therefore work; clients that send no
 binding still get nothing.
+
+## Independent rollback witness
+
+[ADR 0034](docs/adr/0034-independent-rollback-witness.md) adds an opt-in
+hardened mode that pairs a vault with an independently protected local witness
+file recording the vault identity and authenticated audit sequence/hash, stored
+outside the vault's directory under owner-only OS custody. Desktop/legacy mode
+remains the default when no witness is configured. Hardened vaults seal
+`witness_required` inside the encrypted document so legacy unlock and
+unwitnessed restore fail closed rather than silently downgrading. Authenticated
+commits synchronize vault and witness under an exclusive cross-process file lock
+using a crash-recoverable prepare/commit/finalize state machine; external
+operations are withheld until witness finalization completes. Fresh unlock,
+daemon startup, pre-operation session adoption, and witness-checked restore all
+refuse stale snapshots (even paired with their valid historical checkpoints),
+equal- or higher-sequence forks, wrong vault IDs, and missing or tampered
+witnesses. Emergency rollback recovery requires explicit owner passphrase
+authentication and confirmation (`tremelay witness reset --confirm-rollback-reset`)
+and writes a `witness_reset` audit row.
