@@ -156,7 +156,9 @@ Guards against silent orphaning and permanent lock-in:
 
 - `Session.Replace` refuses with `ErrRotationPending` while `Pending != nil` so
   an operator cannot accidentally discard a tracked staged candidate or
-  unrevoked predecessor.
+  unrevoked predecessor. When a manual `Replace` changes the secret bytes while
+  idle, it clears any cached `Rotation.ProviderRef` so a subsequent rotation
+  cannot target a stale remote credential.
 - `Session.AbortRotation` revokes the candidate in `staged`/`cleanup` and
   refuses `revoking` with `ErrRotationPending`.
 - `Session.AbandonRotation` (`--abandon`) is an explicit local-only operator
@@ -175,18 +177,21 @@ The first built-in provider rotates Cloudflare User API Tokens
 `https://api.cloudflare.com` using Go's standard library (`net/http`,
 `encoding/json`) with zero new dependencies:
 
-- **Discover predecessor ref (when `ProviderRef` is omitted):**
-  `GET /client/v4/user/tokens/verify` authenticated with `currentSecret`;
-  requires HTTP 200, `success: true`, `status == "active"`, and valid
-  `result.id`.
-- **Clone policy scope:** `GET /client/v4/user/tokens/{predecessorRef}`
+- **Verify predecessor identity:** `GET /client/v4/user/tokens/verify`
+  authenticated with `currentSecret` ALWAYS runs before cloning or revoking;
+  requires HTTP 200, `success: true`, `status == "active"`, valid `result.id`,
+  and constant-time equality against any supplied or cached `ProviderRef`.
+- **Clone policy scope and expiry:** `GET /client/v4/user/tokens/{predecessorRef}`
   authenticated with `authSecret`; verifies `result.id == predecessorRef`,
   `status == "active"`, non-empty `name`, and non-empty `policies`. Copies
-  `policies` and `condition` verbatim without widening scope.
+  `policies` and `condition` verbatim without widening scope, and preserves
+  `detail.expires_on` by default when no explicit `ExpiresAt` is requested.
 - **Mint overlapping token:** `POST /client/v4/user/tokens` authenticated with
   `authSecret`; requires HTTP 200/201, `success: true`, valid `result.id`
-  distinct from `predecessorRef`, and valid HTTP header-safe `result.value`
-  distinct from `currentSecret`.
+  distinct from `predecessorRef`, valid HTTP header-safe `result.value`
+  distinct from `currentSecret`, and verified `result.expires_on` matching the
+  requested or inherited expiry (attempting best-effort revocation and failing
+  closed if the provider omits or alters the expiry).
 - **Validate candidate:** `GET /client/v4/user/tokens/verify` authenticated
   with `candidateSecret`; requires HTTP 200, `success: true`,
   `status == "active"`, and constant-time equality of `result.id` against

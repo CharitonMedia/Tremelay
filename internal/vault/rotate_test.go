@@ -1136,10 +1136,10 @@ type syntheticCloudflareServer struct {
 	getCalls        int
 	createCalls     int
 	deleteCalls     int
-	forceCreateBody []byte
-	forceVerifyID   string
-	forceVerifyStat string
-	redirectURL     string
+	forceCreateBody       []byte
+	forceVerifyIDForNew   string
+	forceVerifyStatForNew string
+	redirectURL           string
 	forceEncoding   string
 	lastCreateReq   cfCreateRequest
 	srv             *httptest.Server
@@ -1235,11 +1235,13 @@ func (m *syntheticCloudflareServer) handle(w http.ResponseWriter, r *http.Reques
 		m.verifyCalls++
 		id := caller.ID
 		stat := caller.Status
-		if m.forceVerifyID != "" {
-			id = m.forceVerifyID
-		}
-		if m.forceVerifyStat != "" {
-			stat = m.forceVerifyStat
+		if strings.HasPrefix(caller.ID, "cf_tok_gen_") {
+			if m.forceVerifyIDForNew != "" {
+				id = m.forceVerifyIDForNew
+			}
+			if m.forceVerifyStatForNew != "" {
+				stat = m.forceVerifyStatForNew
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
@@ -1375,7 +1377,8 @@ func TestCloudflareProviderSelfRotationAndDelegatedAuth(t *testing.T) {
 		t.Fatal("predecessor token was not deleted at Cloudflare")
 	}
 
-	// Second rotation reuses stored ProviderRef (so verify is called only once for Validate, not Mint discovery).
+	// Second rotation verifies currentSecret matches stored ProviderRef AND
+	// preserves the predecessor's provider-side expires_on when RotateOptions.ExpiresAt is omitted.
 	verifyBefore := cf.verifyCalls
 	res2, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{})
 	if err != nil {
@@ -1384,8 +1387,51 @@ func TestCloudflareProviderSelfRotationAndDelegatedAuth(t *testing.T) {
 	if res2.SecretVersion != 3 || res2.Rotation.ProviderRef == res.Rotation.ProviderRef {
 		t.Fatalf("second rotation did not advance: %+v", res2)
 	}
-	if cf.verifyCalls-verifyBefore != 1 {
-		t.Fatalf("second rotation verifyCalls = %d, want 1 (stored ref reused)", cf.verifyCalls-verifyBefore)
+	if cf.verifyCalls-verifyBefore != 2 {
+		t.Fatalf("second rotation verifyCalls = %d, want 2 (predecessor verify + candidate validate)", cf.verifyCalls-verifyBefore)
+	}
+	if cf.lastCreateReq.ExpiresOn != wantExp.Format(time.RFC3339) {
+		t.Fatalf("second rotation dropped predecessor expires_on: got %q, want %q", cf.lastCreateReq.ExpiresOn, wantExp.Format(time.RFC3339))
+	}
+	if res2.Credential.Lifecycle.ExpiresAt == nil || !res2.Credential.Lifecycle.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("second rotation Lifecycle.ExpiresAt = %v, want %v", res2.Credential.Lifecycle.ExpiresAt, wantExp)
+	}
+
+	// Manual Replace with a new secret MUST clear cached Rotation.ProviderRef so a
+	// subsequent delegated rotation targets the actual active token, not a stale ref.
+	manualVal := "cf-manual-" + randHex(t, 12)
+	cf.addToken(&cfMockToken{
+		ID: "cf_manual_99", Name: "manual-replaced", Status: "active", Value: manualVal,
+		Policies: policies, Condition: condition, CanManage: true,
+	})
+	replaced, err := s.Replace(cred.ID, []byte(manualVal), LifecycleOptions{})
+	if err != nil {
+		t.Fatalf("manual Replace: %v", err)
+	}
+	if replaced.Rotation == nil || replaced.Rotation.ProviderRef != "" {
+		t.Fatalf("manual Replace retained stale ProviderRef: %+v", replaced.Rotation)
+	}
+	// Explicit mismatched ProviderRef against currentSecret MUST fail closed before cloning/revoking.
+	getBefore := cf.getCalls
+	createBefore := cf.createCalls
+	deleteBefore := cf.deleteCalls
+	if _, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{ProviderRef: "cf_unrelated_token"}); !errors.Is(err, ErrRotationFailed) {
+		t.Fatalf("mismatched ProviderRef = %v, want ErrRotationFailed", err)
+	}
+	if cf.getCalls != getBefore || cf.createCalls != createBefore || cf.deleteCalls != deleteBefore {
+		t.Fatalf("mismatched ProviderRef touched provider APIs: get=%d create=%d delete=%d",
+			cf.getCalls-getBefore, cf.createCalls-createBefore, cf.deleteCalls-deleteBefore)
+	}
+	// Rotating without stale ref succeeds and revokes cf_manual_99.
+	resManual, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{})
+	if err != nil {
+		t.Fatalf("rotate after manual Replace: %v", err)
+	}
+	if _, stillThere := cf.tokens["cf_manual_99"]; stillThere {
+		t.Fatal("manual predecessor cf_manual_99 was not revoked")
+	}
+	if resManual.Rotation.ProviderRef == "" || resManual.Rotation.ProviderRef == "cf_manual_99" {
+		t.Fatalf("unexpected post-manual rotation info: %+v", resManual.Rotation)
 	}
 
 	// Idempotent 404 revoke check.
@@ -1466,23 +1512,52 @@ func TestCloudflareProviderAdversarialResponses(t *testing.T) {
 		t.Fatalf("identical secret = %v, want ErrRotationFailed", err)
 	}
 
-	// 3. Wrong token ID returned during Validate -> fails validation, old secret preserved, predecessor untouched!
+	// 3. Verify mismatched ProviderRef, expiry preservation, and Validate identity checks.
 	cf.forceCreateBody = nil
-	cf.forceVerifyID = "wrong_token_id"
+	// First verify: mismatched ProviderRef rejected during Mint.
+	if _, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{ProviderRef: "wrong_predecessor_ref"}); !errors.Is(err, ErrRotationFailed) {
+		t.Fatalf("wrong predecessor ref = %v, want ErrRotationFailed", err)
+	}
+	// Missing or altered expires_on returned by provider when predecessor has an expiry -> rejected and minted token revoked!
+	expiringVal := "cf-adv-exp-" + randHex(t, 12)
+	cf.addToken(&cfMockToken{
+		ID: "cf_adv_exp_001", Name: "adv-exp", Status: "active", Value: expiringVal,
+		Policies: policies, ExpiresOn: "2027-06-01T00:00:00Z", CanManage: true,
+	})
+	expCred, err := s.Put("adv-exp", "api_key", []byte(expiringVal), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf.forceCreateBody = []byte(`{"success":true,"result":{"id":"cf_adv_noexp_002","status":"active","value":"cf-noexp-secret-12345"}}`)
+	delBefore := cf.deleteCalls
+	if _, err := s.RotateCredential(context.Background(), expCred.ID, prov, RotateOptions{}); !errors.Is(err, ErrRotationFailed) {
+		t.Fatalf("dropped expires_on = %v, want ErrRotationFailed", err)
+	}
+	if cf.deleteCalls <= delBefore {
+		t.Fatal("expected best-effort revoke of minted token whose expires_on was dropped")
+	}
+	cf.forceCreateBody = []byte(`{"success":true,"result":{"id":"cf_adv_ext_003","status":"active","value":"cf-ext-secret-12345","expires_on":"2029-01-01T00:00:00Z"}}`)
+	if _, err := s.RotateCredential(context.Background(), expCred.ID, prov, RotateOptions{}); !errors.Is(err, ErrRotationFailed) {
+		t.Fatalf("extended expires_on = %v, want ErrRotationFailed", err)
+	}
+	cf.forceCreateBody = nil
+
+	// Wrong token ID returned during Validate (only for newly minted tokens) -> fails validation, predecessor untouched!
+	cf.forceVerifyIDForNew = "wrong_token_id"
 	if _, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{ProviderRef: "cf_adv_001"}); !errors.Is(err, ErrRotationValidationFailed) {
 		t.Fatalf("wrong verify id = %v, want ErrRotationValidationFailed", err)
 	}
 	if _, ok := cf.tokens["cf_adv_001"]; !ok {
 		t.Fatal("predecessor deleted after wrong verify id")
 	}
+	cf.forceVerifyIDForNew = ""
 
-	// 4. Inactive status during Validate -> fails validation!
-	cf.forceVerifyID = ""
-	cf.forceVerifyStat = "disabled"
+	// 4. Inactive status during Validate (only for newly minted tokens) -> fails validation!
+	cf.forceVerifyStatForNew = "disabled"
 	if _, err := s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{ProviderRef: "cf_adv_001"}); !errors.Is(err, ErrRotationValidationFailed) {
 		t.Fatalf("disabled verify status = %v, want ErrRotationValidationFailed", err)
 	}
-	cf.forceVerifyStat = ""
+	cf.forceVerifyStatForNew = ""
 
 	// 5. Undecoded Content-Encoding rejected!
 	cf.forceEncoding = "br"

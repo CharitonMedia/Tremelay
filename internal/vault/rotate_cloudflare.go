@@ -117,25 +117,32 @@ func (p *CloudflareAPITokenProvider) Mint(ctx context.Context, authSecret, curre
 	if !p.SupportsType(target.CredentialType) || !safeHeaderSecret(authSecret) || !safeHeaderSecret(currentSecret) {
 		return MintedCredential{}, ErrRotationFailed
 	}
-	predRef := target.ProviderRef
-	if predRef != "" {
-		if !validProviderRef(predRef) {
-			return MintedCredential{}, ErrRotationFailed
-		}
-	} else {
-		vr, err := p.verifyToken(ctx, currentSecret)
-		if err != nil {
-			return MintedCredential{}, err
-		}
-		predRef = vr.ID
+	// Always verify currentSecret against Cloudflare before cloning or revoking
+	// so any supplied or cached ProviderRef is proven to belong to the vault's
+	// active token (and cannot redirect rotation onto a stale or unrelated token).
+	if target.ProviderRef != "" && !validProviderRef(target.ProviderRef) {
+		return MintedCredential{}, ErrRotationFailed
 	}
+	vr, err := p.verifyToken(ctx, currentSecret)
+	if err != nil {
+		return MintedCredential{}, err
+	}
+	if target.ProviderRef != "" && subtle.ConstantTimeCompare([]byte(vr.ID), []byte(target.ProviderRef)) != 1 {
+		return MintedCredential{}, ErrRotationFailed
+	}
+	predRef := vr.ID
 
-	detail, err := p.getTokenDetail(ctx, authSecret, predRef)
+	detail, predExp, err := p.getTokenDetail(ctx, authSecret, predRef)
 	if err != nil {
 		return MintedCredential{}, err
 	}
 
-	reqBody, err := buildCloudflareCreateBody(detail, target.ExpiresAt)
+	wantExp := predExp
+	if target.ExpiresAt != nil {
+		u := target.ExpiresAt.UTC().Truncate(time.Second)
+		wantExp = &u
+	}
+	reqBody, err := buildCloudflareCreateBody(detail, wantExp)
 	if err != nil {
 		return MintedCredential{}, ErrRotationFailed
 	}
@@ -178,10 +185,18 @@ func (p *CloudflareAPITokenProvider) Mint(ctx context.Context, authSecret, curre
 		t, err := time.Parse(time.RFC3339, created.ExpiresOn)
 		if err != nil {
 			wipe(valBytes)
+			_ = p.Revoke(ctx, authSecret, created.ID)
 			return MintedCredential{}, ErrRotationFailed
 		}
 		u := t.UTC()
 		exp = &u
+	}
+	if wantExp != nil {
+		if exp == nil || !exp.Truncate(time.Second).Equal(wantExp.Truncate(time.Second)) {
+			wipe(valBytes)
+			_ = p.Revoke(ctx, authSecret, created.ID)
+			return MintedCredential{}, ErrRotationFailed
+		}
 	}
 	return MintedCredential{
 		Secret:         valBytes,
@@ -271,43 +286,43 @@ func (p *CloudflareAPITokenProvider) verifyToken(ctx context.Context, secret []b
 	return vr, nil
 }
 
-func (p *CloudflareAPITokenProvider) getTokenDetail(ctx context.Context, authSecret []byte, ref string) (cfTokenDetail, error) {
+func (p *CloudflareAPITokenProvider) getTokenDetail(ctx context.Context, authSecret []byte, ref string) (cfTokenDetail, *time.Time, error) {
 	headers := map[string]string{
 		"Authorization": "Bearer " + string(authSecret),
 		"Accept":        "application/json",
 	}
 	status, respBody, err := p.client.Do(ctx, http.MethodGet, cloudflareTokensPath+"/"+ref, headers, nil)
 	if err != nil {
-		return cfTokenDetail{}, passThroughNetErr(err, ErrRotationFailed)
+		return cfTokenDetail{}, nil, passThroughNetErr(err, ErrRotationFailed)
 	}
 	defer wipe(respBody)
 	if status != http.StatusOK {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	var env cfEnvelope
 	if err := json.Unmarshal(respBody, &env); err != nil || !env.Success || len(env.Result) == 0 {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	var detail cfTokenDetail
 	if err := json.Unmarshal(env.Result, &detail); err != nil {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	if detail.ID != ref || detail.Status != "active" {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	name := strings.TrimSpace(detail.Name)
 	if name == "" || len(name) > cloudflareMaxNameLen || hasControl(name) {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	detail.Name = name
 	var policies []json.RawMessage
 	if err := json.Unmarshal(detail.Policies, &policies); err != nil || len(policies) == 0 || len(policies) > cloudflareMaxPolicies {
-		return cfTokenDetail{}, ErrRotationFailed
+		return cfTokenDetail{}, nil, ErrRotationFailed
 	}
 	if cond := bytes.TrimSpace(detail.Condition); len(cond) > 0 && !bytes.Equal(cond, []byte("null")) {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(cond, &obj); err != nil {
-			return cfTokenDetail{}, ErrRotationFailed
+			return cfTokenDetail{}, nil, ErrRotationFailed
 		}
 		if len(obj) == 0 {
 			detail.Condition = nil
@@ -315,7 +330,16 @@ func (p *CloudflareAPITokenProvider) getTokenDetail(ctx context.Context, authSec
 	} else {
 		detail.Condition = nil
 	}
-	return detail, nil
+	var predExp *time.Time
+	if detail.ExpiresOn != "" {
+		t, err := time.Parse(time.RFC3339, detail.ExpiresOn)
+		if err != nil {
+			return cfTokenDetail{}, nil, ErrRotationFailed
+		}
+		u := t.UTC().Truncate(time.Second)
+		predExp = &u
+	}
+	return detail, predExp, nil
 }
 
 func buildCloudflareCreateBody(detail cfTokenDetail, expiresAt *time.Time) ([]byte, error) {

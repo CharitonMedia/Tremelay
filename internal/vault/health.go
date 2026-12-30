@@ -409,6 +409,12 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	}
 	if !same {
 		next[i].Lifecycle.UpdatedAt = s.now()
+		if next[i].Rotation != nil {
+			// Manual secret replacement invalidates any cached provider
+			// reference for the previous secret so a later rotation cannot
+			// target a stale remote credential.
+			next[i].Rotation.ProviderRef = ""
+		}
 	}
 	s.redactor.Add(secret)
 	rows, err := s.rowsForChange(next, id, actionReplace, actionHealth)
