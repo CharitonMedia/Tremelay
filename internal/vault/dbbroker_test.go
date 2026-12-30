@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
@@ -332,6 +333,9 @@ func startRealPGFixture(t *testing.T) *realPGFixture {
 
 	cmdInit := exec.Command(initdbBin, "-D", dataDir, "-U", "fixture_admin", "--auth=scram-sha-256", "--pwfile="+pwFile, "--encoding=UTF8", "--no-locale")
 	if out, err := cmdInit.CombinedOutput(); err != nil {
+		if os.Getenv("TREMELAY_REQUIRE_REAL_PG_TESTS") != "1" && pgElevatedUserRefusal(string(out)) {
+			t.Skip("initdb refuses elevated/administrative runner user; real PostgreSQL tests are required on ubuntu-latest via TREMELAY_REQUIRE_REAL_PG_TESTS=1")
+		}
 		t.Fatalf("initdb failed: %v\n%s", err, out)
 	}
 	// Require TLS + SCRAM-SHA-256 for every TCP connection.
@@ -369,15 +373,21 @@ func startRealPGFixture(t *testing.T) *realPGFixture {
 	if err := pgCmd.Start(); err != nil {
 		t.Fatalf("start postgres: %v", err)
 	}
+	pgDone := make(chan struct{})
+	var pgExitErr error
+	go func() {
+		pgExitErr = pgCmd.Wait()
+		close(pgDone)
+	}()
 	t.Cleanup(func() {
 		if pgCmd.Process != nil {
 			_ = pgCmd.Process.Kill()
-			_, _ = pgCmd.Process.Wait()
 		}
+		<-pgDone
 	})
 
 	pgAddr := fmt.Sprintf("127.0.0.1:%d", pgPort)
-	bootstrapConn := waitForPGReady(t, pgAddr, certs.caPool, "fixture_admin", adminPass, &pgLog)
+	bootstrapConn := waitForPGReady(t, pgAddr, certs.caPool, "fixture_admin", adminPass, &pgLog, pgDone, &pgExitErr)
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -452,11 +462,25 @@ func startRealPGFixture(t *testing.T) *realPGFixture {
 	}
 }
 
-func waitForPGReady(t *testing.T, addr string, caPool *x509.CertPool, user, pass string, pgLog *bytes.Buffer) *pgconn.PgConn {
+func pgElevatedUserRefusal(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "administrative permissions") || strings.Contains(lower, "cannot be run as root")
+}
+
+func waitForPGReady(t *testing.T, addr string, caPool *x509.CertPool, user, pass string, pgLog *bytes.Buffer, pgDone <-chan struct{}, pgExitErr *error) *pgconn.PgConn {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
+		select {
+		case <-pgDone:
+			msg := pgLog.String()
+			if os.Getenv("TREMELAY_REQUIRE_REAL_PG_TESTS") != "1" && pgElevatedUserRefusal(msg) {
+				t.Skip("postgres refuses elevated/administrative runner user; real PostgreSQL tests are required on ubuntu-latest via TREMELAY_REQUIRE_REAL_PG_TESTS=1")
+			}
+			t.Fatalf("postgres exited early (%v) before accepting connections at %s\nlog:\n%s", *pgExitErr, addr, msg)
+		default:
+		}
 		cfg, err := pgconn.ParseConfig(pgConnBaseline)
 		if err != nil {
 			t.Fatal(err)
@@ -1242,6 +1266,44 @@ func TestDBQueryNoArbitrarySQLMCPSchema(t *testing.T) {
 	if _, ok := props["params"]; !ok {
 		t.Fatal("params missing from mcpInvokeInSchema")
 	}
+	// Verify Claude/Anthropic MCP tool-schema compatibility: no top-level
+	// allOf/oneOf/anyOf on invoke_capability inputSchema, and no array-valued
+	// "type" fields anywhere in the advertised MCP schemas.
+	for _, forbiddenTop := range []string{"allOf", "oneOf", "anyOf"} {
+		if _, exists := schema[forbiddenTop]; exists {
+			t.Fatalf("top-level %q present in mcpInvokeInSchema", forbiddenTop)
+		}
+	}
+	var checkNoArrayType func(name string, node any)
+	checkNoArrayType = func(name string, node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			if tv, ok := x["type"]; ok {
+				if _, isArr := tv.([]any); isArr {
+					t.Fatalf("%s has array-valued type %#v", name, tv)
+				}
+			}
+			for k, v := range x {
+				checkNoArrayType(name+"."+k, v)
+			}
+		case []any:
+			for i, v := range x {
+				checkNoArrayType(fmt.Sprintf("%s[%d]", name, i), v)
+			}
+		}
+	}
+	for label, raw := range map[string]string{
+		"mcpInvokeInSchema":  mcpInvokeInSchema,
+		"mcpDBOutSchema":     mcpDBOutSchema,
+		"mcpEntrySchema":     mcpEntrySchema,
+		"mcpInvokeOutSchema": mcpInvokeOutSchema,
+	} {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("invalid %s: %v", label, err)
+		}
+		checkNoArrayType(label, parsed)
+	}
 	// Verify mcpjson.go still rejects JSON arrays and negative JSON-RPC correlation IDs.
 	if _, err := parseJSONValue([]byte(`[1,2,3]`)); err == nil {
 		t.Fatal("mcpjson accepted JSON array")
@@ -1261,6 +1323,52 @@ func TestDBQueryNoArbitrarySQLMCPSchema(t *testing.T) {
 	}
 }
 
+func TestDBQueryUnmarshalResponseInt64Precision(t *testing.T) {
+	stmtID := randHex(t, 16)
+	raw := []byte(fmt.Sprintf(
+		`{"statement_id":%q,"columns":[{"name":"big_pos","type":"int64"},{"name":"big_neg","type":"int64"},{"name":"max_i64","type":"int64"},{"name":"min_i64","type":"int64"},{"name":"flag","type":"bool"},{"name":"label","type":"text"}],"rows":[[9007199254740993,-9007199254740993,9223372036854775807,-9223372036854775808,true,"ok"],[null,0,null,null,false,null]]}`,
+		stmtID,
+	))
+	got, err := unmarshalDBQueryResponse(raw)
+	if err != nil {
+		t.Fatalf("unmarshalDBQueryResponse failed: %v", err)
+	}
+	if got.Rows[0][0] != int64(9007199254740993) ||
+		got.Rows[0][1] != int64(-9007199254740993) ||
+		got.Rows[0][2] != int64(math.MaxInt64) ||
+		got.Rows[0][3] != int64(math.MinInt64) ||
+		got.Rows[0][4] != true ||
+		got.Rows[0][5] != "ok" ||
+		got.Rows[1][0] != nil ||
+		got.Rows[1][1] != int64(0) {
+		t.Fatalf("int64 precision lost or wrong cell types: %#v", got.Rows)
+	}
+	reEncoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"9007199254740993", "-9007199254740993", "9223372036854775807", "-9223372036854775808"} {
+		if !strings.Contains(string(reEncoded), want) {
+			t.Fatalf("re-encoded JSON missing exact int64 %s: %s", want, reEncoded)
+		}
+	}
+
+	// Reject malformed / non-int64 / overflowing / trailing payloads.
+	badCases := []string{
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[[1.5]]}`, stmtID),
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[[1e5]]}`, stmtID),
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[[9223372036854775808]]}`, stmtID),
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[["9007199254740993"]]}`, stmtID),
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[[1,2]]}`, stmtID),
+		fmt.Sprintf(`{"statement_id":%q,"columns":[{"name":"x","type":"int64"}],"rows":[[1]]}{"extra":true}`, stmtID),
+	}
+	for i, tc := range badCases {
+		if _, err := unmarshalDBQueryResponse([]byte(tc)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("bad case %d expected ErrInvalid, got %v", i, err)
+		}
+	}
+}
+
 // --- Real Disposable PostgreSQL End-to-End Integration Tests (DB-01 through DB-09) ---
 
 func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
@@ -1275,7 +1383,26 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 	defer s.Lock()
 	fx.wireSession(s)
 
-	cred, err := s.Put("pg-orders", CredTypeDatabase, fx.credentialJSON(t, nil), PutOptions{})
+	stmtIDBigInt := randHex(t, 16)
+	credRaw := fx.credentialJSON(t, func(m map[string]any) {
+		stmts := m["statements"].([]any)
+		stmts = append(stmts, map[string]any{
+			"statement_id": stmtIDBigInt,
+			"name":         "bigint_echo",
+			"rev":          1,
+			"sql":          "SELECT $1::BIGINT AS big_pos, $2::BIGINT AS big_neg",
+			"params": []any{
+				map[string]any{"name": "p", "type": "int64", "nullable": false},
+				map[string]any{"name": "n", "type": "int64", "nullable": false},
+			},
+			"columns": []any{
+				map[string]any{"name": "big_pos", "type": "int64", "nullable": false},
+				map[string]any{"name": "big_neg", "type": "int64", "nullable": false},
+			},
+		})
+		m["statements"] = stmts
+	})
+	cred, err := s.Put("pg-orders", CredTypeDatabase, credRaw, PutOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1298,6 +1425,15 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 		CredentialID: cred.ID,
 		Operations:   []string{OpDBQuery},
 		Resource:     "db:count_orders@1",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueGrant(GrantSpec{
+		AgentID:      ag.ID,
+		CredentialID: cred.ID,
+		Operations:   []string{OpDBQuery},
+		Resource:     "db:bigint_echo@1",
 		ExpiresAt:    time.Now().Add(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
@@ -1376,10 +1512,10 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	listResp, err := decodeCapResponse(listRaw)
-	if err != nil || len(listResp.entries) != 2 {
+	if err != nil || len(listResp.entries) != 3 {
 		t.Fatalf("cap list failed: %+v err=%v", listResp, err)
 	}
-	var countHandle [32]byte
+	var countHandle, bigHandle [32]byte
 	for _, e := range listResp.entries {
 		// Discovery must never expose SQL, password, host, or DSN.
 		if bytes.Contains(e.dbSchema, []byte("SELECT")) || bytes.Contains(e.dbSchema, []byte(fx.readerPass)) || bytes.Contains(e.dbSchema, []byte(testPGHost)) {
@@ -1387,6 +1523,9 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 		}
 		if e.resource == "db:count_orders@1" {
 			countHandle = e.handle
+		}
+		if e.resource == "db:bigint_echo@1" {
+			bigHandle = e.handle
 		}
 	}
 	invMsg, _ := encodeDBInvoke(countHandle, []byte(`{}`))
@@ -1398,22 +1537,40 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 	if err != nil || invResp.dbResult == nil || len(invResp.dbResult.Rows) != 1 {
 		t.Fatalf("cap db invoke failed: %+v err=%v", invResp, err)
 	}
-	// JSON unmarshal returns float64 in Go any slice when decoded generically.
-	if invResp.dbResult.Rows[0][0] != float64(2) {
+	if invResp.dbResult.Rows[0][0] != int64(2) {
 		t.Fatalf("unexpected count_orders result: %#v", invResp.dbResult.Rows)
 	}
 
-	// MCP 2026-07-28 profile end-to-end.
+	// Verify exact int64 precision outside ±(2^53-1) across AgentCapability and both MCP profiles.
+	const wantPos int64 = 9007199254740993
+	const wantNeg int64 = -9007199254740993
+	bigMsg, _ := encodeDBInvoke(bigHandle, []byte(`{"p":9007199254740993,"n":-9007199254740993}`))
+	bigRaw, err := capAd.Exchange(bigMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigResp, err := decodeCapResponse(bigRaw)
+	if err != nil || bigResp.dbResult == nil || len(bigResp.dbResult.Rows) != 1 ||
+		bigResp.dbResult.Rows[0][0] != wantPos || bigResp.dbResult.Rows[0][1] != wantNeg {
+		t.Fatalf("cap int64 precision failed: %#v err=%v", bigResp, err)
+	}
+
+	// MCP 2026-07-28 profile end-to-end (including exact int64 precision).
 	ep, err := BindMCPEndpoint(capAd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hB64 := base64.StdEncoding.EncodeToString(countHandle[:])
+	bigB64 := base64.StdEncoding.EncodeToString(bigHandle[:])
 	mcpRes, err := callMCPToolInMem(t, ep, false, "invoke_capability", map[string]any{"handle": hB64, "params": map[string]any{}})
 	if err != nil || !strings.Contains(mcpRes, fx.stmtIDZero) || !strings.Contains(mcpRes, `[[2]]`) {
 		t.Fatalf("MCP 2026-07-28 db_query failed: res=%s err=%v", mcpRes, err)
 	}
-	// MCP stdio 2025-11-25 profile end-to-end.
+	mcpBigRes, err := callMCPToolInMem(t, ep, false, "invoke_capability", map[string]any{"handle": bigB64, "params": map[string]any{"p": wantPos, "n": wantNeg}})
+	if err != nil || !strings.Contains(mcpBigRes, stmtIDBigInt) || !strings.Contains(mcpBigRes, `9007199254740993`) || !strings.Contains(mcpBigRes, `-9007199254740993`) || strings.Contains(mcpBigRes, `9007199254740992`) {
+		t.Fatalf("MCP 2026-07-28 int64 precision failed: res=%s err=%v", mcpBigRes, err)
+	}
+	// MCP stdio 2025-11-25 profile end-to-end (including exact int64 precision).
 	epStdio, err := BindStdioMCPEndpoint(capAd)
 	if err != nil {
 		t.Fatal(err)
@@ -1421,6 +1578,10 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 	mcpStdioRes, err := callMCPToolInMem(t, epStdio, true, "invoke_capability", map[string]any{"handle": hB64, "params": map[string]any{}})
 	if err != nil || !strings.Contains(mcpStdioRes, fx.stmtIDZero) || !strings.Contains(mcpStdioRes, `[[2]]`) {
 		t.Fatalf("MCP stdio 2025-11-25 db_query failed: res=%s err=%v", mcpStdioRes, err)
+	}
+	mcpStdioBigRes, err := callMCPToolInMem(t, epStdio, true, "invoke_capability", map[string]any{"handle": bigB64, "params": map[string]any{"p": wantPos, "n": wantNeg}})
+	if err != nil || !strings.Contains(mcpStdioBigRes, stmtIDBigInt) || !strings.Contains(mcpStdioBigRes, `9007199254740993`) || !strings.Contains(mcpStdioBigRes, `-9007199254740993`) || strings.Contains(mcpStdioBigRes, `9007199254740992`) {
+		t.Fatalf("MCP stdio 2025-11-25 int64 precision failed: res=%s err=%v", mcpStdioBigRes, err)
 	}
 
 	// Verify DB-07 sentinel absence across logs, audit, and vault file on disk.
@@ -1981,6 +2142,99 @@ func TestDBQueryWitnessFaultsAndMidFlightRevocationRealPG(t *testing.T) {
 	if _, _, err := VerifyAuditWithWitness(vPath, wPath, pass); err != nil {
 		t.Fatalf("VerifyAuditWithWitness failed: %v", err)
 	}
+}
+
+func TestDBQueryActiveCancelOnLockAndRevocationRealPG(t *testing.T) {
+	// DB-09: Active database queries are immediately cancelled (without waiting
+	// for statement_timeout) when their grant is revoked, agent token rotates,
+	// or the vault session locks.
+	fx := startRealPGFixture(t)
+	credRaw := fx.credentialJSON(t, func(m map[string]any) {
+		m["limits"].(map[string]any)["statement_timeout_ms"] = 15000
+	})
+
+	runCase := func(name string, wantErr error, trigger func(s *Session, grantID, agID string) error) {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(canonicalTemp(t), "vault.db")
+			pass := []byte("pass-" + randHex(t, 12))
+			s, err := Create(path, pass, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Lock()
+			fx.wireSession(s)
+
+			cred, err := s.Put("pg-cancel", CredTypeDatabase, credRaw, PutOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ag, err := s.CreateAgent("ag-cancel")
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant, err := s.IssueGrant(GrantSpec{
+				AgentID: ag.ID, CredentialID: cred.ID, Operations: []string{OpDBQuery},
+				Resource: "db:slow_query@1", ExpiresAt: time.Now().Add(time.Hour),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := s.AuthenticateAgentToken(context.Background(), ag.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			fx.relay.ResetCount()
+			done := make(chan error, 1)
+			go func() {
+				_, qerr := p.QueryDatabase(context.Background(), DBQueryRequest{
+					CredentialID: cred.ID,
+					Resource:     "db:slow_query@1",
+					Params:       map[string]any{"secs": "10"},
+				})
+				done <- qerr
+			}()
+
+			// Wait until PostgreSQL connection is actively open and executing.
+			waitDeadline := time.Now().Add(5 * time.Second)
+			for fx.relay.Connections() == 0 && time.Now().Before(waitDeadline) {
+				time.Sleep(15 * time.Millisecond)
+			}
+			if fx.relay.Connections() == 0 {
+				t.Fatal("query never connected to PostgreSQL")
+			}
+			time.Sleep(100 * time.Millisecond)
+
+			start := time.Now()
+			if err := trigger(s, grant.ID, ag.ID); err != nil {
+				t.Fatalf("trigger failed: %v", err)
+			}
+			select {
+			case qerr := <-done:
+				elapsed := time.Since(start)
+				if !errors.Is(qerr, wantErr) {
+					t.Fatalf("expected %v, got %v (elapsed %v)", wantErr, qerr, elapsed)
+				}
+				if elapsed > 3*time.Second {
+					t.Fatalf("active query was not cancelled promptly: took %v (statement_timeout=15s)", elapsed)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("active query did not abort after revocation/lock")
+			}
+		})
+	}
+
+	runCase("revoke_grant", ErrDeniedRevoked, func(s *Session, grantID, _ string) error {
+		return s.RevokeGrant(grantID)
+	})
+	runCase("rotate_token", ErrUnauthenticated, func(s *Session, _, agID string) error {
+		_, err := s.RotateAgentToken(agID)
+		return err
+	})
+	runCase("vault_lock", ErrUnauthenticated, func(s *Session, _, _ string) error {
+		s.Lock()
+		return nil
+	})
 }
 
 func TestDBQueryDNSRebindingAndMixedAnswersRealPG(t *testing.T) {

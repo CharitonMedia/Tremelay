@@ -1222,8 +1222,8 @@ func decodeCapInvoke(fields map[byte]capWire) (capResponse, error) {
 		if len(fields) != 1 || f.typ != capTypeBytes || len(f.val) == 0 || len(f.val) > MaxDBTotalResultBytes {
 			return capResponse{}, ErrInvalid
 		}
-		var out DBQueryResponse
-		if err := unmarshalStrict(f.val, &out); err != nil || safeID(out.StatementID) == "" || len(out.Columns) == 0 || out.Rows == nil {
+		out, err := unmarshalDBQueryResponse(f.val)
+		if err != nil {
 			return capResponse{}, ErrInvalid
 		}
 		return capResponse{method: capMethodInvoke, dbResult: &out}, nil

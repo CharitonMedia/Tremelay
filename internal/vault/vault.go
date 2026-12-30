@@ -352,10 +352,13 @@ type Session struct {
 	oauthRefreshing map[string]chan struct{}
 	// oauthRefreshSeq counts completed refreshes per credential ID.
 	oauthRefreshSeq map[string]uint64
-	// dbSlotMu guards in-flight db_query concurrency counters.
+	// dbSlotMu guards in-flight db_query concurrency counters and active
+	// execution cancel hooks. Lock order is always s.mu -> s.dbSlotMu.
 	dbSlotMu         sync.Mutex
 	dbInFlightTotal  int
 	dbInFlightByCred map[string]int
+	dbActiveSeq      uint64
+	dbActive         map[uint64]activeDBExec
 	// dbFaultBeforeDial, dbFaultAfterExec, and dbTestHostAllowed are unexported
 	// test-only seams for db_query fault injection and synthetic fixture hosts.
 	// Production leaves them nil/false.
@@ -675,6 +678,7 @@ func (s *Session) lockLocked() {
 	s.wipeOAuthCacheLocked()
 	s.oauthRefreshing = nil
 	s.oauthRefreshSeq = nil
+	s.cancelAllActiveDB()
 	s.locked.Store(false)
 	if s.redactor != nil {
 		s.redactor.Wipe()
@@ -853,6 +857,7 @@ func (s *Session) adoptLocked() error {
 		// exits. Before this it answered every call with an IO error forever.
 		if errors.Is(err, sql.ErrNoRows) || s.fileReplaced() {
 			s.wipeOAuthCacheLocked()
+			s.cancelAllActiveDB()
 			s.defunct = true
 			return ErrCorrupt
 		}
@@ -862,6 +867,7 @@ func (s *Session) adoptLocked() error {
 	}
 	if seq < 0 || tip < 0 {
 		s.wipeOAuthCacheLocked()
+		s.cancelAllActiveDB()
 		s.defunct = true
 		return ErrAudit
 	}
@@ -870,6 +876,7 @@ func (s *Session) adoptLocked() error {
 		return nil
 	case uint64(seq) < s.header.AuditSeq || uint64(tip) < s.header.AuditSeq:
 		s.wipeOAuthCacheLocked()
+		s.cancelAllActiveDB()
 		s.defunct = true
 		return ErrCorrupt
 	}
@@ -883,6 +890,7 @@ func (s *Session) adoptLocked() error {
 func (s *Session) adoptWithWitnessLocked() error {
 	retire := func(err error) error {
 		s.wipeOAuthCacheLocked()
+		s.cancelAllActiveDB()
 		s.defunct = true
 		return err
 	}
@@ -975,6 +983,7 @@ func (s *Session) fileReplaced() bool {
 func (s *Session) reloadLocked() error {
 	fail := func(err error) error {
 		s.wipeOAuthCacheLocked()
+		s.cancelAllActiveDB()
 		s.defunct = true
 		return err
 	}
@@ -1010,6 +1019,7 @@ func (s *Session) reloadLocked() error {
 		wipeCredentials(s.creds)
 		s.creds = nil
 		s.wipeOAuthCacheLocked()
+		s.cancelAllActiveDB()
 		s.defunct = true
 		close(s.rekeyCh())
 		if aerr := appendDenial(s.db, s.id); aerr != nil {
@@ -1038,6 +1048,7 @@ func (s *Session) reloadLocked() error {
 	s.reconcileOAuthCacheLocked()
 	s.agents = doc.Agents
 	s.grants = doc.Grants
+	s.reconcileActiveDBLocked()
 	s.audit = events
 	s.base = doc.AuditBase
 	s.witnessRequired = doc.WitnessRequired
@@ -1515,6 +1526,7 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 	s.creds = creds
 	s.agents = agents
 	s.grants = grants
+	s.reconcileActiveDBLocked()
 	s.detection = det
 	s.denials = nextDenials
 	s.hpolicy = pol

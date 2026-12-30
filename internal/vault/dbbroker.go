@@ -1377,7 +1377,163 @@ func (s *Session) buildPGConnConfig(cred dbCredential, pin net.IP, password []by
 	return cfg, nil
 }
 
-// --- Concurrency slots ---
+// --- Concurrency slots & active execution cancellation ---
+
+type activeDBExec struct {
+	agentID  string
+	tokenGen uint64
+	grantID  string
+	credID   string
+	credGen  uint64
+	cancel   context.CancelFunc
+}
+
+func (s *Session) registerActiveDB(ex activeDBExec) uint64 {
+	s.dbSlotMu.Lock()
+	defer s.dbSlotMu.Unlock()
+	if s.dbActive == nil {
+		s.dbActive = map[uint64]activeDBExec{}
+	}
+	s.dbActiveSeq++
+	id := s.dbActiveSeq
+	s.dbActive[id] = ex
+	return id
+}
+
+func (s *Session) unregisterActiveDB(id uint64) {
+	s.dbSlotMu.Lock()
+	delete(s.dbActive, id)
+	s.dbSlotMu.Unlock()
+}
+
+func (s *Session) cancelAllActiveDB() {
+	s.dbSlotMu.Lock()
+	var cancels []context.CancelFunc
+	for _, ex := range s.dbActive {
+		if ex.cancel != nil {
+			cancels = append(cancels, ex.cancel)
+		}
+	}
+	s.dbSlotMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+// reconcileActiveDBLocked cancels any in-flight db_query execution whose
+// session, agent, token generation, grant, or credential generation is no
+// longer valid under the current session state. Caller holds s.mu.
+func (s *Session) reconcileActiveDBLocked() {
+	if s == nil {
+		return
+	}
+	if s.defunct || s.db == nil || len(s.dek) != keyLen {
+		s.cancelAllActiveDB()
+		return
+	}
+	s.dbSlotMu.Lock()
+	var cancels []context.CancelFunc
+	for _, ex := range s.dbActive {
+		if ex.cancel == nil {
+			continue
+		}
+		if !s.activeDBStillAuthorizedLocked(ex) {
+			cancels = append(cancels, ex.cancel)
+		}
+	}
+	s.dbSlotMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (s *Session) activeDBStillAuthorizedLocked(ex activeDBExec) bool {
+	aIdx := s.agentIndex(ex.agentID)
+	if aIdx < 0 || s.agents[aIdx].State != agentStateActive {
+		return false
+	}
+	if ex.tokenGen != 0 {
+		rec := s.agents[aIdx]
+		if len(rec.TokenHash) != sha256.Size || rec.tokenGen() != ex.tokenGen {
+			return false
+		}
+	}
+	g, ok := s.grantByID(ex.grantID)
+	if !ok || g.RevokedAt != nil {
+		return false
+	}
+	c, ok := s.credByID(ex.credID)
+	if !ok || c.Lifecycle.State != StateActive || c.Gen != ex.credGen {
+		return false
+	}
+	return true
+}
+
+func dbAllowedType(typ string) bool {
+	switch typ {
+	case dbTypeText, dbTypeInt64, dbTypeBool, dbTypeUUID, dbTypeDate, dbTypeTimestamptz, dbTypeNumeric, dbTypeBytea:
+		return true
+	default:
+		return false
+	}
+}
+
+// unmarshalDBQueryResponse strictly decodes a serialized DBQueryResponse while
+// preserving full signed 64-bit integer precision (avoiding float64 rounding
+// on int64 values outside ±(2^53-1)) and verifying every cell's JSON type
+// against its declared column type.
+func unmarshalDBQueryResponse(raw []byte) (DBQueryResponse, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	var out DBQueryResponse
+	if err := dec.Decode(&out); err != nil {
+		return DBQueryResponse{}, ErrInvalid
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return DBQueryResponse{}, ErrInvalid
+	}
+	if safeID(out.StatementID) == "" || len(out.Columns) == 0 || len(out.Columns) > MaxDBColumns || out.Rows == nil || len(out.Rows) > MaxDBRows {
+		return DBQueryResponse{}, ErrInvalid
+	}
+	for _, col := range out.Columns {
+		if !dbAllowedType(col.Type) || !dbColumnNameOK(col.Name) {
+			return DBQueryResponse{}, ErrInvalid
+		}
+	}
+	for i, row := range out.Rows {
+		if len(row) != len(out.Columns) {
+			return DBQueryResponse{}, ErrInvalid
+		}
+		for j, cell := range row {
+			if cell == nil {
+				continue
+			}
+			switch out.Columns[j].Type {
+			case dbTypeInt64:
+				num, ok := cell.(json.Number)
+				if !ok {
+					return DBQueryResponse{}, ErrInvalid
+				}
+				n, ok := parseI64(num.String())
+				if !ok {
+					return DBQueryResponse{}, ErrInvalid
+				}
+				out.Rows[i][j] = n
+			case dbTypeBool:
+				if _, ok := cell.(bool); !ok {
+					return DBQueryResponse{}, ErrInvalid
+				}
+			default:
+				if _, ok := cell.(string); !ok {
+					return DBQueryResponse{}, ErrInvalid
+				}
+			}
+		}
+	}
+	return out, nil
+}
 
 func (s *Session) acquireDBSlot(credID string, credLimit int) bool {
 	s.dbSlotMu.Lock()
@@ -1470,8 +1626,23 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 	}
 	defer s.releaseDBSlot(g.CredentialID)
 
+	// Register an execution-scoped cancellable context so concurrent vault lock,
+	// grant revocation, token revocation/rotation, or credential replacement
+	// immediately aborts DNS or PostgreSQL I/O instead of waiting for timeout.
+	opCtx, opCancel := context.WithCancel(ctx)
+	defer opCancel()
+	activeID := s.registerActiveDB(activeDBExec{
+		agentID:  agentID,
+		tokenGen: tokenGen,
+		grantID:  g.ID,
+		credID:   g.CredentialID,
+		credGen:  credGen,
+		cancel:   opCancel,
+	})
+	defer s.unregisterActiveDB(activeID)
+
 	// Step 6: Single DNS lookup outside Session.mu + destination IP pinning.
-	dnsCtx, dnsCancel := context.WithTimeout(ctx, DBConnectTimeout)
+	dnsCtx, dnsCancel := context.WithTimeout(opCtx, DBConnectTimeout)
 	defer dnsCancel()
 	var ips []net.IP
 	var lookupErr error
@@ -1540,7 +1711,7 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 
 	// Step 8: External PostgreSQL execution (unlocked, non-pooled, read-only tx).
 	stmtTimeout := time.Duration(freshCred.effLimits.StatementTimeoutMS) * time.Millisecond
-	execCtx, execCancel := context.WithTimeout(ctx, stmtTimeout)
+	execCtx, execCancel := context.WithTimeout(opCtx, stmtTimeout)
 	defer execCancel()
 
 	var resp DBQueryResponse
@@ -1614,6 +1785,11 @@ func executePGStatement(ctx context.Context, cfg *pgconn.Config, stmt dbStatemen
 			return
 		}
 		closed = true
+		if ctx.Err() != nil {
+			if raw := conn.Conn(); raw != nil {
+				_ = raw.Close()
+			}
+		}
 		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer ccancel()
 		_ = conn.Close(cctx)
