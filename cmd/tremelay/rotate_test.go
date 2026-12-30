@@ -51,9 +51,13 @@ func (p *cliStubProvider) Revoke(_ context.Context, _ []byte, ref string) error 
 }
 
 func TestCLICredentialRotateEndToEndAndRecovery(t *testing.T) {
-	dir := t.TempDir()
+	root := canonicalTestRoot(t)
+	dir := filepath.Join(root, "vault")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	vaultPath := filepath.Join(dir, "vault.db")
-	witnessDir := filepath.Join(t.TempDir(), "witness-custody")
+	witnessDir := filepath.Join(root, "witness-custody")
 	if err := vault.CreateWitnessDir(witnessDir); err != nil {
 		t.Fatal(err)
 	}
