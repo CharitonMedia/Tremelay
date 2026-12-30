@@ -510,6 +510,10 @@ func (s *Session) brokerRequest(agentID string, req HTTPRequest) (HTTPResponse, 
 // adapter, which has already pinned one grant and checked the request against
 // that grant's method set and path prefix.
 func (s *Session) brokerRequestUnlocked(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant) (HTTPResponse, error) {
+	return s.brokerRequestUnlockedWithCheck(ctx, agentID, req, bound, nil)
+}
+
+func (s *Session) brokerRequestUnlockedWithCheck(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant, releaseCheck *RemoteReleaseCheck) (HTTPResponse, error) {
 	if err := s.live(); err != nil {
 		return HTTPResponse{}, err
 	}
@@ -537,10 +541,12 @@ func (s *Session) brokerRequestUnlocked(ctx context.Context, agentID string, req
 			out = projected
 			return nil
 		},
-		bound: bound,
-		ctx:   ctx,
+		bound:        bound,
+		ctx:          ctx,
+		releaseCheck: releaseCheck,
 	})
 	if err != nil {
+		wipe(out.Body)
 		return HTTPResponse{}, err
 	}
 	out.StatusCode = status

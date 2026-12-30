@@ -74,8 +74,9 @@ type brokerAttempt struct {
 	// injection is resolved from the authorized grant, never a caller field.
 	injection grantInjection
 	// These are host-bound by the capability adapter, never caller fields.
-	bound *agentCapGrant
-	ctx   context.Context
+	bound        *agentCapGrant
+	ctx          context.Context
+	releaseCheck *RemoteReleaseCheck
 }
 
 // brokerHTTP is the trusted broker path for one agent id.

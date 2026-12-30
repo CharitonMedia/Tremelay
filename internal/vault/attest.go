@@ -198,6 +198,10 @@ func (s *Session) localAttest(agentID string, req LocalAttestRequest) (LocalAtte
 // It does not select another grant. The allowed row commits before signing.
 // The completed row commits before the signature is returned.
 func (s *Session) releaseAttestation(partial auditEvent, priv ed25519.PrivateKey, resource string, payload []byte) (LocalAttestation, error) {
+	return s.releaseAttestationWithCheck(partial, priv, resource, payload, nil)
+}
+
+func (s *Session) releaseAttestationWithCheck(partial auditEvent, priv ed25519.PrivateKey, resource string, payload []byte, releaseCheck *RemoteReleaseCheck) (LocalAttestation, error) {
 	msg, err := AttestMessage(resource, payload)
 	if err != nil {
 		wipe(priv)
@@ -232,8 +236,13 @@ func (s *Session) releaseAttestation(partial auditEvent, priv ed25519.PrivateKey
 		}
 	}
 	// The callback, or another session, may have replaced the key or revoked
-	// the grant. Recheck this grant and this key. Do not
-	// retarget onto a grant that appeared during the callback.
+	// the grant, or a remote client cert/enrollment may have expired/revoked
+	// before release (ADR 0039). Recheck before signing.
+	if err := s.runReleaseCheckLocked(partial.AgentID, releaseCheck); err != nil {
+		wipe(priv)
+		wipe(msg)
+		return LocalAttestation{}, err
+	}
 	if err := s.attestStillBound(partial, priv, boundGen, resource); err != nil {
 		wipe(priv)
 		wipe(msg)

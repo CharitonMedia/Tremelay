@@ -205,3 +205,22 @@ provider (`cloudflare_api_token`) rotates Cloudflare User API Tokens over
 redirect-refusal controls and zero new dependencies. Rotation uses version-4
 `credential_rotate` audit rows, integrates atomically with ADR 0034 rollback
 witnesses, and is never exposed to agents, MCP, or daemon sockets.
+
+## Remote MCP transport over mutual TLS
+
+[ADR 0039](docs/adr/0039-remote-mcp-transport.md) adds an opt-in, Linux-only
+remote MCP server (`tremelay remote-mcp serve`) while leaving `tremelay daemon`
+(desktop and Linux isolated) strictly local-only with unchanged peer-UID/SID
+checks and zero TCP listeners. The remote entry point terminates TLS 1.3 mTLS
+inside the isolated broker process (0-RTT forbidden, TLS session tickets
+disabled, HTTP/1.1-only ALPN, explicit non-wildcard `listen_addr`, spoofed
+proxy/client-cert/identity headers rejected), serves the single stateful MCP
+`2025-11-25` Streamable HTTP profile on `/mcp` (`POST`/`DELETE` only,
+`application/json` responses, `GET` -> `405`, no standalone SSE or `EventStore`),
+and binds each request and credential-release boundary to an operator-enrolled
+leaf certificate DER SHA-256 fingerprint (`enrollments.json`, live-reloaded)
+paired with that exact agent's vault bearer token (`remote_auth` version-2
+audit rows). Only the existing three fixed agent capability tools
+(`list_capabilities`, `describe_capability`, `invoke_capability`) are exposed;
+non-Linux platforms fail closed. See [docs/remote-mcp.md](docs/remote-mcp.md)
+for provisioning, rotation, revocation, and recovery.

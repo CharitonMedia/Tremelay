@@ -422,14 +422,14 @@ func (b agentBinder) agentCapInvoke(agentID, grantID string, payload []byte) (Lo
 	if err := b.bound(agentID); err != nil {
 		return LocalAttestation{}, err
 	}
-	return b.s.localAttestExact(agentID, grantID, payload)
+	return b.s.localAttestExactWithCheck(agentID, grantID, payload, b.releaseCheck)
 }
 
 func (b agentBinder) agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode, error) {
 	if err := b.bound(agentID); err != nil {
 		return TOTPCode{}, err
 	}
-	return b.s.totpGenerateExact(agentID, bound)
+	return b.s.totpGenerateExactWithCheck(agentID, bound, b.releaseCheck)
 }
 
 func (b agentBinder) paceAgent(ctx context.Context, agentID string) { b.s.paceAgent(ctx, agentID) }
@@ -575,6 +575,10 @@ func (s *Session) boundAgentDenial(agentID string) auditEvent {
 // localAttestExact signs with grantID and no other grant. It does not retarget
 // when the credential key changes or when another grant matches the payload.
 func (s *Session) localAttestExact(agentID, grantID string, payload []byte) (LocalAttestation, error) {
+	return s.localAttestExactWithCheck(agentID, grantID, payload, nil)
+}
+
+func (s *Session) localAttestExactWithCheck(agentID, grantID string, payload []byte, releaseCheck *RemoteReleaseCheck) (LocalAttestation, error) {
 	if err := s.begin(); err != nil {
 		return LocalAttestation{}, err
 	}
@@ -599,7 +603,7 @@ func (s *Session) localAttestExact(agentID, grantID string, payload []byte) (Loc
 		partial.Result = resultFailed
 		return s.attestDeny(partial, ErrSignFailed)
 	}
-	return s.releaseAttestation(partial, priv, g.Resource, payload)
+	return s.releaseAttestationWithCheck(partial, priv, g.Resource, payload, releaseCheck)
 }
 
 // prepareExactAttest checks the named grant and its current key.

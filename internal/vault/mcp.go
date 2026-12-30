@@ -99,6 +99,7 @@ type MCPEndpoint struct {
 	server *mcp.Server
 	logs   *mcpLog
 	stdio  bool // trusted host-selected legacy profile, never selected by a frame
+	remote bool // trusted host-selected ADR 0039 remote 2025-11-25 profile
 
 	mu            sync.Mutex
 	serving       bool
@@ -132,20 +133,24 @@ var ServerVersion = "(devel)"
 // BindMCPEndpoint builds one peer around an adapter the host already bound.
 // A nil adapter is refused. The peer does not open a socket or a listener.
 func BindMCPEndpoint(cap *AgentCapability) (*MCPEndpoint, error) {
-	return bindMCPEndpoint(cap, false)
+	return bindMCPEndpoint(cap, false, false)
 }
 
-func bindMCPEndpoint(cap *AgentCapability, stdio bool) (*MCPEndpoint, error) {
+func bindMCPEndpoint(cap *AgentCapability, stdio, remote bool) (*MCPEndpoint, error) {
 	if cap == nil || cap.broker == nil || safeID(cap.agentID) == "" {
 		return nil, ErrUnauthenticated
 	}
-	logs := &mcpLog{discard: stdio}
-	ep := &MCPEndpoint{cap: cap, logs: logs, stdio: stdio}
+	logs := &mcpLog{discard: stdio || remote}
+	ep := &MCPEndpoint{cap: cap, logs: logs, stdio: stdio || remote, remote: remote}
 	versions := []string{mcpProtocolRevision}
-	if stdio {
+	serverName := "tremelay-local-mcp"
+	if remote {
+		versions = []string{mcpStdio20251125}
+		serverName = "tremelay-remote-mcp"
+	} else if stdio {
 		versions = []string{mcpStdio20251125, mcpStdio20250618}
 	}
-	ep.server = mcp.NewServer(&mcp.Implementation{Name: "tremelay-local-mcp", Version: ServerVersion}, &mcp.ServerOptions{
+	ep.server = mcp.NewServer(&mcp.Implementation{Name: serverName, Version: ServerVersion}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{
 			Tools: &mcp.ToolCapabilities{},
 		},
@@ -735,8 +740,13 @@ func (t *admitTransport) Connect(context.Context) (mcp.Connection, error) {
 }
 
 func (t *admitTransport) SupportsProtocolVersion(v string) bool {
-	if t != nil && t.conn != nil && t.conn.ep != nil && t.conn.ep.stdio {
-		return v == mcpStdio20250618 || v == mcpStdio20251125
+	if t != nil && t.conn != nil && t.conn.ep != nil {
+		if t.conn.ep.remote {
+			return v == mcpStdio20251125
+		}
+		if t.conn.ep.stdio {
+			return v == mcpStdio20250618 || v == mcpStdio20251125
+		}
 	}
 	return v == mcpProtocolRevision
 }

@@ -25,6 +25,8 @@ jobs:
         run: go test ./...
       - name: Isolated broker real OS-identity tests
         run: sudo env PATH="$PATH" GOTOOLCHAIN="$GOTOOLCHAIN" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE=/tmp/tremelay-root-gocache TREMELAY_REQUIRE_REAL_ISOLATION_TESTS=1 go test -buildvcs=false -v -count=1 -run TestIsolatedBrokerRealOS ./cmd/tremelay
+      - name: Remote MCP real network-namespace integration tests
+        run: sudo env PATH="$PATH" GOTOOLCHAIN="$GOTOOLCHAIN" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE=/tmp/tremelay-root-gocache TREMELAY_REQUIRE_REAL_REMOTE_MCP_TESTS=1 go test -buildvcs=false -v -count=1 -run TestRemoteMCPRealNetNSIntegration ./cmd/tremelay
       - name: Vet
         run: go vet ./...
       - name: Test build-evidence verifier

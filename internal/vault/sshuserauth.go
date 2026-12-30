@@ -398,7 +398,7 @@ func (b agentBinder) sshRelease(agentID string, bound agentCapGrant, hostKey, se
 	if err := b.bound(agentID); err != nil {
 		return nil, err
 	}
-	return b.s.sshRelease(agentID, bound, hostKey, sessionID, hostSig, signBody)
+	return b.s.sshReleaseWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, b.releaseCheck)
 }
 
 func (s *Session) sshConstruct(agentID, grantID string) (agentCapGrant, error) {
@@ -632,14 +632,22 @@ func (s *Session) sshShowKeyUnlocked(agentID string, bound agentCapGrant, hostKe
 }
 
 func (s *Session) sshRelease(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte) ([]byte, error) {
+	return s.sshReleaseWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, nil)
+}
+
+func (s *Session) sshReleaseWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck *RemoteReleaseCheck) ([]byte, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
 	defer s.end()
-	return s.sshReleaseUnlocked(agentID, bound, hostKey, sessionID, hostSig, signBody)
+	return s.sshReleaseUnlockedWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, releaseCheck)
 }
 
 func (s *Session) sshReleaseUnlocked(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte) ([]byte, error) {
+	return s.sshReleaseUnlockedWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, nil)
+}
+
+func (s *Session) sshReleaseUnlockedWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck *RemoteReleaseCheck) ([]byte, error) {
 	ev, pinned, err := s.sshJudgeUnlocked(agentID, bound)
 	if err != nil {
 		if stopSSH(err) {
@@ -689,6 +697,9 @@ func (s *Session) sshReleaseUnlocked(agentID string, bound agentCapGrant, hostKe
 			return nil, ErrSignFailed
 		}
 	}
+	if err := s.runReleaseCheckLocked(agentID, releaseCheck); err != nil {
+		return nil, err
+	}
 	if err := s.sshRecheckUnlocked(agentID, bound); err != nil {
 		return nil, err
 	}
@@ -720,6 +731,10 @@ func (s *Session) sshReleaseUnlocked(agentID string, bound agentCapGrant, hostKe
 	if rec := s.sshRecordUnlocked(ev); rec != nil {
 		wipe(blob)
 		return nil, rec
+	}
+	if err := s.runReleaseCheckLocked(agentID, releaseCheck); err != nil {
+		wipe(blob)
+		return nil, err
 	}
 	if err := s.sshRecheckUnlocked(agentID, bound); err != nil {
 		wipe(blob)

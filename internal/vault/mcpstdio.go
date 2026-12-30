@@ -28,10 +28,13 @@ const (
 // the trusted host, not the MCP client. Serve takes owned, cancellable pipes.
 // No frame can replace this binding or select the modern per-request lifecycle.
 func BindStdioMCPEndpoint(cap *AgentCapability) (*MCPEndpoint, error) {
-	return bindMCPEndpoint(cap, true)
+	return bindMCPEndpoint(cap, true, false)
 }
 
 func (c *admitConn) classifyFrame(frame []byte) frameDecision {
+	if c.ep.remote {
+		return classifyRemoteFrame(frame)
+	}
 	if c.ep.stdio {
 		return classifyStdioFrame(frame)
 	}
@@ -287,6 +290,9 @@ func (c *admitConn) errorFrame(id json.RawMessage, code int64, requested string)
 	}
 	if !safeVersionToken(requested) {
 		requested = "invalid"
+	}
+	if c.ep.remote {
+		return []byte(fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":%d,\"message\":\"unsupported protocol version\",\"data\":{\"supported\":[%q],\"requested\":%q}}}\n", id, code, mcpStdio20251125, requested))
 	}
 	return []byte(fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":%d,\"message\":\"unsupported protocol version\",\"data\":{\"supported\":[%q,%q],\"requested\":%q}}}\n", id, code, mcpStdio20251125, mcpStdio20250618, requested))
 }

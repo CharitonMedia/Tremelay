@@ -77,10 +77,14 @@ func (b agentBinder) agentCapNetwork(ctx context.Context, agentID string, bound 
 	if err := b.bound(agentID); err != nil {
 		return capNetworkResult{}, err
 	}
-	return b.s.agentCapNetwork(ctx, agentID, bound, req)
+	return b.s.agentCapNetworkWithCheck(ctx, agentID, bound, req, b.releaseCheck)
 }
 
 func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound agentCapGrant, req HTTPRequest) (capNetworkResult, error) {
+	return s.agentCapNetworkWithCheck(ctx, agentID, bound, req, nil)
+}
+
+func (s *Session) agentCapNetworkWithCheck(ctx context.Context, agentID string, bound agentCapGrant, req HTTPRequest, releaseCheck *RemoteReleaseCheck) (capNetworkResult, error) {
 	if err := s.begin(); err != nil {
 		return capNetworkResult{}, err
 	}
@@ -110,9 +114,9 @@ func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound age
 		var resp HTTPResponse
 		var err error
 		if bound.operation == OpOAuthBroker {
-			resp, err = s.brokerOAuthUnlocked(ctx, agentID, req, &bound)
+			resp, err = s.brokerOAuthUnlockedWithCheck(ctx, agentID, req, &bound, releaseCheck)
 		} else {
-			resp, err = s.brokerRequestUnlocked(ctx, agentID, req, &bound)
+			resp, err = s.brokerRequestUnlockedWithCheck(ctx, agentID, req, &bound, releaseCheck)
 		}
 		if err != nil {
 			return capNetworkResult{}, err
@@ -123,7 +127,7 @@ func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound age
 	method, target, _ := splitPolicyResource(bound.resource)
 	status, err := s.brokerExchange(agentID, brokerAttempt{
 		credentialID: bound.credID, method: method, target: target,
-		operation: bound.operation, bound: &bound, ctx: ctx,
+		operation: bound.operation, bound: &bound, ctx: ctx, releaseCheck: releaseCheck,
 	})
 	if err != nil {
 		return capNetworkResult{}, err
@@ -198,10 +202,16 @@ func (s *Session) judgeExactNetwork(agentID string, bound agentCapGrant) (auditE
 }
 
 // Recheck after a callback and before both credential transmission and result
-// release. Audit errors are host errors and outrank a routine refusal.
+// release (initial send, OAuth token refresh, OAuth retry send, and final
+// response release). Audit errors are host errors and outrank a routine refusal.
 func (s *Session) checkExactNetwork(agentID string, call brokerAttempt, sent bool) error {
 	if call.bound == nil {
 		return nil
+	}
+	if call.releaseCheck != nil {
+		if err := s.runReleaseCheckLocked(agentID, call.releaseCheck); err != nil {
+			return err
+		}
 	}
 	ev, err := s.judgeExactNetwork(agentID, *call.bound)
 	if err == nil && call.ctx != nil && call.ctx.Err() != nil {

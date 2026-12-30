@@ -527,6 +527,10 @@ func (s *Session) brokerOAuth(agentID string, req HTTPRequest) (HTTPResponse, er
 }
 
 func (s *Session) brokerOAuthUnlocked(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant) (HTTPResponse, error) {
+	return s.brokerOAuthUnlockedWithCheck(ctx, agentID, req, bound, nil)
+}
+
+func (s *Session) brokerOAuthUnlockedWithCheck(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant, releaseCheck *RemoteReleaseCheck) (HTTPResponse, error) {
 	if err := s.live(); err != nil {
 		return HTTPResponse{}, err
 	}
@@ -607,6 +611,7 @@ func (s *Session) brokerOAuthUnlocked(ctx context.Context, agentID string, req H
 		injection:    grantInjection{style: InjectBearer},
 		bound:        bound,
 		ctx:          ctx,
+		releaseCheck: releaseCheck,
 	}
 
 	// Resolve API host DNS before spending a refresh token exchange.

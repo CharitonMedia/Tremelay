@@ -30,6 +30,7 @@ const (
 	actionAgentTokenRotate   = "agent_token_rotate"
 	actionAgentTokenRevoke   = "agent_token_revoke"
 	actionDaemonAuth         = "daemon_auth"
+	actionRemoteAuth         = "remote_auth"
 	actionDaemonReloadPubkey = "daemon_reload_pubkey"
 	actionGrantCreate        = "grant_create"
 	actionGrantRevoke        = "grant_revoke"
@@ -468,7 +469,7 @@ func knownAction(action string) bool {
 	switch action {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
-		actionDaemonAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
+		actionDaemonAuth, actionRemoteAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
 		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
@@ -485,7 +486,7 @@ func noticeAction(action string) bool {
 func capabilityAction(action string) bool {
 	switch action {
 	case actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
-		actionDaemonAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
+		actionDaemonAuth, actionRemoteAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
 		return true
 	default:
 		return false
@@ -621,7 +622,7 @@ func validAuditShape(ev auditEvent) error {
 				return ErrAudit
 			}
 		}
-	case actionDaemonAuth:
+	case actionDaemonAuth, actionRemoteAuth:
 		// Token authentication names only the agent the token resolved to.
 		// An unknown token has no attribution; the token is never a field.
 		if ev.GrantID != "" || ev.Operation != "" || ev.CredID != "" || ev.CredType != "" {
