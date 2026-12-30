@@ -1,10 +1,11 @@
 name: Release artifacts (dry run)
 
-# Builds the six release artifacts, their SBOMs and checksums, and uploads them
-# as workflow artifacts only. This workflow MUST NOT create or publish a GitHub
+# Builds the six release artifacts, their MCP bundles, SBOMs, server.json,
+# checksums, and keyless Sigstore provenance bundle, and uploads them as
+# workflow artifacts only. This workflow MUST NOT create or publish a GitHub
 # Release, upload release assets or push to the repository:
 # publishing is V1 item 9 and owner-gated. Build provenance is not publication.
-# See docs/adr/0027-release-artifacts.md.
+# See docs/adr/0027-release-artifacts.md and docs/adr/0031-release-provenance.md.
 
 on:
   push:
@@ -60,6 +61,7 @@ jobs:
         run: make release-dry
       - run: ls -l dist/release && cat dist/release/SHA256SUMS
       - name: Attest exact release artifacts
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -68,6 +70,110 @@ jobs:
             dist/release/*.mcpb
             dist/release/*.cdx.json
             dist/release/SHA256SUMS
+            dist/release/server.json
+      - name: Export downloadable Sigstore provenance bundle
+        env:
+          BUNDLE_SRC: ${{ steps.attest.outputs.bundle-path }}
+          TREMELAY_VERSION: ${{ steps.label.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "$BUNDLE_SRC" ] || [ ! -f "$BUNDLE_SRC" ]; then
+            echo "release: missing attestation bundle at '$BUNDLE_SRC'" >&2
+            exit 1
+          fi
+          cp "$BUNDLE_SRC" "dist/release/tremelay_${TREMELAY_VERSION}.sigstore.json"
+          chmod 0644 "dist/release/tremelay_${TREMELAY_VERSION}.sigstore.json"
+      - name: Self-verify Sigstore bundle completeness and cryptographic signature
+        env:
+          TREMELAY_VERSION: ${{ steps.label.outputs.version }}
+          REPO: ${{ github.repository }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_DIGEST: ${{ github.sha }}
+          SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/release.yml
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+        run: |
+          set -eu
+          bundle="dist/release/tremelay_${TREMELAY_VERSION}.sigstore.json"
+
+          # 1. Deterministic structural, Fulcio OID, and 26-subject digest validation.
+          (cd tools && go run -mod=readonly ./cmd/verify-release-bundle \
+            -bundle "../$bundle" \
+            -release-dir "../dist/release" \
+            -version "$TREMELAY_VERSION" \
+            -repo "$REPO" \
+            -source-ref "$SOURCE_REF" \
+            -source-digest "$SOURCE_DIGEST" \
+            -signer-workflow "$SIGNER_WORKFLOW")
+
+          # 2. Cryptographic verification of every release file against the shipped
+          # bundle without GitHub API authentication (GH_TOKEN="").
+          for f in \
+            dist/release/*.tar.gz \
+            dist/release/*.zip \
+            dist/release/*.mcpb \
+            dist/release/*.cdx.json \
+            dist/release/SHA256SUMS \
+            dist/release/server.json; do
+            gh attestation verify "$f" \
+              --bundle "$bundle" \
+              --repo "$REPO" \
+              --signer-workflow "$SIGNER_WORKFLOW" \
+              --source-ref "$SOURCE_REF" \
+              --source-digest "$SOURCE_DIGEST" \
+              --deny-self-hosted-runners
+          done
+
+          # 3. Adversarial negative checks: tampered bytes, wrong ref, wrong workflow,
+          # and unauthorized repo MUST fail.
+          tampered=$(mktemp)
+          trap 'rm -f "$tampered"' EXIT
+          cp "dist/release/tremelay_${TREMELAY_VERSION}_linux_amd64.tar.gz" "$tampered"
+          printf 'x' >> "$tampered"
+
+          if gh attestation verify "$tampered" \
+            --bundle "$bundle" \
+            --repo "$REPO" \
+            --signer-workflow "$SIGNER_WORKFLOW" \
+            --source-ref "$SOURCE_REF" \
+            --source-digest "$SOURCE_DIGEST" \
+            --deny-self-hosted-runners >/dev/null 2>&1; then
+            echo "release: tampered archive unexpectedly passed verification" >&2
+            exit 1
+          fi
+
+          if gh attestation verify "dist/release/tremelay_${TREMELAY_VERSION}_linux_amd64.tar.gz" \
+            --bundle "$bundle" \
+            --repo "$REPO" \
+            --signer-workflow "$SIGNER_WORKFLOW" \
+            --source-ref "refs/tags/v0.0.0-wrong" \
+            --source-digest "$SOURCE_DIGEST" \
+            --deny-self-hosted-runners >/dev/null 2>&1; then
+            echo "release: wrong source-ref unexpectedly passed verification" >&2
+            exit 1
+          fi
+
+          if gh attestation verify "dist/release/tremelay_${TREMELAY_VERSION}_linux_amd64.tar.gz" \
+            --bundle "$bundle" \
+            --repo "$REPO" \
+            --signer-workflow "${REPO}/.github/workflows/ci.yml" \
+            --source-ref "$SOURCE_REF" \
+            --source-digest "$SOURCE_DIGEST" \
+            --deny-self-hosted-runners >/dev/null 2>&1; then
+            echo "release: wrong signer-workflow unexpectedly passed verification" >&2
+            exit 1
+          fi
+
+          if gh attestation verify "dist/release/tremelay_${TREMELAY_VERSION}_linux_amd64.tar.gz" \
+            --bundle "$bundle" \
+            --repo "example/unauthorized" \
+            --signer-workflow "example/unauthorized/.github/workflows/release.yml" \
+            --source-ref "$SOURCE_REF" \
+            --source-digest "$SOURCE_DIGEST" \
+            --deny-self-hosted-runners >/dev/null 2>&1; then
+            echo "release: unauthorized repo unexpectedly passed verification" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tremelay-${{ steps.label.outputs.version }}-artifacts
