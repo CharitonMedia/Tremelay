@@ -218,12 +218,16 @@ Read this before you trust it with anything.
   never runs by itself. See
   [docs/vault-lifecycle.md](docs/vault-lifecycle.md#archive-old-audit-rows).
 - **No interactive OAuth login flows, no database session brokering, no browser
-  form fill, no provider-assisted rotation.** OAuth 2.0 refresh-token brokering
-  (`oauth_broker`, [ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md))
-  exchanges vault-held refresh tokens for short-lived Bearer access tokens
-  without exposing either token to agents; obtaining the initial refresh token
-  remains a human control-plane step. The remaining items are in
-  [VISION.md](VISION.md) and on the roadmap, not in v1.
+  form fill.** OAuth 2.0 refresh-token brokering (`oauth_broker`,
+  [ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md)) exchanges vault-held
+  refresh tokens for short-lived Bearer access tokens without exposing either
+  token to agents; obtaining the initial refresh token remains a human
+  control-plane step. Provider-assisted rotation (`tremelay credential rotate`,
+  [ADR 0037](docs/adr/0037-provider-assisted-rotation.md)) is available on the
+  human control plane behind a general `RotationProvider` interface with
+  Cloudflare User API Tokens (`cloudflare_api_token`) as the first built-in
+  provider. The remaining items are in [VISION.md](VISION.md) and on the
+  roadmap, not in v1.
 - **No third-party audit.** No independent security review yet. New releases
   built by the release workflow carry keyless Sigstore build provenance bundles
   ([ADR 0031](docs/adr/0031-release-provenance.md)); historical releases

@@ -199,6 +199,7 @@ type Credential struct {
 	Type      string
 	Secret    []byte
 	Lifecycle Lifecycle
+	Rotation  *RotationInfo
 }
 
 // PutOptions carries optional lifecycle times and interval policies.
@@ -225,13 +226,14 @@ type lifecycle struct {
 }
 
 type credential struct {
-	ID        string        `json:"id"`
-	Label     string        `json:"label"`
-	Type      string        `json:"type"`
-	Secret    []byte        `json:"secret"`
-	Gen       uint64        `json:"gen,omitempty"`
-	Lifecycle lifecycle     `json:"lifecycle"`
-	Health    *storedHealth `json:"health,omitempty"`
+	ID        string          `json:"id"`
+	Label     string          `json:"label"`
+	Type      string          `json:"type"`
+	Secret    []byte          `json:"secret"`
+	Gen       uint64          `json:"gen,omitempty"`
+	Lifecycle lifecycle       `json:"lifecycle"`
+	Health    *storedHealth   `json:"health,omitempty"`
+	Rotation  *rotationRecord `json:"rotation,omitempty"`
 }
 
 type kdfParams struct {
@@ -309,6 +311,8 @@ type Session struct {
 	commitFault func() error
 	// rotateFault, when set, fails ChangePassphrase at named steps. Tests only.
 	rotateFault func(step string) error
+	// rotateStepFault, when set, fails RotateCredential at named steps. Tests only.
+	rotateStepFault func(step string) error
 	// postCommitFault, when set, fails after a successful durable commit before
 	// the session cache is updated. Tests only.
 	postCommitFault func() error
@@ -583,9 +587,7 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 	if logger != nil {
 		red.Add(passphrase)
 	}
-	for i := range doc.Credentials {
-		setCredentialSecrets(red, doc.Credentials[i].ID, doc.Credentials[i].Type, doc.Credentials[i].Secret)
-	}
+	registerCredentialSecrets(red, doc.Credentials, false)
 	s := &Session{
 		path:            path,
 		file:            fileIdentity(path),
@@ -634,6 +636,8 @@ func (s *Session) lockLocked() {
 	for i := range s.creds {
 		wipe(s.creds[i].Secret)
 		s.creds[i].Secret = nil
+		wipeRotation(s.creds[i].Rotation)
+		s.creds[i].Rotation = nil
 	}
 	s.creds = nil
 	s.agents = nil
@@ -790,6 +794,7 @@ func (c credential) public() Credential {
 			RotationEvery: time.Duration(c.Lifecycle.RotationEvery) * time.Second,
 			ReviewEvery:   time.Duration(c.Lifecycle.ReviewEvery) * time.Second,
 		},
+		Rotation: rotationInfoOf(c.Rotation),
 	}
 }
 
@@ -1003,12 +1008,7 @@ func (s *Session) reloadLocked() error {
 		wipeCredentials(doc.Credentials)
 		return fail(ErrWitness)
 	}
-	keepSlots := make(map[string]struct{}, len(doc.Credentials))
-	for i := range doc.Credentials {
-		keepSlots[doc.Credentials[i].ID] = struct{}{}
-		setCredentialSecrets(s.redactor, doc.Credentials[i].ID, doc.Credentials[i].Type, doc.Credentials[i].Secret)
-	}
-	s.redactor.RetainSlots(keepSlots)
+	registerCredentialSecrets(s.redactor, doc.Credentials, true)
 	// Zeroing the superseded secrets matches Lock, which an entrant holding
 	// this mutex can already call between a callback and its continuation.
 	wipeCredentials(s.creds)
@@ -1506,6 +1506,7 @@ func wipeCredentials(creds []credential) {
 			wipedSecret(creds[i].Secret)
 		}
 		wipe(creds[i].Secret)
+		wipeRotation(creds[i].Rotation)
 	}
 }
 
@@ -1713,6 +1714,9 @@ func validateStored(creds []credential) error {
 			return ErrCorrupt
 		}
 		if err := validateCredentialHealth(c); err != nil {
+			return err
+		}
+		if err := validateCredentialRotation(c); err != nil {
 			return err
 		}
 	}

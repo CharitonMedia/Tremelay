@@ -28,6 +28,7 @@ func TestCLIHumanFlagParseErrorsOmitAdversarialSpellings(t *testing.T) {
 			{"credential", "policy", "--path", path, "--min-length=" + secret},
 			{"credential", "lifecycle", "--path", path, "--id", id, "--clear-expires=" + secret},
 			{"credential", "replace", "--path", path, "--id", id, "--clear-review=" + secret},
+			{"credential", "rotate", "--path", path, "--id", id, "--resume=" + secret},
 			{"audit", "list", "--path", path, "--" + humanFlagSentinel},
 			{"audit", "list", "--path", path, "--" + humanFlagSentinel + "=1"},
 		} {
@@ -57,6 +58,8 @@ func TestCLIHumanFlagParseErrorsOmitSentinel(t *testing.T) {
 		{"credential get bad syntax", []string{"credential", "get", "--path", path, badSyntax}},
 		{"credential list bad syntax", []string{"credential", "list", "--path", path, badSyntax}},
 		{"credential replace clear-review", []string{"credential", "replace", "--path", path, "--id", id, "--clear-review=" + humanFlagSentinel}},
+		{"credential rotate resume", []string{"credential", "rotate", "--path", path, "--id", id, "--resume=" + humanFlagSentinel}},
+		{"credential rotate bad syntax", []string{"credential", "rotate", "--path", path, badSyntax}},
 		{"credential lifecycle clear-expires", []string{"credential", "lifecycle", "--path", path, "--id", id, "--clear-expires=" + humanFlagSentinel}},
 		{"credential lifecycle clear-rotation", []string{"credential", "lifecycle", "--path", path, "--id", id, "--clear-rotation=" + humanFlagSentinel}},
 		{"credential health bad syntax", []string{"credential", "health", "--path", path, badSyntax}},

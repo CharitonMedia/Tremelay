@@ -386,6 +386,9 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	if i < 0 {
 		return Credential{}, s.denyAction(actionReplace, ErrNotFound)
 	}
+	if next[i].Rotation != nil && next[i].Rotation.Pending != nil {
+		return Credential{}, s.denyAction(actionReplace, ErrRotationPending)
+	}
 	lc, err := applyLifecycle(next[i].Lifecycle, opt)
 	if err != nil {
 		return Credential{}, s.denyAction(actionReplace, err)
@@ -412,6 +415,12 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	}
 	if !same {
 		next[i].Lifecycle.UpdatedAt = s.now()
+		if next[i].Rotation != nil {
+			// Manual secret replacement invalidates any cached provider
+			// reference for the previous secret so a later rotation cannot
+			// target a stale remote credential.
+			next[i].Rotation.ProviderRef = ""
+		}
 	}
 	setCredentialSecrets(s.redactor, id, next[i].Type, secret, old)
 	rows, err := s.rowsForChange(next, id, actionReplace, actionHealth)
@@ -1048,6 +1057,7 @@ func cloneCreds(in []credential) []credential {
 		out[i].Lifecycle.ReviewDueAt = cloneTime(in[i].Lifecycle.ReviewDueAt)
 		out[i].Lifecycle.RotationDueAt = cloneTime(in[i].Lifecycle.RotationDueAt)
 		out[i].Health = cloneHealth(in[i].Health)
+		out[i].Rotation = cloneRotation(in[i].Rotation)
 	}
 	return out
 }

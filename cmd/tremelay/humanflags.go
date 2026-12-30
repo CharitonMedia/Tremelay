@@ -13,6 +13,7 @@ const (
 	credentialGetUsage       = "usage: tremelay credential get --path PATH --id ID"
 	credentialListUsage      = "usage: tremelay credential list --path PATH"
 	credentialReplaceUsage   = "usage: tremelay credential replace --path PATH --id ID --secret-file PATH"
+	credentialRotateUsage    = "usage: tremelay credential rotate --path PATH --id ID [--provider NAME] [--provider-ref REF] [--auth-credential ID] [--expires RFC3339] [--resume | --abort | --abandon | --status] [--witness PATH]"
 	credentialLifecycleUsage = "usage: tremelay credential lifecycle --path PATH --id ID [--expires RFC3339] [--review RFC3339] [--rotation RFC3339] [--rotation-every DURATION] [--review-every DURATION]"
 	credentialHealthUsage    = "usage: tremelay credential health --path PATH [--id ID]"
 	credentialRefreshUsage   = "usage: tremelay credential refresh --path PATH [--id ID]"

@@ -677,9 +677,7 @@ func UnlockWithWitness(path, witnessPath string, passphrase []byte, logger *log.
 	if logger != nil {
 		red.Add(passphrase)
 	}
-	for i := range doc.Credentials {
-		setCredentialSecrets(red, doc.Credentials[i].ID, doc.Credentials[i].Type, doc.Credentials[i].Secret)
-	}
+	registerCredentialSecrets(red, doc.Credentials, false)
 	s := &Session{
 		path:            path,
 		file:            fileIdentity(path),

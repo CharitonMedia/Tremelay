@@ -81,6 +81,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay credential get --path PATH --id ID
   tremelay credential list --path PATH
   tremelay credential replace --path PATH --id ID --secret-file PATH
+  tremelay credential rotate --path PATH --id ID [--provider NAME] [--provider-ref REF] [--auth-credential ID] [--expires RFC3339] [--resume | --abort | --abandon | --status] [--witness PATH]
   tremelay credential lifecycle --path PATH --id ID [--expires RFC3339] [--review RFC3339] [--rotation RFC3339] [--rotation-every DURATION] [--review-every DURATION]
   tremelay credential health --path PATH [--id ID]
   tremelay credential refresh --path PATH [--id ID]
@@ -106,6 +107,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
 
 Types: %s
 Grant operations: %s
+Rotation providers: %s
 Passphrase: TREMELAY_PASSPHRASE, or a no-echo terminal prompt.
 change-passphrase requires no-echo terminal entry of old, new, and confirmation; it ignores the environment.
 daemon unlocks once in your terminal and then serves agents on a user-only endpoint until lock, idle timeout, or exit.
@@ -114,7 +116,7 @@ ssh-agent publishes an SSH_AUTH_SOCK backed by that agent's ssh_userauth grants;
 mcp serve uses a trusted pinentry helper over private pipes; it ignores the passphrase environment and keeps stdout MCP-only.
 The passphrase is not accepted as an argument. credential get writes the raw secret to stdout.
 Health is advisory. Refresh runs only while the vault is unlocked; a locked or stopped process does not evaluate credentials.
-`, strings.Join(vault.CredentialTypes(), ", "), strings.Join(vault.GrantOperations(), ", "))
+`, strings.Join(vault.CredentialTypes(), ", "), strings.Join(vault.GrantOperations(), ", "), strings.Join(vault.RotationProviders(), ", "))
 }
 
 func cmdVault(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -191,6 +193,8 @@ func cmdCredential(args []string, getenv func(string) string, stdin io.Reader, s
 		return cmdList(args[1:], getenv, stdin, stdout, stderr)
 	case "replace":
 		return cmdReplace(args[1:], getenv, stdin, stdout, stderr)
+	case "rotate":
+		return cmdRotate(args[1:], getenv, stdin, stdout, stderr)
 	case "lifecycle":
 		return cmdLifecycle(args[1:], getenv, stdin, stdout, stderr)
 	case "health":
@@ -320,6 +324,7 @@ func cmdList(args []string, getenv func(string) string, stdin io.Reader, stdout,
 				// String form matches time.ParseDuration, including 0s when disabled.
 				RotationEvery: cred.Lifecycle.RotationEvery.String(),
 				ReviewEvery:   cred.Lifecycle.ReviewEvery.String(),
+				Rotation:      cred.Rotation,
 			}
 			if err := enc.Encode(view); err != nil {
 				// A writer error can echo the encoded entry. Labels are
@@ -617,8 +622,9 @@ type listEntry struct {
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
 	ReviewDueAt   *time.Time `json:"review_due_at,omitempty"`
 	RotationDueAt *time.Time `json:"rotation_due_at,omitempty"`
-	RotationEvery string     `json:"rotation_every"`
-	ReviewEvery   string     `json:"review_every"`
+	RotationEvery string              `json:"rotation_every"`
+	ReviewEvery   string              `json:"review_every"`
+	Rotation      *vault.RotationInfo `json:"rotation,omitempty"`
 }
 
 func cmdAudit(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {

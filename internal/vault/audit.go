@@ -45,6 +45,7 @@ const (
 	actionContain            = "contain"
 	actionRespond            = "respond"
 	actionReplace            = "credential_replace"
+	actionRotate             = "credential_rotate"
 	actionLifecycle          = "credential_lifecycle"
 	actionHealth             = "health_assess"
 	actionRefresh            = "health_refresh"
@@ -93,6 +94,9 @@ const (
 	resultSuspended         = "suspended"
 	resultAgentSuspended    = "agent_suspended"
 	resultUnchanged         = "unchanged"
+	resultStaged            = "staged"
+	resultPromoted          = "promoted"
+	resultAborted           = "aborted"
 	// Response decisions are fixed codes on a respond row. They are not
 	// inferred from the process-local policy at delivery time.
 	resultDecisionNotify = "notify"
@@ -327,7 +331,7 @@ func auditVersionForEvent(ev auditEvent) int {
 
 func auditVersionFor(action string) int {
 	switch {
-	case healthAction(action):
+	case healthAction(action) || action == actionRotate:
 		return auditHealthVersion
 	case noticeAction(action):
 		return auditNoticeVersion
@@ -466,7 +470,7 @@ func knownAction(action string) bool {
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
 		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
-		actionReplace, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
+		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
 	default:
@@ -494,6 +498,9 @@ func validAuditShape(ev auditEvent) error {
 	}
 	if healthAction(ev.Action) {
 		return validHealthAudit(ev)
+	}
+	if ev.Action == actionRotate {
+		return validRotateAudit(ev)
 	}
 	if !sharedColumnsClear(ev) {
 		return ErrAudit
@@ -749,6 +756,35 @@ func validHealthAudit(ev auditEvent) error {
 		return ErrAudit
 	}
 	return nil
+}
+
+// validRotateAudit keeps credential_rotate rows on version 4 with fixed result
+// codes. Provider names, refs, URLs, secrets, and provider error text are never
+// audit fields.
+func validRotateAudit(ev auditEvent) error {
+	if ev.V != auditHealthVersion || ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || !sharedColumnsClear(ev) {
+		return ErrAudit
+	}
+	switch ev.Result {
+	case resultDenied:
+		if ev.CredID != "" || ev.CredType != "" || ev.CredGen != 0 {
+			return ErrAudit
+		}
+		return nil
+	case resultPromoted:
+		if safeID(ev.CredID) == "" || validateType(ev.CredType) != nil || ev.CredGen == 0 {
+			return ErrAudit
+		}
+		return nil
+	case resultAllowed, resultStaged, resultCompleted, resultAborted, resultFailed,
+		resultDeniedSSRF, resultDeniedRedirect, resultDeniedOrigin, resultDeniedDestination:
+		if safeID(ev.CredID) == "" || validateType(ev.CredType) != nil {
+			return ErrAudit
+		}
+		return nil
+	default:
+		return ErrAudit
+	}
 }
 
 func brokerOnlyResult(result string) bool {
