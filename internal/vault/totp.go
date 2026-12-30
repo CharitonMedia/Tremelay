@@ -191,6 +191,10 @@ func (s *Session) generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCod
 // totpGenerateExact generates a code for the exact bound handle and no other grant.
 // It does not retarget when the credential is replaced or when another grant matches.
 func (s *Session) totpGenerateExact(agentID string, bound agentCapGrant) (TOTPCode, error) {
+	return s.totpGenerateExactWithCheck(agentID, bound, nil)
+}
+
+func (s *Session) totpGenerateExactWithCheck(agentID string, bound agentCapGrant, releaseCheck func() error) (TOTPCode, error) {
 	if err := s.begin(); err != nil {
 		return TOTPCode{}, err
 	}
@@ -206,7 +210,7 @@ func (s *Session) totpGenerateExact(agentID string, bound agentCapGrant) (TOTPCo
 		}
 		return s.totpDeny(partial, cause)
 	}
-	return s.releaseTOTP(partial, seed, bound.credGen, bound.resource)
+	return s.releaseTOTPWithCheck(partial, seed, bound.credGen, bound.resource, releaseCheck)
 }
 
 func (s *Session) prepareExactTOTP(agentID string, bound agentCapGrant) ([]byte, auditEvent, error) {
@@ -297,6 +301,10 @@ func (s *Session) screenTOTPSeed(partial auditEvent) (auditEvent, error) {
 // The generated 6-digit code is never added to Session.redactor and never
 // written to audit rows, logs, errors, or notifications (ADR 0035).
 func (s *Session) releaseTOTP(partial auditEvent, seed []byte, boundGen uint64, resource string) (TOTPCode, error) {
+	return s.releaseTOTPWithCheck(partial, seed, boundGen, resource, nil)
+}
+
+func (s *Session) releaseTOTPWithCheck(partial auditEvent, seed []byte, boundGen uint64, resource string, releaseCheck func() error) (TOTPCode, error) {
 	defer wipe(seed)
 	// The allowed row is durable before the seed is used to compute a code.
 	if err := s.totpWrite(partial, resultAllowed); err != nil {
@@ -314,6 +322,9 @@ func (s *Session) releaseTOTP(partial auditEvent, seed []byte, boundGen uint64, 
 			}
 			return TOTPCode{}, ErrTOTPFailed
 		}
+	}
+	if err := s.runReleaseCheckLocked(partial.AgentID, releaseCheck); err != nil {
+		return TOTPCode{}, err
 	}
 	now, err := s.totpStillBound(partial, seed, boundGen, resource)
 	if err != nil {

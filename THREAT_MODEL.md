@@ -383,3 +383,55 @@ that intentionally re-encodes or splits a token can bypass literal scanning).
 Cross-process concurrent refreshes against the same vault file remain bounded
 by optimistic compare-and-swap (`ErrStale`); interactive browser login / PKCE
 authorization-code flows are outside this boundary.
+
+## Remote MCP transport over mTLS limits
+
+[ADR 0039](docs/adr/0039-remote-mcp-transport.md) adds an opt-in Linux network
+entry point (`tremelay remote-mcp serve`) serving the single stateful MCP
+`2025-11-25` Streamable HTTP profile over TLS 1.3 mTLS while preserving
+`tremelay daemon`'s local-only sockets and peer-UID/SID checks untouched.
+Plaintext, TLS < 1.3, 0-RTT early data, TLS session tickets/resumption,
+HTTP/2, standalone SSE (`GET` -> `405`), `EventStore` replay, spoofed proxy or
+client-certificate headers, unknown paths/methods/protocol versions/tools,
+bearer-only fallback, and cross-client token, `Mcp-Session-Id`, or handle
+copying all fail closed. Both HTTP request admission and the credential-release
+boundary (`attestStillBound`, `totpStillBound`, `checkExactNetwork`,
+`sshReleaseUnlocked`) re-verify client certificate validity (`NotBefore <= now
+<= NotAfter`) and live `enrollments.json` enrollment state alongside vault
+token generation, grant state, and ADR 0034 rollback witness checks. Non-Linux
+platforms fail closed rather than enabling a less isolated remote fallback.
+
+Remaining limits:
+
+- **Trusted CA and operator administration:** This model trusts the operator's
+  offline Server CA, Client CA, and broker administrator. Compromising the
+  Client CA private key together with write access to `enrollments.json` and
+  vault token custody (or host `root`) can enroll a rogue client; keep CA
+  private keys offline outside the broker and agent hosts.
+- **Broker host compromise:** As in ADR 0033, host `root` or kernel compromise
+  on the broker machine defeats software-only DEK secrecy while unlocked.
+- **Enrollment registry rollback limitation:** `enrollments.json` is an
+  external operator-managed file outside the encrypted vault and outside ADR
+  0034's monotonic rollback witness. Rolling back `enrollments.json` alone is
+  not detected by the witness. Responding to a compromised client certificate
+  therefore **requires** both revoking/removing the certificate in
+  `enrollments.json` **and** revoking or rotating the agent's bearer token in
+  the vault (`tremelay agent token revoke`/`rotate`), which advances the
+  witnessed vault chain so an older registry cannot reinstate authority.
+- **Shared or copied client certificate private keys:** Possession of an
+  enrolled client certificate private key alone cannot authenticate without
+  that agent's bound vault bearer token. However, if an attacker compromises
+  **both** an agent's client private key and its bearer token (for example full
+  compromise of the agent host/container), that attacker can exercise the
+  agent's active grants until revoked; they still cannot extract raw secrets,
+  reach other agents' grants, or perform human control-plane operations. Never
+  share one client certificate private key across multiple agents.
+- **Replay limits and external-operation ambiguity:** Cross-client replay of a
+  token, `Mcp-Session-Id`, or handle fails closed. Tremelay does not promise
+  global exactly-once execution across network partitions and does not prevent
+  a legitimately authorized (or fully compromised) client from intentionally
+  repeating an allowed invocation (each invocation is independently authorized
+  and audited). Once an external side effect has been released (upstream HTTP
+  request transmitted, Ed25519/SSH signature released, or TOTP code generated),
+  client disconnection, cancellation, or later revocation cannot recall it; no
+  automatic retry is performed on ambiguous transport outcomes.

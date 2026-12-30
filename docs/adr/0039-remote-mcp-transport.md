@@ -1,6 +1,6 @@
-# ADR 0038: Opt-in remote MCP transport over mutual TLS
+# ADR 0039: Opt-in remote MCP transport over mutual TLS
 
-Status: Proposed (Phase A — awaiting owner architecture and acceptance-contract approval before Phase B implementation)
+Status: Accepted (Phase B implementation locked — owner approved 2026-12-30)
 
 Issue: [#61](https://github.com/CharitonMedia/Tremelay/issues/61)
 
@@ -9,11 +9,6 @@ Verified baseline:
 - Go toolchain: `go 1.26.12` (`go.mod`, `.github/workflows/ci.yml`, `.github/workflows/test-linux.yml`, `.github/workflows/test-windows.yml`)
 - Pinned MCP Go SDK: `github.com/modelcontextprotocol/go-sdk v1.8.0`
 - Required Cursor rule: `.cursor/rules/ponytail.mdc` (verified by `scripts/verify_ponytail.py`)
-
-> **Phase A gate:** This ADR and acceptance contract are submitted for design
-> and security review only. No Phase B implementation code is written until
-> Patrick explicitly approves this ADR and locks the acceptance contract
-> (`RM-01` through `RM-10`).
 
 ---
 
@@ -79,18 +74,25 @@ to `tremelay daemon` or its local transports:
    tls.RequireAndVerifyClientCert` against an operator-pinned `client_ca_file`
    (never system roots). Proxy and client-certificate forwarding headers are
    explicitly rejected, never trusted.
-4. **Two-factor bound principal identity on every request:**
+4. **Two-factor bound principal identity at HTTP admission AND at the
+   credential-release boundary:**
    - Factor 1 (possession of enrolled client certificate): verified X.509 leaf
      signed by `client_ca_file`, non-CA, `ExtKeyUsageClientAuth`, approved key
      algorithm/size, valid on the trusted server clock (`NotBefore <= now <=
-     NotAfter` checked at handshake **and** on every subsequent HTTP request),
-     whose canonical DER SHA-256 fingerprint (`cert_sha256`, 64 lowercase hex)
-     is actively enrolled in the live-reloaded enrollment registry and bound to
-     **exactly one** `agent_id`.
+     NotAfter`), whose canonical DER SHA-256 fingerprint (`cert_sha256`, 64
+     lowercase hex) is actively enrolled in the live-reloaded enrollment
+     registry and bound to **exactly one** `agent_id`.
    - Factor 2 (bound vault agent token): `Authorization: Bearer <64-hex>`
      verified in constant time against that exact `agent_id`'s current active
      token digest and `token_gen` in the unlocked vault (`Session`). No
      bearer-only fallback exists.
+   - **Credential-release boundary enforcement:** Both certificate validity
+     (`NotBefore <= now <= NotAfter`) and live enrollment registry status
+     (`cert_sha256` present and `revoked == false`) are re-verified not only
+     at HTTP request admission, but ALSO immediately before releasing any
+     credential-backed side effect (`attestStillBound`, `totpStillBound`,
+     `checkExactNetwork`, `sshReleaseUnlocked`), closing the TOCTOU window
+     between request admission / DNS / `allowed` commit and credential use.
 5. **Existing agent capability surface only:** Only the three existing fixed
    MCP tools (`list_capabilities`, `describe_capability`, `invoke_capability`)
    covering the six existing agent capability operations
@@ -184,7 +186,7 @@ that forbid exposing `mcp.NewStreamableHTTPHandler` directly to network peers:
 | Unbounded `h.sessions` map (L674) | Authenticated client can exhaust memory/goroutines via repeated `initialize` | Explicit `max_sessions` and `max_sessions_per_principal` ceilings enforced before session creation |
 | Uses `segmentio/encoding` (`internaljson`) which collapses duplicate JSON keys | Request-smuggling / argument ambiguity across parsers (ADR 0018) | Every POST body passes Tremelay's strict duplicate-key-rejecting raw scanner (`parseJSONValue`) before SDK dispatch |
 | Unbounded `jsonrpc2` handler queue + 10-slot `incoming` channel (L867) | Single session can queue concurrent tool calls | Each session wraps `vault.BindRemoteMCPEndpoint` (reusing `MCPEndpoint` / `admitConn`), enforcing 1 in-flight call per session (`-31010` busy) plus per-principal concurrency cap |
-| `lookupSession` (L530-546) checks only `tokenInfo.UserID` | No check for leaf cert SHA-256 binding, cert expiry on keep-alive TCP, live enrollment revocation, or vault `token_gen` | Per-request gate verifies `(cert_sha256, agent_id, token_gen, cert_validity, live_enrollment)` on every HTTP request |
+| `lookupSession` (L530-546) checks only `tokenInfo.UserID` | No check for leaf cert SHA-256 binding, cert expiry on keep-alive TCP, live enrollment revocation, or vault `token_gen` | Per-request gate AND credential-release boundary verify `(cert_sha256, agent_id, token_gen, cert_validity, live_enrollment)` |
 | `serveStateful` allows `GET` SSE and `EventStore` replay | Long-lived idle HTTP connections and response replay surface | `GET` returns `405 Method Not Allowed` (`Allow: POST, DELETE`); `Last-Event-ID` rejected; no `EventStore` |
 | `negotiatedVersion` silently downgrades unsupported `initialize` versions (`mcp/shared.go:75-100`) | Permits protocol downgrade outside approved profile | Remote admission gate accepts strictly `protocolVersion == "2025-11-25"` and rejects all others with `-32022` |
 | `checkResponse` treats HTTP `429`/`500`/`502`/`503`/`504` as transient `ErrRejected` without decoding JSON-RPC body (L2553) | Application JSON-RPC errors sent on `429`/`500` would be obscured | Protocol/application JSON-RPC errors (`-31010`, `-32600`, `-32601`, `-32602`, `-32800`) return HTTP `200 OK` (or `400` for `-32022` on `server/discover`); HTTP `429`/`503` are reserved for HTTP-layer rate/capacity/lock rejections |
@@ -223,7 +225,7 @@ tremelay remote-mcp serve \
 ```
 
 Platform support:
-- **Linux:** Supported in Phase B under the full ADR 0033 isolated broker
+- **Linux:** Supported under the full ADR 0033 isolated broker
   process/filesystem custody model (`isolatedRuntimeCheck`: dedicated non-root
   `ruid == euid == suid > 0`, `rgid == egid == sgid > 0`, no root supplementary
   group, `umask(0077)`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`,
@@ -250,6 +252,23 @@ Local operator lock path:
   `/admin`, etc.) returns HTTP `404 Not Found` with fixed plain-text body
   `"not found"` (no redirects, no path cleaning/normalization that aliases
   another path, no directory listing).
+- **Exact HTTP header size and count enforcement:**
+  - Go's `net/http.Server.MaxHeaderBytes` adds a `4096`-byte slop allowance in
+    `net/http/server.go` (`maxHeaderBytes + 4096`), so setting `MaxHeaderBytes`
+    alone does not enforce an exact `8192`-byte boundary.
+  - Tremelay enforces BOTH:
+    1. `http.Server.MaxHeaderBytes = 8192` as the outer parser-layer DoS cap
+       (rejects massive `> 12288`-byte headers inside `net/http` with HTTP
+       `431` before reaching the handler), AND
+    2. An exact deterministic header-size check inside the HTTP admission gate
+       before authentication or body read:
+       `remoteHeaderBytes(r) = (len(r.Method) + 1 + len(r.RequestURI) + 1 + len(r.Proto) + 2) + (len("Host: ") + len(r.Host) + 2) + sum_{k,v}(len(k) + 2 + len(v) + 2) + 2`.
+       Requests with `remoteHeaderBytes(r) <= 8192` are admitted; `>= 8193`
+       are rejected with HTTP `431 Request Header Fields Too Large` (fixed
+       body).
+    3. Exact header count (`1` for `Host` plus total header value lines across
+       `r.Header`) `<= 32`; `>= 33` returns HTTP `431 Request Header Fields Too
+       Large`.
 - **Allowed methods on `/mcp`:**
   - `POST`: JSON-RPC 2.0 single request or notification.
     - Requires `Content-Type` base media type `application/json` (charset
@@ -264,8 +283,8 @@ Local operator lock path:
     - Validates `Host` header equals configured `server_name` or
       `server_name:<listen_port>` (case-insensitive hostname match; mismatch
       returns `403 Forbidden` with fixed body, never reflecting `Host`).
-    - Rejects `Expect` (other than absent), `Transfer-Encoding` smuggling
-      anomalies (Go `net/http` framing + strict single-body `MaxBytesReader`).
+    - Rejects `Expect` header (`400 Bad Request`) and enforces `131072`-byte
+      exact request body limit via `http.MaxBytesReader`.
     - `Mcp-Protocol-Version` header:
       - Absent `Mcp-Session-Id` (session bootstrap): header may be absent (for
         `initialize`) or `"2025-11-25"`. If `"2026-07-28"` with a valid
@@ -409,7 +428,7 @@ documented for third-party MCP clients):
   `MaxRetries: -1` on `mcp.StreamableClientTransport` (no automatic retries of
   ambiguous invocations).
 
-### 5.3 Exact identity proof & per-request verification
+### 5.3 Exact identity proof, per-request verification, and credential-release boundary check
 
 Certificate identity is matched strictly by **canonical leaf X.509 DER SHA-256
 fingerprint** (`cert_sha256` = lowercase 64-char hex of `sha256(leaf.Raw)`),
@@ -424,43 +443,45 @@ Every HTTP request (`POST` and `DELETE`) executes the following ordered
 authentication pipeline **before** reading the full MCP body or touching
 session handlers:
 
-1. Confirm `r.TLS != nil && r.TLS.Version == tls.VersionTLS13 && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0`.
-2. Re-check leaf certificate validity on the trusted server clock
+1. Check exact HTTP header size (`<= 8192` bytes, §4.2) and header count
+   (`<= 32`). Violations return HTTP `431 Request Header Fields Too Large`.
+2. Confirm `r.TLS != nil && r.TLS.Version == tls.VersionTLS13 && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0`.
+3. Re-check leaf certificate validity on the trusted server clock
    (`!now.Before(leaf.NotBefore) && !now.After(leaf.NotAfter)`). If expired on
    an open keep-alive connection: close session if present, pace under unknown
    budget, audit unattributed `remote_auth / denied`, return `403 Forbidden`
    with `Connection: close`.
-3. Check for any forbidden proxy/client-cert/identity header (§4.3). If
+4. Check for any forbidden proxy/client-cert/identity header (§4.3). If
    present: pace, audit unattributed `remote_auth / denied`, return `400 Bad
    Request`.
-4. Compute `certSHA256 := sha256(leaf.Raw)`.
-5. Atomically check/reload `enrollment_registry` (re-verifying file custody,
+5. Compute `certSHA256 := sha256(leaf.Raw)`.
+6. Atomically check/reload `enrollment_registry` (re-verifying file custody,
    `O_NOFOLLOW`, size <= 64 KiB, strict schema whenever `(dev, ino, mtime, size)`
    changes; fail closed with `503` on missing/corrupt/widened registry — never
    serve from a stale cache after a custody or parse error).
-6. Look up `certSHA256` in the active enrollment map:
+7. Look up `certSHA256` in the active enrollment map:
    - Not found or `revoked == true`: evict any open session for `certSHA256`,
      pace, audit `remote_auth / denied` (unattributed if never enrolled, or
      `denied_agent` with `agent_id` if explicitly marked `revoked: true` for a
      known vault agent), return `403 Forbidden` with `Connection: close`.
    - Found and active -> yields exact `enrolledAgentID` (32-hex).
-7. Extract `Authorization` header (must appear exactly once, exact prefix
+8. Extract `Authorization` header (must appear exactly once, exact prefix
    `"Bearer "`, exact 64 hex chars decoding to `vault.AgentTokenLen` = 32
    bytes; copy into wipeable buffer and `defer vault.Wipe(token)`). Missing,
    duplicate, non-Bearer, or malformed token -> pace, audit unattributed
    `remote_auth / denied`, return `401 Unauthorized` (with fixed
    `WWW-Authenticate: Bearer` and no detail).
-8. Bind-verify `(enrolledAgentID, token)` against the unlocked vault:
+9. Bind-verify `(enrolledAgentID, token)` against the unlocked vault:
    - **New session (`POST /mcp` without `Mcp-Session-Id`):** calls
-     `Session.AuthenticateRemoteAgentToken(ctx, enrolledAgentID, token)` (same
-     constant-time digest + `expectedAgentID` check as ADR 0033's
+     `Session.AuthenticateRemoteAgentToken(ctx, enrolledAgentID, token, releaseCheck)`
+     (same constant-time digest + `expectedAgentID` check as ADR 0033's
      `AuthenticateBoundAgentToken`, emitting `remote_auth` instead of
-     `daemon_auth`). If `token` is wrong or belongs to a *different* agent, it
-     fails closed with `ErrUnauthenticated` and an **unattributed**
-     `remote_auth / denied` row (never attributing to the victim agent and
-     charging the shared unknown-auth budget). If `enrolledAgentID` is
-     suspended/inactive, emits `remote_auth / denied_agent` (`agent_id` set)
-     and returns `403 Forbidden`.
+     `daemon_auth`, and attaching the session's `releaseCheck` callback). If
+     `token` is wrong or belongs to a *different* agent, it fails closed with
+     `ErrUnauthenticated` and an **unattributed** `remote_auth / denied` row
+     (never attributing to the victim agent and charging the shared
+     unknown-auth budget). If `enrolledAgentID` is suspended/inactive, emits
+     `remote_auth / denied_agent` (`agent_id` set) and returns `403 Forbidden`.
    - **Existing session (`POST` or `DELETE` with `Mcp-Session-Id`):**
      1. Calls `Session.VerifyRemoteAgentToken(ctx, enrolledAgentID, token)`
         (reloads vault/witness via `s.begin()`, checks `enrolledAgentID` is
@@ -487,7 +508,31 @@ session handlers:
           re-initializing): closes and evicts the old session, audits
           `remote_auth / denied_agent` (`enrolledAgentID`), and returns `404
           Not Found` forcing a clean new `initialize` under the new token
-          generation!
+          generation.
+
+10. **Credential-release boundary re-verification (`releaseCheck`):**
+    HTTP request admission alone is insufficient when an operation performs
+    unlocked work (e.g., DNS resolution, abuse hook, OAuth refresh, or fault
+    callback) before using a secret. Therefore the `releaseCheck` closure bound
+    to `(certSHA256, leaf.NotBefore, leaf.NotAfter, enrolledAgentID)` is
+    invoked by `internal/vault` BOTH at every capability entry (`agentBinder.bound`)
+    AND immediately before credential release (with `Session.mu` released via
+    `duringCallback` for filesystem stat/reload, followed by an in-memory clock
+    validity check under `Session.mu`):
+    - **`local_artifact_attest`:** inside `releaseAttestation` /
+      `attestStillBound` right before `ed25519.Sign`.
+    - **`totp_generate`:** inside `releaseTOTP` / `totpStillBound` right
+      before `generateTOTPCode`.
+    - **`http_request`, `http_broker`, `oauth_broker`:** inside
+      `checkExactNetwork` after DNS lookup / abuse hook / token refresh and
+      right before `injectCredential` (and before releasing the response).
+    - **`ssh_userauth`:** inside `sshReleaseUnlocked` right before
+      `ed25519.Sign`.
+    If the certificate has expired, its enrollment was revoked/removed, or the
+    enrollment registry failed custody/parse checks, the broker aborts
+    **before** releasing any signature, TOTP code, or credentialed upstream
+    request, commits the denial audit row, returns `ErrUnauthenticated`, and
+    the remote HTTP layer evicts/closes the session with `Connection: close`.
 
 ### 5.4 Replay limits and external-operation ambiguity (RM-04)
 
@@ -573,7 +618,7 @@ Validation rules (startup fails closed on any violation):
 - `limits` is optional; omitted fields take the defaults in §7. Any specified
   field outside its allowed `[min, max]` range fails startup.
 
-### 6.2 Enrollment registry schema (`enrollment_registry`, version 1)
+### 6.2 Enrollment registry schema (`enrollment_registry`, version 1) and rollback limitation
 
 Separate operator-managed strict JSON file (max `64 KiB`, `DisallowUnknownFields`,
 no trailing tokens, owned by `brokerUID`, mode `0400`/`0600`, `O_NOFOLLOW`,
@@ -610,8 +655,26 @@ Validation rules:
 - `label` is an optional human-readable identifier (1..64 printable ASCII chars,
   advisory only — never used for authorization, never written to audit rows).
 - `revoked` defaults to `false`; setting `revoked: true` (or removing the
-  entry) takes effect immediately on the next HTTP request on any open TLS
-  connection or MCP session.
+  entry) takes effect immediately on the next HTTP request and at the
+  credential-release boundary.
+
+**Enrollment registry rollback limitation (mandatory security notice):**
+- `enrollments.json` is an operator-managed plaintext configuration file
+  stored **outside** the encrypted vault and **outside** ADR 0034's
+  independent monotonic rollback witness hash chain.
+- Therefore, rolling back `enrollments.json` to an older copy (e.g., via
+  configuration-management drift or filesystem backup restore) is **not**
+  detected by the vault's rollback witness and would re-allow a previously
+  de-enrolled `cert_sha256` if that agent's bearer token were still valid.
+- **Mandatory requirement on certificate compromise:** When responding to a
+  suspected or confirmed client certificate compromise (or permanent client
+  offboarding), operators MUST execute **both** (1) revoking/removing the
+  certificate in `enrollments.json` **and** (2) revoking or rotating the
+  agent's bearer token in the vault (`tremelay agent token revoke` or
+  `rotate`). Because token revocation/rotation commits into the
+  DEK-authenticated vault and advances the ADR 0034 rollback witness, a later
+  rollback of `enrollments.json` (or restoration of an older vault snapshot)
+  cannot reinstate the compromised client's authority.
 
 ### 6.3 Enrollment, certificate/token rotation, and revocation workflow
 
@@ -639,39 +702,42 @@ self-enrolled by agents):
    - Deliver the agent's client private key (`0400`), client cert, Server CA
      cert, and agent token file (`0400`) out-of-band to the agent's host/
      container (never over Tremelay).
-2. **Certificate rotation (zero-downtime, without recreating the agent):**
+2. **Routine certificate rotation (zero-downtime, without recreating the agent):**
    - Issue replacement client cert `A2` for `agent-a`.
    - Atomically update `enrollments.json` (write `.new` with `0400` + `fsync` +
      `rename`) to include both `A1` and `A2` (within the max-2 overlap bound).
    - Roll out `A2` to the agent host and verify connectivity.
    - Atomically update `enrollments.json` to mark `A1` `"revoked": true` (or
      remove `A1`). Any lingering connection/session holding `A1` fails closed
-     on its next request.
+     on its next request and at the credential-release boundary.
 3. **Token rotation / revocation (existing ADR 0024 / V1 item 3c workflow):**
    - Run `sudo -u tremelay tremelay agent token rotate --path ... --agent ID --token-file ...`
      (or `revoke`), then deliver the new token file to the remote agent host.
    - The running remote broker reloads the vault on the next call, sees
      `token_gen` advanced (or digest cleared), immediately denies the old token
      and evicts any open session bound to the old generation.
-4. **Emergency revocation (compromised client host or key):**
-   - Atomically mark `"revoked": true` (or remove the entry) in
-     `enrollments.json` **and** run `tremelay agent token revoke --agent ID`.
-   - Both take effect immediately on open keep-alive connections and sessions
-     without restarting the broker.
+4. **Mandatory certificate-compromise response (required two-step revocation):**
+   - **Step 1 (immediate certificate cutoff):** Atomically mark `"revoked": true`
+     (or remove the entry) in `enrollments.json`.
+   - **Step 2 (witnessed cryptographic revocation — REQUIRED):** Immediately
+     run `sudo -u tremelay tremelay agent token revoke --path ... --agent ID`
+     (or `rotate` when re-provisioning on a clean host). Do **not** rely on
+     editing `enrollments.json` alone, because `enrollments.json` is not
+     protected by the ADR 0034 rollback witness.
 
 ---
 
 ## 7. Numerical limits and deadlines (RM-07)
 
-All values below are proposed design limits for Phase B lock and exact boundary
-testing (`N` accepted, `N + 1` rejected fail-closed):
+All values below are locked design limits for Phase B implementation and exact
+boundary testing (`N` accepted, `N + 1` rejected fail-closed):
 
 | Resource / Limit | Default | Allowed Config Range | Enforcement & `N + 1` Behavior |
 | --- | --- | --- | --- |
 | Max HTTP request body (`maxMCPFrame`) | `131072` bytes (128 KiB) | Fixed | `http.MaxBytesReader`; `131073` bytes -> HTTP `413 Payload Too Large` before JSON parse |
 | Max HTTP response body (`maxMCPFrame`) | `131072` bytes (128 KiB) | Fixed | Oversized success replaced with fixed JSON-RPC `-32603` internal error (secret/signature withheld) |
-| Max HTTP request headers size | `8192` bytes (8 KiB) | Fixed | `http.Server.MaxHeaderBytes`; `> 8192` -> HTTP `431` |
-| Max HTTP request header count | `32` headers | Fixed | `33rd` header -> HTTP `431` before auth/body |
+| Max HTTP request headers size | `8192` bytes (8 KiB) | Fixed | Exact handler byte-sum (`remoteHeaderBytes(r) <= 8192`, `8193` -> HTTP `431`) plus `http.Server.MaxHeaderBytes = 8192` outer parser cap (`> 12288` -> HTTP `431` in `net/http`) |
+| Max HTTP request header count | `32` headers (incl. `Host`) | Fixed | `33rd` header -> HTTP `431` before auth/body |
 | Max MCP `_meta` & `initialize` params | `4096` bytes (4 KiB) | Fixed | `4097` bytes -> JSON-RPC `-32602` + sparse audit denial |
 | Max JSON nesting depth / keys per object | Depth `8`, Keys `32` | Fixed | Enforced by raw `parseJSONValue` scanner |
 | Max total concurrent TCP/TLS connections | `64` | `1..64` (`max_connections`) | Enforced at wrapping `net.Listener.Accept` BEFORE TLS handshake; `N+1` closed immediately |
@@ -710,7 +776,7 @@ remote MCP):
 | Action | Result | `agent_id` | Other fields | When recorded |
 | --- | --- | --- | --- | --- |
 | `remote_auth` | `allowed` | Verified `agent_id` | Empty | New remote MCP session authenticated (valid enrolled cert + matching active token) |
-| `remote_auth` | `denied_agent` | Known `agent_id` | Empty | Enrolled cert for known `agent_id` denied because agent is inactive/suspended, enrollment marked `revoked: true`, or token rotated/revoked while session was open |
+| `remote_auth` | `denied_agent` | Known `agent_id` | Empty | Enrolled cert for known `agent_id` denied because agent is inactive/suspended, enrollment marked `revoked: true`, cert expired/revoked at credential-release boundary, or token rotated/revoked while session was open |
 | `remote_auth` | `denied` | Empty (required) | Empty | Unattributed auth denial: unenrolled CA-signed cert, expired cert on open conn, missing/malformed Bearer token, wrong token, cross-agent token mismatch (cert A + token B), or spoofed proxy/identity header |
 
 Risk classification (`internal/vault/risk.go`):
@@ -735,20 +801,24 @@ existing risk/notification/containment rules (`denied_revoked` -> `replay` /
 1. **TLS handshake layer (`crypto/tls`):** Plaintext, TLS < 1.3, missing client
    cert, untrusted Client CA, invalid/expired cert at handshake, or global
    connection cap overflow are rejected at TCP/TLS before entering HTTP or
-   SQLite. (This prevents unauthenticated network port scanners from exhausting
+   SQLite. (Prevents unauthenticated network port scanners from exhausting
    SQLite audit write capacity.)
 2. **HTTP admission & authentication layer:** Every request completing mTLS
-   against the operator's Client CA undergoes header/path/method/enrollment/
-   token/session verification. Auth failures commit `remote_auth` BEFORE sending
-   the HTTP `400`/`401`/`403` response.
+   against the operator's Client CA undergoes exact header-size/count,
+   header/path/method, enrollment, token, and session verification. Auth
+   failures commit `remote_auth` BEFORE sending HTTP `400`/`401`/`403`.
 3. **MCP admission & capability layer:** Malformed JSON, oversized `_meta`,
    unsupported protocol versions, unknown tools/handles, and busy rejections
    commit sparse `agent_capability` (or `local_attest` for recognized
    `invoke_capability`) denials BEFORE returning the JSON-RPC error.
-4. **Two-phase credential operation durability (Invariant 6A & ADR 0034):**
+4. **Two-phase credential operation durability + release-boundary check
+   (Invariant 6A & ADR 0034):**
    `allowed` + rollback-witness finalize commit BEFORE any secret is copied,
-   signed, or sent upstream; `completed` (or `upstream_error`) + witness
-   finalize commit BEFORE the HTTP response is written.
+   signed, or sent upstream; immediately prior to credential release,
+   `releaseCheck` re-verifies leaf cert validity and live enrollment status
+   alongside vault/grant/token/witness checks; `completed` (or
+   `upstream_error`) + witness finalize commit BEFORE the HTTP response is
+   written.
 5. **Audit or witness failure precedence:** If any required audit commit or
    rollback-witness operation returns `ErrAudit`, `ErrCorrupt`, or
    `ErrWitness`:
@@ -762,12 +832,12 @@ existing risk/notification/containment rules (`denied_revoked` -> `replay` /
 
 ### 8.3 Live revocation, in-flight operations, and session cleanup (RM-05)
 
-| Transition while TLS connection & MCP session stay open | Effect on next request | In-flight operation handling | Session / connection cleanup |
+| Transition while TLS connection & MCP session stay open | Effect on next request | Effect at credential-release boundary (in-flight) | Session / connection cleanup |
 | --- | --- | --- | --- |
-| **Agent token rotated or revoked** | `VerifyRemoteAgentToken` reloads vault, detects digest/gen mismatch -> `401 Unauthorized` + `remote_auth / denied_agent` | Pre-release checks (`requireAgentToken`, `attestStillBound`, `totpStillBound`, `checkExactNetwork`) abort before side effect; already-released external effect cannot be recalled and finishes audit | Session evicted, `MCPEndpoint` closed/joined, handles & `capSSHEpoch` wiped, `Connection: close` |
-| **Enrollment removed or `revoked: true`** | Live registry reload detects removal/revocation -> `403 Forbidden` + `remote_auth` denial | Same pre-release / post-release boundary as above | Session evicted and cleaned up, `Connection: close` |
+| **Agent token rotated or revoked** | `VerifyRemoteAgentToken` reloads vault, detects digest/gen mismatch -> `401 Unauthorized` + `remote_auth / denied_agent` | Pre-release checks (`requireAgentToken`, `attestStillBound`, `totpStillBound`, `checkExactNetwork`, `sshReleaseUnlocked`) abort before side effect; already-released external effect cannot be recalled and finishes audit | Session evicted, `MCPEndpoint` closed/joined, handles & `capSSHEpoch` wiped, `Connection: close` |
+| **Enrollment removed or `revoked: true`** | Live registry reload detects removal/revocation -> `403 Forbidden` + `remote_auth` denial | `releaseCheck` re-verifies live registry immediately before signing/TOTP/HTTP injection/SSH sign and aborts before release; already-released external effect cannot be recalled | Session evicted and cleaned up, `Connection: close` |
 | **Grant revoked or expired** | Vault reload adopts revocation / clock expiry -> tool returns `IsError` (`denied_revoked` / `denied_expired`), `replay`/`high` alert on revoked invoke | Pre-release recheck aborts before side effect; already-released external effect cannot be recalled | Session remains valid for other active grants of that agent (or closes if agent suspended) |
-| **Client certificate expires** | Per-request `now.After(leaf.NotAfter)` fails -> `403 Forbidden` + `remote_auth / denied` | Same pre-release / post-release boundary | Session evicted and cleaned up, `Connection: close` |
+| **Client certificate expires** | Per-request `now.After(leaf.NotAfter)` fails -> `403 Forbidden` + `remote_auth / denied` | `releaseCheck` re-verifies `NotBefore <= now <= NotAfter` immediately before release and aborts before side effect; already-released external effect cannot be recalled | Session evicted and cleaned up, `Connection: close` |
 | **Vault locked / rekeyed (`control_socket`, signal, idle/absolute timer, `change-passphrase`)** | Listener closed; racing request sees `ErrLocked` -> `503 Service Unavailable` | Root `connCtx` cancelled; in-flight handlers drained/joined up to `shutdown_timeout` before `Session.Lock()` | All sessions closed, handles & `capSSHEpoch` wiped, DEK zeroised, process exits (`0` normal / `1` fault) |
 | **Rollback witness deleted / tampered / forked** | `s.begin()` returns `ErrWitness` BEFORE any credential operation -> `503 Service Unavailable` | Operation refused; no side effect released | Terminal fault: all sessions/conns closed, joined, DEK zeroised, exit `1` |
 
@@ -796,15 +866,16 @@ witness-protected (ADR 0034).
 
 ### 9.2 Threat analysis and residual limits
 
-| Threat | Mitigation in ADR 0038 | Residual limit (documented in `THREAT_MODEL.md`) |
+| Threat | Mitigation in ADR 0039 | Residual limit (documented in `THREAT_MODEL.md`) |
 | --- | --- | --- |
 | **Trusted CA or operator/admin compromise** | Operator pins dedicated `client_ca_file` (not WebPKI) and `enrollments.json` (`0400` broker-owned) | A compromised Client CA key + write access to `enrollments.json` + vault/token access (or host `root`) can enroll a rogue client. CA private keys MUST be kept offline outside the broker and agent hosts. |
+| **Enrollment registry rollback** | Mandatory two-step compromise response: `tremelay agent token revoke`/`rotate` commits to the witnessed vault | `enrollments.json` is an external file outside the vault/witness hash chain; rolling back `enrollments.json` alone is not detected by ADR 0034's witness. Token revocation/rotation is therefore **mandatory** when responding to certificate compromise so an older registry cannot reinstate authority. |
 | **Broker host compromise** | Dedicated non-root Linux account, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, no `TREMELAY_PASSPHRASE`, `--max-unlock-time`, ADR 0034 witness | Host `root` or kernel compromise on the broker host defeats software-only DEK secrecy while unlocked (same ceiling as ADR 0033). |
 | **Shared or copied client cert private key** | Two-factor requirement: private key alone cannot authenticate without that exact agent's vault bearer token; `cert_sha256` maps to one agent only | If an attacker compromises **both** an agent's client private key **and** its bearer token (e.g., full compromise of the agent host/container), the attacker can exercise that agent's active grants until revoked. They still cannot retrieve raw secrets, reach other agents' grants, or perform human admin actions. Never share one client keypair across multiple agents. |
 | **Stolen bearer token / copied `Mcp-Session-Id` / copied handle** | Token is bound to `cert_sha256` -> `agent_id`; `Mcp-Session-Id` is bound to `(cert_sha256, agent_id, token_gen)`; handles are per-session | Defeated for any peer holding a different certificate or no certificate. |
-| **Spoofed TLS/proxy headers** | mTLS terminated inside broker; explicit rejection of `X-Client-Cert`, `X-SSL-*`, `X-Forwarded-*`, `Forwarded`, `Client-Cert*`, `X-Remote-User`, `X-Tremelay-*` | Operators MUST NOT place TLS-terminating reverse proxies in front of `remote-mcp serve` (L4 TCP passthrough only if any load balancer is used, though direct private-network connection is recommended). |
+| **Spoofed TLS/proxy headers** | mTLS terminated inside broker; explicit rejection of `X-Client-Cert`, `X-SSL-*`, `X-Forwarded-*`, `Forwarded`, `Client-Cert*`, `X-Remote-User`, `X-Tremelay-*` | Operators MUST NOT place TLS-terminating reverse proxies in front of `remote-mcp serve`. |
 | **MITM / rogue broker server** | Client pins operator `ca_file` + expected DNS `server_name`, TLS 1.3 only, no `InsecureSkipVerify`, redirects refused | Requires operator to distribute the Server CA cert securely to agent hosts out-of-band. |
-| **Slowloris / connection & session exhaustion / vault hold-open** | Accept-level `max_connections`, pre-auth handshake cap, per-principal conn/session/in-flight/rate caps, strict TLS/read-header/read/write/idle/session timeouts, `--idle-timeout` not held by idle sockets, absolute `--max-unlock-time` | Network-layer SYN floods / L3 volumetric DDoS must be mitigated by host/network firewalling (private VLAN, WireGuard, nftables allowlist). |
+| **Slowloris / connection & session exhaustion / vault hold-open** | Accept-level `max_connections`, pre-auth handshake cap, exact `8192`-byte header cap, per-principal conn/session/in-flight/rate caps, strict TLS/read-header/read/write/idle/session timeouts, `--idle-timeout` not held by idle sockets, absolute `--max-unlock-time` | Network-layer SYN floods / L3 volumetric DDoS must be mitigated by host/network firewalling (private VLAN, WireGuard, nftables allowlist). |
 | **Replay & external-operation ambiguity** | TLS 1.3 only, 0-RTT forbidden, TLS tickets disabled, SSE `EventStore` disabled, no automatic client retries | No global exactly-once guarantee; an interrupted POST after upstream dispatch or signature release cannot be recalled. An authorized (or fully compromised) client can intentionally repeat an allowed call (each audited). |
 | **Vault rollback after revocation** | Full ADR 0034 rollback witness support (`--witness`); witness failure locks and exits `1` before any side effect | Same ADR 0034 ceiling: same-host `root` rolling back both vault and witness directory together requires an off-host witness (out of scope). |
 
@@ -830,70 +901,52 @@ libraries are added.
 
 ---
 
-## 11. Implementation details noted against checkout for contract lock
+## 11. Locked contract clarifications (owner approved 2026-12-30)
 
-The following verified checkout details should be explicitly confirmed when
-approving this contract so Phase B has zero ambiguity:
-
-1. **Single approved protocol revision (`2025-11-25`) vs `2026-07-28`:** As
-   proven in §3.1, `go-sdk v1.8.0` forbids stateful sessions under `2026-07-28`.
-   Locking `2025-11-25` stateful Streamable HTTP (JSON responses only, `GET` ->
-   `405`, `DELETE` supported, auto-fallback from `2026-07-28` `server/discover`
-   `-32022`) matches Tremelay's handle-based `AgentCapability` and satisfies
-   `RM-01`, `RM-03`, `RM-05`, `RM-07`, and `RM-09`.
-2. **Matching test server for `RM-01` & `RM-09` under Invariant 11:**
-   Tremelay's production `http_broker` (`internal/vault/broker.go`) strictly
-   refuses loopback and RFC 1918 private IPs (Invariant 11). Therefore, in
-   Phase B:
-   - The shipping `tremelay remote-mcp serve` binary running across real Linux
-     network namespaces (`ip netns` + `veth`) will verify real end-to-end
-     mTLS MCP `initialize`, `tools/list`, `list_capabilities`,
-     `describe_capability`, `invoke_capability` for `local_artifact_attest`
-     (independently verifying the Ed25519 signature) and `totp_generate` —
-     with zero test hooks compiled into `tremelay`.
-   - In addition, a test-only synthetic upstream TLS fixture (following
-     `internal/vault/mcp_credential_fixture_test.go`, compiled only under
-     `go test`, never in shipping `tremelay`) will route an authorized
-     `http_broker` invocation through the full remote mTLS Streamable HTTP
-     stack to a matching synthetic TLS test server confirming the injected
-     credential, redacted response, and `broker_http` audit rows.
-3. **New version-2 audit action `remote_auth`:** Keeps audit hash version 2
-   with zero SQLite schema migration and distinguishes remote network
-   authentication from local `daemon_auth`. Vaults that never enable remote MCP
-   emit no `remote_auth` rows and remain 100% compatible with existing
-   binaries; vaults that record `remote_auth` require a binary that knows
-   `remote_auth` (upgrade-only, same precedent as ADR 0034/0035/0036).
-4. **Uniform `404 Not Found` on unknown or foreign-owned `Mcp-Session-Id`:**
-   Prevents an authenticated Agent B from probing whether a guessed session ID
-   belongs to Agent A, while still recording an audit denial attributed to
-   Agent B and matching MCP `2025-11-25` §2.5.3 (`ErrSessionMissing`).
-5. **Explicit non-wildcard `listen_addr` (`IP:port`, rejecting `0.0.0.0`, `::`,
-   empty host, port `0`):** Prevents accidental public default binding.
-6. **HTTP/1.1-only ALPN (`NextProtos: []string{"http/1.1"}`) & TLS resumption
-   disabled (`SessionTicketsDisabled: true`):** Removes HTTP/2 multiplexing DoS
-   and TLS ticket resumption attack surfaces while maintaining 100%
-   compatibility with `go-sdk v1.8.0` and standard MCP HTTP clients.
+1. **Single approved protocol revision (`2025-11-25`):** Locked to stateful
+   Streamable HTTP (JSON responses only, `GET` -> `405`, `DELETE` supported,
+   auto-fallback from `2026-07-28` `server/discover` `-32022`).
+2. **Credential-release boundary enforcement:** Certificate expiry and live
+   enrollment revocation are enforced both at HTTP admission AND immediately
+   before credential release across all agent operations (`attestStillBound`,
+   `totpStillBound`, `checkExactNetwork`, `sshReleaseUnlocked`).
+3. **Exact HTTP header-size enforcement:** `http.Server.MaxHeaderBytes = 8192`
+   (outer parser cap) PLUS exact handler-level `8192`-byte deterministic header
+   section check (`8192` accepted, `8193` -> HTTP `431`, `> 12288` -> parser
+   HTTP `431`, `32` headers accepted, `33` -> HTTP `431`).
+4. **Enrollment registry rollback limitation & mandatory token revocation:**
+   Documented in §6.2, §6.3, §9.2, `THREAT_MODEL.md`, and `docs/remote-mcp.md`;
+   token revocation/rotation is required alongside registry revocation when
+   responding to certificate compromise.
+5. **Matching test server for `RM-01` & `RM-09` under Invariant 11:**
+   Shipping `tremelay remote-mcp serve` runs across real Linux `ip netns` +
+   `veth` + distinct non-root UIDs for `local_artifact_attest` and
+   `totp_generate`, paired with a test-only synthetic TLS upstream fixture
+   (never compiled into shipping `tremelay`) verifying end-to-end `http_broker`
+   through the full remote mTLS Streamable HTTP stack.
+6. **New version-2 audit action `remote_auth`, uniform `404` on unknown/foreign
+   `Mcp-Session-Id`, non-wildcard `listen_addr`, HTTP/1.1-only ALPN, and
+   disabled TLS resumption:** Locked as specified in §§4–8.
 
 ---
 
-## 12. Proposed acceptance contract and test map (RM-01 through RM-10)
+## 12. Locked acceptance contract and test map (RM-01 through RM-10)
 
-Phase B will implement and verify every contract ID below using runtime-generated
-synthetic keys, certificates, tokens, and vaults exclusively (never live
-services or customer data).
+All tests use runtime-generated synthetic keys, certificates, tokens, and
+vaults exclusively (never live services or customer data).
 
-| ID | Acceptance requirement | Proposed Phase B test(s) & package |
+| ID | Acceptance requirement | Phase B test(s) & package |
 | --- | --- | --- |
-| **RM-01** | Real client in an isolated network namespace/container uses mTLS + own agent token to initialize `2025-11-25` MCP and make authorized discovery/invocation; matching test server confirms permitted operation; off by default and existing `tremelay daemon` binds no TCP socket. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRealNetNSIntegration` (sudo + Linux `ip netns` + `veth` + distinct non-root broker/agent UIDs + real `go-sdk v1.8.0` `StreamableClientTransport` against shipping `tremelay remote-mcp serve` + `TestRemoteMCPHTTPBrokerMatchingUpstream` synthetic TLS upstream fixture); `cmd/tremelay/remote_mcp_test.go`: `TestDaemonNeverBindsTCPByDefault` |
-| **RM-02** | Reject plaintext, TLS without client cert, untrusted/expired client cert, invalid server cert, hostname mismatch, wrong agent token, valid cert belonging to a different agent, and unenrolled CA-signed cert; no bearer-only fallback. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPAuthAndTLSRejections` (subtests for all 9 rejection cases + `TLS 1.2` downgrade + weak RSA-1024/CA-as-leaf certs + no bearer-only config knob) |
+| **RM-01** | Real client in an isolated network namespace/container uses mTLS + own agent token to initialize `2025-11-25` MCP and make authorized discovery/invocation; matching test server confirms permitted operation; off by default and existing `tremelay daemon` binds no TCP socket. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRealNetNSIntegration` (sudo + Linux `ip netns` + `veth` + distinct non-root broker/agent UIDs + real `go-sdk v1.8.0` `StreamableClientTransport` against shipping `tremelay remote-mcp serve`) + `TestRemoteMCPHTTPBrokerMatchingUpstream` (synthetic TLS upstream confirming permitted credentialed request); `cmd/tremelay/remote_mcp_test.go`: `TestDaemonNeverBindsTCPByDefault` |
+| **RM-02** | Reject plaintext, TLS without client cert, untrusted/expired client cert, invalid server cert, hostname mismatch, wrong agent token, valid cert belonging to a different agent, and unenrolled CA-signed cert; no bearer-only fallback. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPAuthAndTLSRejections` (all 9 rejection cases + TLS 1.2 downgrade + weak RSA-1024 / CA-as-leaf certs + no bearer-only config knob) |
 | **RM-03** | Copied token or `Mcp-Session-Id` on another enrolled cert cannot authenticate, access prior session, invoke handle, or inherit authorization; reject spoofed client-cert/identity headers and caller-selected identity/grant/vault/clock; bind subsequent requests to `(cert_sha256, agent_id, token_gen, session)`. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPCrossClientHijackAndSpoofedHeaders` (copied token, copied `Mcp-Session-Id`, copied capability handle, every spoofed header class in §4.3, caller-injected identity/vault/clock JSON fields, mid-session token-gen binding); `internal/vault/mcpremote_test.go`: `TestRemoteMCPBoundIdentityAndHandles` |
 | **RM-04** | TLS 1.3 minimum, 0-RTT early data forbidden, TLS resumption disabled (`SessionTicketsDisabled: true`), plaintext and replayed cross-client auth/session material rejected; no automatic retry on ambiguous operations; non-guarantees documented. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPTLS13ResumptionDisabledAndReplay` (verifies `tls.VersionTLS13`, `DidResume == false` across sequential connections with client session cache enabled, TLS 1.2 rejection, plaintext rejection, cross-client replay rejection, interrupted-POST ambiguity without retry) |
-| **RM-05** | Revocation/rotation of agent token, enrollment, or grant, certificate expiry, vault lock, or witness failure denies the next invocation even on an open TLS keep-alive connection and open MCP session; zero unauthorized side effects; defined in-flight & cleanup behavior. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRevocationAndExpiryOnLiveConnection` (keeps single HTTP/1.1 keep-alive TLS connection + MCP session open across: (1) token rotate, (2) token revoke, (3) enrollment `revoked: true` + removal, (4) grant revoke, (5) client cert expiry via controlled server clock, (6) `control_socket` `LOCK`, (7) rollback witness tamper/delete; asserts zero upstream hits / zero released signatures post-revocation and verified session cleanup) |
-| **RM-06** | No human unlock, credential admin, audit export, raw secret retrieval, arbitrary HTTP proxy, SSH forwarding, or unsupported protocol endpoint reachable; local peer-UID/SID checks unchanged; unknown paths, methods, protocol versions, and tools denied. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPClosedSurfaceProbes` (probes unknown paths `/`, `/mcp/`, `/admin`, `/lock`, `/health`, `/debug/pprof`, `/.well-known/oauth-authorization-server`; methods `GET`->405, `PUT`, `PATCH`, `OPTIONS`, `CONNECT`, `TRACE`; protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2026-07-28` non-discover; tools `request_capability`, `get_secret`, `credential_get`, `vault_unlock`; methods `resources/list`, `prompts/list`, `sampling/createMessage`) |
-| **RM-07** | Explicit bind address and operator TLS config required (missing/insecure fails startup); exact bounds and `N+1` tests for request size, metadata size, session count, connection count, per-principal concurrency/rate, handshake/read/write/idle deadlines, and absolute unlock lifetime; slow/malformed clients cannot hold vault unlocked or starve others. | `cmd/tremelay/remote_mcp_test.go`: `TestRemoteMCPConfigValidation` (wildcard `0.0.0.0`/`::`, port 0, relative paths, missing TLS, bad ranges, bad registry); `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPCustodyStartupRefusals` (wide key/config/registry/vault perms, symlinks, root UID, `TREMELAY_PASSPHRASE`, CA-as-server-leaf, SAN mismatch); `TestRemoteMCPExactBoundsAndSlowClients` (`131072` vs `131073` body, `4096` vs `4097` `_meta`, `max_sessions` vs `+1`, `max_sessions_per_principal` vs `+1`, `max_connections` vs `+1`, `max_conns_per_principal` vs `+1`, `max_inflight_per_principal` vs `+1`, rate burst `N` vs `N+1`, slow TLS handshake / Slowloris header / slow body / slow reader deadlines, idle keep-alive does NOT defeat `--idle-timeout`, continuous traffic does NOT defeat `--max-unlock-time`, healthy principal unaffected by misbehaving principal) |
-| **RM-08** | Audit auth attempts and every admitted/denied credential operation with non-secret fields; never log token, private key, headers, sensitive body, or full responses; test synthetic sentinels, audit/witness failure, denied ops, chain integrity, and no action on failed admission. | `internal/vault/audit_remote_test.go`: `TestRemoteAuthAuditShapeAndVerify` (valid/invalid `remote_auth` shapes, `VerifyAudit` & `VerifyAuditWithWitness`); `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPAuditOrderingAndNoSecretLeak` (high-entropy sentinels for token, server key, client key, secret credential, request body, response body absent from audit DB, witness, stdout, stderr, and error responses; injected audit/witness failure withholds operation and triggers terminal lock) |
-| **RM-09** | Real supported MCP client, >= 2 client identities, certificate mismatch, revocation, interrupted requests, and shutdown in isolated integration environment using synthetic credentials; operational documentation complete. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRealNetNSIntegration` (2 non-root agent identities `agent-a` & `agent-b` in separate `ip netns`, real `go-sdk v1.8.0` `mcp.Client` + `StreamableClientTransport` with default auto-fallback and explicit `2025-11-25`, cross-cert mismatch, live revocation, mid-flight client disconnect/cancel, clean `control_socket` `LOCK` + `SIGTERM` shutdown, verified audit chain); Phase B doc `docs/remote-mcp.md` |
-| **RM-10** | Local stdio, local daemon, local isolated socket, audit/restore, and token-custody regression tests pass; unsupported platforms fail closed; `ARCHITECTURE.md` and `THREAT_MODEL.md` updated. | `cmd/tremelay/remote_mcp_other_test.go`: `TestRemoteMCPFailsClosedOnUnsupportedPlatforms` (runs on `windows-latest` and `macos-latest` CI verifying refusal before passphrase/config/socket); full existing CI matrix (`ci.yml`: ubuntu/windows/macos `go test`, `-race`, `govulncheck`, `TestIsolatedBrokerRealOS`, `make candidate`, `verify_ponytail.py`; `test-linux.yml`; `test-windows.yml`); Phase B updates to `ARCHITECTURE.md` and `THREAT_MODEL.md` |
+| **RM-05** | Revocation/rotation of agent token, enrollment, or grant, certificate expiry, vault lock, or witness failure denies the next invocation even on an open TLS keep-alive connection and open MCP session — including at the credential-release boundary; zero unauthorized side effects; defined in-flight & cleanup behavior. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRevocationAndExpiryOnLiveConnection` (live keep-alive TLS + open MCP session across token rotate, token revoke, enrollment `revoked: true` + removal, grant revoke, client cert expiry via controlled clock, `control_socket` `LOCK`, rollback witness tamper/delete); `internal/vault/mcpremote_test.go`: `TestRemoteMCPReleaseBoundaryCertRevocationAndExpiry` (mid-operation cert expiry & enrollment revocation right before signing/TOTP/HTTP injection withholds credential release) |
+| **RM-06** | No human unlock, credential admin, audit export, raw secret retrieval, arbitrary HTTP proxy, SSH forwarding, or unsupported protocol endpoint reachable; local peer-UID/SID checks unchanged; unknown paths, methods, protocol versions, and tools denied. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPClosedSurfaceProbes` (unknown paths `/`, `/mcp/`, `/admin`, `/lock`, `/health`, `/debug/pprof`, `/.well-known/*`; methods `GET`->405, `PUT`, `PATCH`, `OPTIONS`, `CONNECT`, `TRACE`; protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2026-07-28` non-discover; tools `request_capability`, `get_secret`, `credential_get`, `vault_unlock`; methods `resources/list`, `prompts/list`, `sampling/createMessage`) |
+| **RM-07** | Explicit bind address and operator TLS config required (missing/insecure fails startup); exact bounds and `N+1` tests for request size, exact header size (`8192` vs `8193` and `> 12288`), header count (`32` vs `33`), metadata size, session count, connection count, per-principal concurrency/rate, handshake/read/write/idle deadlines, and absolute unlock lifetime; slow/malformed clients cannot hold vault unlocked or starve others. | `cmd/tremelay/remote_mcp_test.go`: `TestRemoteMCPConfigValidation`; `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPCustodyStartupRefusals` + `TestRemoteMCPExactBoundsAndSlowClients` (`131072` vs `131073` body, `8192` vs `8193` & `> 12288` headers, `32` vs `33` header count, `4096` vs `4097` `_meta`, `max_sessions` vs `+1`, `max_sessions_per_principal` vs `+1`, `max_connections` vs `+1`, `max_conns_per_principal` vs `+1`, `max_inflight_per_principal` vs `+1`, rate burst `N` vs `N+1`, slow TLS/header/body/writer deadlines, idle keep-alive does NOT defeat `--idle-timeout`, continuous traffic does NOT defeat `--max-unlock-time`, healthy principal unaffected by misbehaving principal) |
+| **RM-08** | Audit auth attempts and every admitted/denied credential operation with non-secret fields; never log token, private key, headers, sensitive body, or full responses; test synthetic sentinels, audit/witness failure, denied ops, chain integrity, and no action on failed admission. | `internal/vault/mcpremote_test.go`: `TestRemoteAuthAuditShapeAndVerify`; `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPAuditOrderingAndNoSecretLeak` (high-entropy sentinels absent from audit DB, witness, stdout, stderr, and error responses; injected audit/witness failure withholds operation and triggers terminal lock) |
+| **RM-09** | Real supported MCP client, >= 2 client identities, certificate mismatch, revocation, interrupted requests, and shutdown in isolated integration environment using synthetic credentials; operational documentation complete. | `cmd/tremelay/remote_mcp_linux_test.go`: `TestRemoteMCPRealNetNSIntegration` (2 non-root agent identities `agent-a` & `agent-b` in separate `ip netns`, real `go-sdk v1.8.0` `mcp.Client` + `StreamableClientTransport` with default auto-fallback and explicit `2025-11-25`, cross-cert mismatch, live revocation, mid-flight client disconnect/cancel, clean `control_socket` `LOCK` + `SIGTERM` shutdown, verified audit chain); `docs/remote-mcp.md` |
+| **RM-10** | Local stdio, local daemon, local isolated socket, audit/restore, and token-custody regression tests pass; unsupported platforms fail closed; `ARCHITECTURE.md` and `THREAT_MODEL.md` updated. | `cmd/tremelay/remote_mcp_other_test.go`: `TestRemoteMCPFailsClosedOnUnsupportedPlatforms` (runs on `windows-latest` and `macos-latest` CI verifying refusal before passphrase/config/socket); full existing CI matrix (`ci.yml`, `test-linux.yml`, `test-windows.yml`); updates to `ARCHITECTURE.md` and `THREAT_MODEL.md` |
 
 ---
 

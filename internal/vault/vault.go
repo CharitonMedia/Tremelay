@@ -1074,6 +1074,16 @@ func (s *Session) live() error {
 	return nil
 }
 
+// Locked reports whether this session has been locked and zeroised.
+func (s *Session) Locked() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live() != nil
+}
+
 // begin serializes use of this session. Callbacks must use duringCallback so
 // a notifier or health checker can reenter without deadlocking. Overlapping
 // calls on one session wait. A second unlocked session is rejected at commit

@@ -189,10 +189,13 @@ type capabilityView interface {
 
 // agentBinder is one principal's view of a session. gen is the agent token
 // generation that principal authenticated with, so the binding outlives the
-// handshake: see bound.
+// handshake: see bound. releaseCheck, when set (ADR 0039 remote MCP), verifies
+// live client certificate validity and enrollment status at every capability
+// entry and immediately before credential release.
 type agentBinder struct {
-	s   *Session
-	gen uint64
+	s            *Session
+	gen          uint64
+	releaseCheck func() error
 }
 
 // bound is the gate every agent-facing call passes. A daemon connection
@@ -203,7 +206,13 @@ func (b agentBinder) bound(agentID string) error {
 	if b.s == nil {
 		return ErrUnauthenticated
 	}
-	return b.s.requireAgentToken(agentID, b.gen)
+	if err := b.s.requireAgentToken(agentID, b.gen); err != nil {
+		return err
+	}
+	if b.releaseCheck != nil {
+		return b.s.checkRemoteRelease(agentID, b.releaseCheck)
+	}
+	return nil
 }
 
 func (b agentBinder) listCapabilities(agentID string) ([]Capability, error) {
@@ -421,7 +430,8 @@ func (s *Session) tokenAgent(token []byte) int {
 // endpoint already restricts callers to the vault owner's uid. Upgrade path:
 // a keyed index plus a daemon_auth failure class in the M5 lookback.
 func (s *Session) AuthenticateAgentToken(ctx context.Context, token []byte) (*AgentPrincipal, error) {
-	return s.authenticateAgentToken(ctx, "", token)
+	p, _, err := s.authenticateAgentToken(ctx, "", token, actionDaemonAuth, nil)
+	return p, err
 }
 
 // AuthenticateBoundAgentToken resolves one active agent principal from a bearer
@@ -434,13 +444,156 @@ func (s *Session) AuthenticateBoundAgentToken(ctx context.Context, expectedAgent
 	if safeID(expectedAgentID) == "" {
 		return nil, ErrUnauthenticated
 	}
-	return s.authenticateAgentToken(ctx, expectedAgentID, token)
+	p, _, err := s.authenticateAgentToken(ctx, expectedAgentID, token, actionDaemonAuth, nil)
+	return p, err
 }
 
-func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID string, token []byte) (*AgentPrincipal, error) {
+// AuthenticateRemoteAgentToken resolves one active agent principal for ADR 0039
+// remote MCP over mTLS. expectedAgentID is derived strictly from the verified
+// client certificate's enrollment registry entry, never from caller wire data.
+// releaseCheck re-verifies client certificate validity and live enrollment
+// status at capability entry and immediately before credential release.
+func (s *Session) AuthenticateRemoteAgentToken(ctx context.Context, expectedAgentID string, token []byte, releaseCheck func() error) (*AgentPrincipal, uint64, error) {
+	if safeID(expectedAgentID) == "" {
+		return nil, 0, ErrUnauthenticated
+	}
+	return s.authenticateAgentToken(ctx, expectedAgentID, token, actionRemoteAuth, releaseCheck)
+}
+
+// VerifyRemoteAgentToken re-verifies a presented bearer token against
+// expectedAgentID for an already-established remote MCP session (ADR 0039).
+// On success it returns the active token generation without appending a
+// redundant remote_auth/allowed row (the MCP operation itself is audited).
+// Any mismatch, revocation, or inactive agent appends a remote_auth denial
+// under pacing and fails closed.
+func (s *Session) VerifyRemoteAgentToken(ctx context.Context, expectedAgentID string, token []byte) (uint64, error) {
+	if safeID(expectedAgentID) == "" {
+		return 0, ErrUnauthenticated
+	}
+	if err := s.begin(); err != nil {
+		return 0, err
+	}
+	idx := s.agentIndex(expectedAgentID)
+	matchedIdx := s.tokenAgent(token)
+	if idx >= 0 && matchedIdx == idx {
+		rec := s.agents[idx]
+		if rec.State == agentStateActive {
+			gen := rec.tokenGen()
+			s.end()
+			return gen, nil
+		}
+		err := s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: rec.ID}, ErrDeniedAgent)
+		s.end()
+		return 0, err
+	}
+	hasExpected := idx >= 0
+	noToken := hasExpected && len(s.agents[idx].TokenHash) != sha256.Size
+	s.end()
+	// Pace unattributed/mismatched token failures under the shared unknown-auth
+	// budget before recording the denial row.
 	s.paceBoundLogin(ctx, expectedAgentID, token)
 	if err := s.begin(); err != nil {
-		return nil, err
+		return 0, err
+	}
+	defer s.end()
+	// Re-check after reacquiring lock in case a concurrent rotation landed.
+	idx = s.agentIndex(expectedAgentID)
+	matchedIdx = s.tokenAgent(token)
+	if idx >= 0 && matchedIdx == idx {
+		rec := s.agents[idx]
+		if rec.State == agentStateActive {
+			return rec.tokenGen(), nil
+		}
+		return 0, s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: rec.ID}, ErrDeniedAgent)
+	}
+	if idx >= 0 && noToken && matchedIdx < 0 {
+		return 0, s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: s.agents[idx].ID}, ErrUnauthenticated)
+	}
+	// Wrong token or another agent's valid token stays unattributed so a caller
+	// presenting a stolen token cannot falsely attribute denials to the victim.
+	return 0, s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, ErrUnauthenticated)
+}
+
+// AuditRemoteAuthDeny records one paced remote_auth denial from the remote MCP
+// admission gate (for example unenrolled cert, expired cert on keep-alive,
+// revoked enrollment, spoofed proxy header, or session token-gen mismatch).
+// Non-empty agentID is attributed only when it names an existing vault agent.
+func (s *Session) AuditRemoteAuthDeny(ctx context.Context, agentID string) error {
+	if safeID(agentID) != "" {
+		s.paceAgent(ctx, agentID)
+	} else {
+		s.pace.wait(ctx, "", loginPaceWindow, loginPaceBurst)
+	}
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+	if safeID(agentID) != "" && s.agentExists(agentID) {
+		return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: agentID}, nil)
+	}
+	return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, nil)
+}
+
+// AuditRemoteCapDeny records one paced sparse agent_capability/denied row for
+// an already-authenticated remote agent (for example foreign or unknown
+// Mcp-Session-Id access, session/concurrency ceiling, or malformed HTTP MCP
+// request).
+func (s *Session) AuditRemoteCapDeny(ctx context.Context, agentID string) error {
+	if safeID(agentID) != "" {
+		s.paceAgent(ctx, agentID)
+	}
+	return s.agentCapDeny(agentID, false)
+}
+
+func (s *Session) checkRemoteRelease(agentID string, releaseCheck func() error) error {
+	if releaseCheck == nil {
+		return nil
+	}
+	if err := releaseCheck(); err == nil {
+		return nil
+	}
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+	if safeID(agentID) != "" && s.agentExists(agentID) {
+		return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: agentID}, ErrUnauthenticated)
+	}
+	return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, ErrUnauthenticated)
+}
+
+// runReleaseCheckLocked re-verifies remote client certificate validity and live
+// enrollment status immediately before a credential-backed side effect is
+// released (ADR 0039). It releases Session.mu during the callback so filesystem
+// stat/reload never blocks other vault operations, then re-checks session
+// liveness and audits a remote_auth denial on failure.
+func (s *Session) runReleaseCheckLocked(agentID string, releaseCheck func() error) error {
+	if releaseCheck == nil {
+		return nil
+	}
+	var checkErr error
+	s.duringCallback(func() {
+		checkErr = releaseCheck()
+	})
+	if err := s.live(); err != nil {
+		return err
+	}
+	if checkErr == nil {
+		return nil
+	}
+	if err := s.adoptLocked(); err != nil {
+		return err
+	}
+	if safeID(agentID) != "" && s.agentExists(agentID) {
+		return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDeniedAgent, AgentID: agentID}, ErrUnauthenticated)
+	}
+	return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, ErrUnauthenticated)
+}
+
+func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID string, token []byte, action string, releaseCheck func() error) (*AgentPrincipal, uint64, error) {
+	s.paceBoundLogin(ctx, expectedAgentID, token)
+	if err := s.begin(); err != nil {
+		return nil, 0, err
 	}
 	defer s.end()
 	matched, active, gen := "", false, uint64(0)
@@ -448,17 +601,17 @@ func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID st
 		matched, active, gen = s.agents[i].ID, s.agents[i].State == agentStateActive, s.agents[i].tokenGen()
 	}
 	if matched == "" || (expectedAgentID != "" && matched != expectedAgentID) {
-		return nil, s.finish(auditEvent{Action: actionDaemonAuth, Result: resultDenied}, ErrUnauthenticated)
+		return nil, 0, s.finish(auditEvent{Action: action, Result: resultDenied}, ErrUnauthenticated)
 	}
 	if !active {
-		return nil, s.finish(auditEvent{Action: actionDaemonAuth, Result: resultDeniedAgent, AgentID: matched}, ErrDeniedAgent)
+		return nil, 0, s.finish(auditEvent{Action: action, Result: resultDeniedAgent, AgentID: matched}, ErrDeniedAgent)
 	}
-	if err := s.finish(auditEvent{Action: actionDaemonAuth, Result: resultAllowed, AgentID: matched}, nil); err != nil {
-		return nil, err
+	if err := s.finish(auditEvent{Action: action, Result: resultAllowed, AgentID: matched}, nil); err != nil {
+		return nil, 0, err
 	}
 	// The principal is bound to this token, not just to its agent: see
 	// requireAgentToken.
-	return &AgentPrincipal{view: agentBinder{s: s, gen: gen}, id: matched}, nil
+	return &AgentPrincipal{view: agentBinder{s: s, gen: gen, releaseCheck: releaseCheck}, id: matched}, gen, nil
 }
 
 // HasAgent reports whether an agent with id exists in the vault. It reveals no

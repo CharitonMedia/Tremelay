@@ -53,6 +53,8 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 		return cmdWitness(args[1:], getenv, stdin, stdout, stderr)
 	case "mcp":
 		return cmdMCP(args[1:], getenv, stdin, stdout, stderr)
+	case "remote-mcp":
+		return cmdRemoteMCP(args[1:], getenv, stdin, stdout, stderr)
 	case "daemon":
 		return cmdDaemon(args[1:], getenv, stdin, stdout, stderr)
 	case "ssh-agent":
@@ -95,6 +97,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay capability list --path PATH --agent ID
   tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE
   tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
+  tremelay remote-mcp serve --vault PATH --remote-config /absolute/path [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]
   tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay ssh-agent --token-file PATH [--socket /absolute/path] [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay lock
