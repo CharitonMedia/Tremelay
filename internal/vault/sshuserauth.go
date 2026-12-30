@@ -732,6 +732,10 @@ func (s *Session) sshReleaseUnlockedWithCheck(agentID string, bound agentCapGran
 		wipe(blob)
 		return nil, rec
 	}
+	if err := s.runReleaseCheckLocked(agentID, releaseCheck); err != nil {
+		wipe(blob)
+		return nil, err
+	}
 	if err := s.sshRecheckUnlocked(agentID, bound); err != nil {
 		wipe(blob)
 		return nil, err

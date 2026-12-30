@@ -546,6 +546,7 @@ func (s *Session) brokerRequestUnlockedWithCheck(ctx context.Context, agentID st
 		releaseCheck: releaseCheck,
 	})
 	if err != nil {
+		wipe(out.Body)
 		return HTTPResponse{}, err
 	}
 	out.StatusCode = status

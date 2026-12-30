@@ -463,6 +463,32 @@ func TestRemoteMCPReleaseBoundaryCertRevocationAndExpiry(t *testing.T) {
 		t.Fatalf("totp post-lock cert-expiry check did not fail closed: out=%x err=%v", out, err)
 	}
 	session.totpFault = nil
+
+	// Subtest E: Enrollment revoked while HTTP broker upstream response is in
+	// flight (after credential injection). Result-release recheck must withhold
+	// the protected response body and fail closed with ErrUnauthenticated.
+	certRevoked.Store(false)
+	certExpired.Store(false)
+	upstreamHits.Store(0)
+	session.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	session.httpDo = func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Scheme = "https"
+		cloned.URL.Host = strings.TrimPrefix(upstream.URL, "https://")
+		cloned.RequestURI = ""
+		resp, err := upstream.Client().Do(cloned)
+		certRevoked.Store(true)
+		return resp, err
+	}
+	if out, err := capAdapter.Exchange(reqMsg); !errors.Is(err, ErrUnauthenticated) || len(out) != 0 {
+		t.Fatalf("http_broker post-response release check did not withhold response: out=%x err=%v", out, err)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream request before post-response revocation, got %d", upstreamHits.Load())
+	}
+	session.resolve, session.httpDo = origResolve, origHTTPDo
 }
 
 // TestRemoteMCPHTTPBrokerMatchingUpstream verifies RM-01 end-to-end with a
@@ -674,6 +700,14 @@ func TestRemoteMCPOAuth401RetryReleaseBoundary(t *testing.T) {
 					if revokeDuring == "initial_401" {
 						certRevoked.Store(true)
 					}
+					if revokeDuring == "response_release" {
+						certRevoked.Store(true)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"sensitive":"must-withhold"}`)),
+						}, nil
+					}
 					return &http.Response{
 						StatusCode: http.StatusUnauthorized,
 						Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -760,6 +794,10 @@ func TestRemoteMCPOAuth401RetryReleaseBoundary(t *testing.T) {
 			if apiHits.Load() != 2 {
 				t.Fatalf("replacement access token was transmitted on retry after mid-refresh revocation: apiHits=%d, want 2", apiHits.Load())
 			}
+		case "response_release":
+			if tokenHits.Load() != 1 || apiHits.Load() != 2 {
+				t.Fatalf("response_release counts: tokenHits=%d apiHits=%d, want 1, 2", tokenHits.Load(), apiHits.Load())
+			}
 		}
 
 		rows, err := session.AuditHistory(AuditFilter{Action: actionRemoteAuth, Limit: auditPageMax})
@@ -787,5 +825,8 @@ func TestRemoteMCPOAuth401RetryReleaseBoundary(t *testing.T) {
 	})
 	t.Run("revoked_during_refresh_blocks_retry_send", func(t *testing.T) {
 		runCase(t, "refresh")
+	})
+	t.Run("revoked_during_upstream_response_withholds_body", func(t *testing.T) {
+		runCase(t, "response_release")
 	})
 }
