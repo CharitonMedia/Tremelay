@@ -125,6 +125,51 @@ func TestRemoteMCPCustodyStartupRefusals(t *testing.T) {
 	if err != nil || !snap.byCert[fpA].Revoked {
 		t.Fatalf("revoked update not observed on reload: %+v err=%v", snap, err)
 	}
+	// Widening parent directory permissions after cache warm fails closed
+	// (directory custody is revalidated before accepting a cache hit).
+	if err := os.Chmod(secDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loader.Load(); err != errRemoteMCPCustody {
+		t.Fatalf("widened registry parent directory accepted cached enrollments: %v", err)
+	}
+	if err := os.Chmod(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err = loader.Load(); err != nil || !snap.byCert[fpA].Revoked {
+		t.Fatalf("registry reload after restoring parent dir mode failed: %+v err=%v", snap, err)
+	}
+
+	// Widening an ancestor directory (without modifying the parent dir or
+	// registry file) also fails closed on a cached load.
+	subDir := filepath.Join(secDir, "nested")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedReg := filepath.Join(subDir, "enrollments.json")
+	rawNested, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"enrollments": []map[string]any{
+			{"cert_sha256": fpA, "agent_id": agentA, "revoked": false},
+		},
+	})
+	if err := os.WriteFile(nestedReg, rawNested, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	nestedLoader := newLiveEnrollmentLoader(nestedReg, uid)
+	if _, err := nestedLoader.Load(); err != nil {
+		t.Fatalf("initial nested registry load failed: %v", err)
+	}
+	if err := os.Chmod(secDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nestedLoader.Load(); err != errRemoteMCPCustody {
+		t.Fatalf("widened ancestor directory accepted cached enrollments: %v", err)
+	}
+	if err := os.Chmod(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	// Widening permissions fails closed (does not serve stale cache).
 	if err := os.Chmod(regPath, 0o644); err != nil {
 		t.Fatal(err)

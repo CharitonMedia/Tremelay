@@ -23,36 +23,41 @@ const remoteMCPModeSupported = true
 // brokerUID with mode & 0o077 == 0 (0400/0600) in a broker-only (0700) or
 // root-owned non-writable (mode & 0o022 == 0) directory with trusted ancestors.
 func loadBrokerSecretFile(path string, brokerUID uint32, maxBytes int64) ([]byte, error) {
+	raw, _, err := loadBrokerSecretFileWithStat(path, brokerUID, maxBytes)
+	return raw, err
+}
+
+func loadBrokerSecretFileWithStat(path string, brokerUID uint32, maxBytes int64) ([]byte, os.FileInfo, error) {
 	if !validIsolatedAbsPath(path) {
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
 	dir := filepath.Dir(path)
 	if err := checkConfigParentDir(dir, brokerUID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	linfo, err := os.Lstat(path)
 	if err != nil || !linfo.Mode().IsRegular() {
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
 	lstat, ok := linfo.Sys().(*syscall.Stat_t)
 	if !ok || lstat.Uid != brokerUID || linfo.Mode().Perm()&0o077 != 0 {
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
 	defer f.Close()
 	finfo, err := f.Stat()
 	if err != nil || !os.SameFile(linfo, finfo) {
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil || int64(len(raw)) > maxBytes {
 		vault.Wipe(raw)
-		return nil, errRemoteMCPCustody
+		return nil, nil, errRemoteMCPCustody
 	}
-	return raw, nil
+	return raw, finfo, nil
 }
 
 // loadBrokerPublicFile reads a non-symlink regular certificate/CA file owned
@@ -137,6 +142,14 @@ func newLiveEnrollmentLoader(path string, brokerUID uint32) *liveEnrollmentLoade
 }
 
 func (l *liveEnrollmentLoader) Load() (enrollmentSnapshot, error) {
+	if !validIsolatedAbsPath(l.path) {
+		l.invalidate()
+		return enrollmentSnapshot{}, errRemoteMCPCustody
+	}
+	if err := checkConfigParentDir(filepath.Dir(l.path), l.brokerUID); err != nil {
+		l.invalidate()
+		return enrollmentSnapshot{}, err
+	}
 	info, err := os.Lstat(l.path)
 	if err != nil || !info.Mode().IsRegular() {
 		l.invalidate()
@@ -156,10 +169,15 @@ func (l *liveEnrollmentLoader) Load() (enrollmentSnapshot, error) {
 	}
 	l.mu.Unlock()
 
-	raw, err := loadBrokerSecretFile(l.path, l.brokerUID, maxRemoteConfigSize)
+	raw, finfo, err := loadBrokerSecretFileWithStat(l.path, l.brokerUID, maxRemoteConfigSize)
 	if err != nil {
 		l.invalidate()
 		return enrollmentSnapshot{}, err
+	}
+	fst, ok := finfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		l.invalidate()
+		return enrollmentSnapshot{}, errRemoteMCPCustody
 	}
 	snap, err := decodeEnrollmentRegistry(raw)
 	if err != nil {
@@ -168,10 +186,10 @@ func (l *liveEnrollmentLoader) Load() (enrollmentSnapshot, error) {
 	}
 	l.mu.Lock()
 	l.loaded = true
-	l.dev = uint64(st.Dev)
-	l.ino = uint64(st.Ino)
-	l.size = info.Size()
-	l.mtimeNS = mtime
+	l.dev = uint64(fst.Dev)
+	l.ino = uint64(fst.Ino)
+	l.size = finfo.Size()
+	l.mtimeNS = finfo.ModTime().UnixNano()
 	l.snap = snap
 	l.mu.Unlock()
 	return snap, nil
