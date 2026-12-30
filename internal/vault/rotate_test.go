@@ -961,6 +961,61 @@ func TestRotateConcurrentConflictAndUnrelatedTraffic(t *testing.T) {
 		}
 	})
 
+	t.Run("session-lock-during-mint-cleans-up-orphan", func(t *testing.T) {
+		path, pass, s := mustCreate(t, nil)
+		oldSecret := []byte("old-lock-" + randHex(t, 16))
+		newSecret := []byte("new-lock-" + randHex(t, 16))
+		cred, err := s.Put("k", "api_key", oldSecret, PutOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prov := &stubRotationProvider{
+			mintFn: func(_ context.Context, _, _ []byte, _ RotationTarget) (MintedCredential, error) {
+				// Simulate another goroutine calling Session.Lock() while Mint runs unlocked.
+				s.Lock()
+				return MintedCredential{
+					Secret:         append([]byte(nil), newSecret...),
+					ProviderRef:    "orphan_lock_1",
+					PredecessorRef: "pred_lock_1",
+				}, nil
+			},
+			revokeFn: func(_ context.Context, authSecret []byte, ref string) error {
+				if !bytes.Equal(authSecret, oldSecret) {
+					t.Errorf("cleanup revoke after Lock did not receive retained authSecret")
+				}
+				return nil
+			},
+		}
+		_, err = s.RotateCredential(context.Background(), cred.ID, prov, RotateOptions{})
+		if !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("err = %v, want ErrUnauthenticated", err)
+		}
+		if !slices.Equal(prov.revokedRefs, []string{"orphan_lock_1"}) {
+			t.Fatalf("expected best-effort revoke of orphan_lock_1 on Lock, got %v", prov.revokedRefs)
+		}
+		// Vault reopens cleanly with old secret active and no stale pending state.
+		s2, err := Unlock(path, pass, nil)
+		if err != nil {
+			t.Fatalf("Unlock after Lock-during-Mint: %v", err)
+		}
+		defer s2.Lock()
+		got, err := s2.Get(cred.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wipe(got.Secret)
+		if !bytes.Equal(got.Secret, oldSecret) {
+			t.Fatal("old secret not intact after Lock-during-Mint")
+		}
+		if got.Rotation != nil && got.Rotation.PendingPhase != "" {
+			t.Fatalf("unexpected pending rotation: %+v", got.Rotation)
+		}
+		s2.Lock()
+		if _, err := VerifyAudit(path, pass); err != nil {
+			t.Fatalf("VerifyAudit: %v", err)
+		}
+	})
+
 	t.Run("unrelated-concurrent-session-commit-succeeds", func(t *testing.T) {
 		path, pass, s := mustCreate(t, nil)
 		s2, err := Unlock(path, pass, nil)

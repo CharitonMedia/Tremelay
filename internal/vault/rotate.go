@@ -385,17 +385,23 @@ func (s *Session) RotateCredential(ctx context.Context, credID string, provider 
 		})
 	})
 	if len(minted.Secret) > 0 {
-		s.redactor.Add(minted.Secret)
 		defer wipe(minted.Secret)
 	}
 	if err := s.recheckAfterRotationCallback(credID, authCredID, expectedGen, expectedUpdatedAt, currentSecret, "", ""); err != nil {
-		if errors.Is(err, ErrConflict) && mintErr == nil && validProviderRef(minted.ProviderRef) && minted.ProviderRef != targetRef {
+		// Any failure before durable staging (concurrent Lock, conflict, stale
+		// session, witness error, or IO failure) means minted will never be
+		// recorded; attempt best-effort revocation using the retained auth copy
+		// so we do not leave an untracked active token at the provider.
+		if mintErr == nil && validProviderRef(minted.ProviderRef) && minted.ProviderRef != targetRef && minted.ProviderRef != minted.PredecessorRef {
 			s.bestEffortRevoke(ctx, provider, authSecret, minted.ProviderRef)
 		}
 		if errors.Is(err, ErrConflict) {
 			return RotationResult{}, s.failConflict(actionRotate, ErrConflict)
 		}
 		return RotationResult{}, err
+	}
+	if len(minted.Secret) > 0 {
+		s.redactor.Add(minted.Secret)
 	}
 	if mintErr != nil {
 		return RotationResult{}, s.auditRotateProviderFailure(c, mintErr, ErrRotationFailed)
