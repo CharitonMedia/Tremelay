@@ -1569,7 +1569,7 @@ func (s *Session) releaseDBSlot(credID string) {
 
 // --- Execution & audit pipeline ---
 
-func (s *Session) dbQuery(ctx context.Context, agentID string, tokenGen uint64, req DBQueryRequest, bound *agentCapGrant) (DBQueryResponse, error) {
+func (s *Session) dbQuery(ctx context.Context, agentID string, tokenGen uint64, req DBQueryRequest, bound *agentCapGrant, releaseCheck *RemoteReleaseCheck) (DBQueryResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1577,10 +1577,10 @@ func (s *Session) dbQuery(ctx context.Context, agentID string, tokenGen uint64, 
 		return DBQueryResponse{}, err
 	}
 	defer s.end()
-	return s.dbQueryLocked(ctx, agentID, tokenGen, req, bound)
+	return s.dbQueryLocked(ctx, agentID, tokenGen, req, bound, releaseCheck)
 }
 
-func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen uint64, req DBQueryRequest, bound *agentCapGrant) (DBQueryResponse, error) {
+func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen uint64, req DBQueryRequest, bound *agentCapGrant, releaseCheck *RemoteReleaseCheck) (DBQueryResponse, error) {
 	if err := s.live(); err != nil {
 		return DBQueryResponse{}, err
 	}
@@ -1615,7 +1615,7 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 		partial.Result = resultDeniedAbuse
 		return s.failDB(partial, ErrDeniedAbuse)
 	}
-	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx); err != nil {
+	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx, releaseCheck); err != nil {
 		return s.handleDBRecheckErrLocked(partial, err)
 	}
 
@@ -1651,7 +1651,7 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 	})
 	// Revalidate token generation, grant, credential binding, and witness
 	// immediately before committing `allowed` and dialing PostgreSQL (Clarification 2).
-	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx); err != nil {
+	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx, releaseCheck); err != nil {
 		return s.handleDBRecheckErrLocked(partial, err)
 	}
 	if lookupErr != nil || len(ips) == 0 || !dbAllIPsAllowed(ips, cred.parsedCIDRs) {
@@ -1704,7 +1704,7 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 			return s.failDB(partial, ErrDBUpstream)
 		}
 		// Revalidate after fault hook too (supports testing mid-flight revocation before dial).
-		if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx); err != nil {
+		if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx, releaseCheck); err != nil {
 			return s.handleDBRecheckErrLocked(partial, err)
 		}
 	}
@@ -1745,7 +1745,7 @@ func (s *Session) dbQueryLocked(ctx context.Context, agentID string, tokenGen ui
 	// Step 10: Pre-release revalidation of token generation, grant authority,
 	// credential binding, session liveness, and witness immediately before
 	// committing `completed` and releasing rows (Clarification 2).
-	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx); err != nil {
+	if err := s.recheckDBAuthorityLocked(agentID, tokenGen, g.ID, g.CredentialID, g.Resource, credGen, g.DBStatementID, g.DBStatementRev, g.DBBindingDigest, ctx, releaseCheck); err != nil {
 		resp = DBQueryResponse{}
 		return s.handleDBRecheckErrLocked(partial, err)
 	}
@@ -2166,7 +2166,15 @@ var errDBTokenRetired = errors.New("db bound agent token retired")
 // agent token generation, agent status, grant revocation/expiry, credential
 // generation, and full destination/role/statement binding digest after every
 // unlocked I/O boundary (ADR 0038 Clarification 2).
-func (s *Session) recheckDBAuthorityLocked(agentID string, tokenGen uint64, grantID, credID, resource string, credGen uint64, stmtID string, stmtRev uint64, bindingDigest string, ctx context.Context) error {
+func (s *Session) recheckDBAuthorityLocked(agentID string, tokenGen uint64, grantID, credID, resource string, credGen uint64, stmtID string, stmtRev uint64, bindingDigest string, ctx context.Context, releaseCheck *RemoteReleaseCheck) error {
+	if releaseCheck != nil {
+		if err := s.runReleaseCheckLocked(agentID, releaseCheck); err != nil {
+			if errors.Is(err, ErrUnauthenticated) {
+				return errDBTokenRetired
+			}
+			return err
+		}
+	}
 	if err := s.live(); err != nil {
 		return err
 	}
@@ -2371,7 +2379,7 @@ func dbParamsFromJV(v jv) (map[string]any, bool) {
 	return out, true
 }
 
-func (s *Session) agentCapDBQuery(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, paramsJSON []byte) ([]byte, error) {
+func (s *Session) agentCapDBQuery(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, paramsJSON []byte, releaseCheck *RemoteReleaseCheck) ([]byte, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
@@ -2389,7 +2397,7 @@ func (s *Session) agentCapDBQuery(ctx context.Context, agentID string, tokenGen 
 		CredentialID: bound.credID,
 		Resource:     bound.resource,
 		Params:       params,
-	}, &bound)
+	}, &bound, releaseCheck)
 	if err != nil {
 		return nil, err
 	}

@@ -482,7 +482,7 @@ func (b agentBinder) agentCapDBQuery(ctx context.Context, agentID string, bound 
 	if err := b.bound(agentID); err != nil {
 		return nil, err
 	}
-	return b.s.agentCapDBQuery(ctx, agentID, b.gen, bound, paramsJSON)
+	return b.s.agentCapDBQuery(ctx, agentID, b.gen, bound, paramsJSON, b.releaseCheck)
 }
 
 func (b agentBinder) paceAgent(ctx context.Context, agentID string) { b.s.paceAgent(ctx, agentID) }

@@ -2237,6 +2237,82 @@ func TestDBQueryActiveCancelOnLockAndRevocationRealPG(t *testing.T) {
 	})
 }
 
+func TestDBQueryRemoteReleaseCheckRealPG(t *testing.T) {
+	// ADR 0038 + ADR 0039: A remote mTLS principal whose enrollment or client
+	// certificate expires/revokes mid-flight must fail closed before dialing
+	// PostgreSQL and before releasing query results.
+	fx := startRealPGFixture(t)
+	path := filepath.Join(canonicalTemp(t), "vault.db")
+	pass := []byte("pass-" + randHex(t, 12))
+	s, err := Create(path, pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Lock()
+	fx.wireSession(s)
+
+	cred, err := s.Put("pg-remote", CredTypeDatabase, fx.credentialJSON(t, nil), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := s.CreateAgent("ag-remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueGrant(GrantSpec{
+		AgentID: ag.ID, CredentialID: cred.ID, Operations: []string{OpDBQuery},
+		Resource: "db:count_orders@1", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var revoked atomic.Bool
+	rc := &RemoteReleaseCheck{
+		EnrollmentCheck: func() error {
+			if revoked.Load() {
+				return ErrUnauthenticated
+			}
+			return nil
+		},
+		CertValidityCheck: func() error { return nil },
+	}
+	p, _, err := s.AuthenticateRemoteAgentToken(context.Background(), ag.ID, ag.Token, rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Revoke enrollment right before dial -> 0 DB connections and ErrUnauthenticated.
+	fx.relay.ResetCount()
+	s.dbFaultBeforeDial = func() error {
+		revoked.Store(true)
+		return nil
+	}
+	resp, err := p.QueryDatabase(context.Background(), DBQueryRequest{
+		CredentialID: cred.ID, Resource: "db:count_orders@1", Params: map[string]any{},
+	})
+	s.dbFaultBeforeDial = nil
+	if !errors.Is(err, ErrUnauthenticated) || len(resp.Rows) != 0 {
+		t.Fatalf("pre-dial remote revoke expected ErrUnauthenticated, got resp=%+v err=%v", resp, err)
+	}
+	if fx.relay.Connections() != 0 {
+		t.Fatalf("pre-dial remote revoke opened %d DB connections", fx.relay.Connections())
+	}
+
+	// 2. Revoke enrollment after query executes and before result release -> rows withheld.
+	revoked.Store(false)
+	s.dbFaultAfterExec = func() error {
+		revoked.Store(true)
+		return nil
+	}
+	resp, err = p.QueryDatabase(context.Background(), DBQueryRequest{
+		CredentialID: cred.ID, Resource: "db:count_orders@1", Params: map[string]any{},
+	})
+	s.dbFaultAfterExec = nil
+	if !errors.Is(err, ErrUnauthenticated) || len(resp.Rows) != 0 {
+		t.Fatalf("pre-release remote revoke expected ErrUnauthenticated and 0 rows, got resp=%+v err=%v", resp, err)
+	}
+}
+
 func TestDBQueryDNSRebindingAndMixedAnswersRealPG(t *testing.T) {
 	// DB-05: DNS rebinding after lookup and mixed allowed/disallowed DNS answers fail closed.
 	fx := startRealPGFixture(t)

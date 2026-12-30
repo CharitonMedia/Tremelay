@@ -295,7 +295,7 @@ func (b agentBinder) queryDatabase(ctx context.Context, agentID string, req DBQu
 	if err := b.bound(agentID); err != nil {
 		return DBQueryResponse{}, err
 	}
-	return b.s.dbQuery(ctx, agentID, b.gen, req, nil)
+	return b.s.dbQuery(ctx, agentID, b.gen, req, nil, b.releaseCheck)
 }
 
 // AgentPrincipal is the agent-facing handle for one identity.
