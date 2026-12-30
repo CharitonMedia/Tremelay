@@ -108,10 +108,12 @@ duplicate keys, no trailing data):
 - `scope` (optional): 1..1024 bytes of single-space-delimited RFC 6749 §3.3
   scope tokens.
 
-To satisfy Invariant 5 on logs and errors, `Session.redactor` registers the raw
-credential JSON **and** the extracted `refresh_token` and `client_secret`
-individually on `Put`, `Replace`, `Unlock`, `UnlockWithWitness`, `reloadLocked`,
-and refresh-token rotation.
+To satisfy Invariant 5 on logs and errors without unbounded memory growth,
+`Session.redactor` stores each credential's secrets in a bounded per-credential
+slot (`raw` JSON plus extracted `refresh_token` and `client_secret`) on `Put`,
+`Replace`, `Unlock`, `UnlockWithWitness`, `reloadLocked`, and refresh-token
+rotation; rotating replaces that credential's slot (retaining only the current
+and immediately superseded in-flight refresh token and wiping older entries).
 
 ### 3. Access-token caching, clock skew, and singleflight serialization
 
@@ -179,15 +181,16 @@ plus Tremelay's pinned transport handle RFC 6749 §6 directly.
   (`upstream_error`) and fail closed with `ErrBrokerUpstream` without altering
   the stored refresh token or credential state. Provider `error_description` and
   `error_uri` are discarded unread and never logged, audited, or returned.
-- **Resource-server `401 Unauthorized` on a cached access token:** Always evicts
-  and wipes the cached access token immediately. For safe methods (`GET`,
-  `HEAD`), the broker performs at most one forced refresh and retry (after
-  discarding the 401 body and rechecking liveness, grant validity, and exact
-  handle binding); if that refresh returns `invalid_grant`, the credential
-  transitions to `StateRevoked` immediately. For non-idempotent methods
-  (`POST`, `PUT`, `PATCH`, `DELETE`), the broker evicts the cache and returns
-  the redacted `401` without automatic replay. A `401` on a fresh (non-cached)
-  access token is never retried.
+- **Resource-server `401 Unauthorized` handling:** Every `401` (whether from a
+  cached token, a freshly fetched token, or a retry replacement) immediately
+  evicts and wipes the cached access token so rejected tokens are never reused.
+  For previously cached tokens on safe methods (`GET`, `HEAD`), the broker
+  performs at most one forced refresh and retry (after discarding the 401 body
+  and rechecking liveness, grant validity, and exact handle binding); if that
+  refresh returns `invalid_grant`, the credential transitions to `StateRevoked`
+  immediately. For non-idempotent methods (`POST`, `PUT`, `PATCH`, `DELETE`)
+  and fresh-token `401`s, the broker evicts the cache and returns the redacted
+  `401` without automatic replay.
 
 ### 5. Dual-token response redaction (Invariant 12)
 

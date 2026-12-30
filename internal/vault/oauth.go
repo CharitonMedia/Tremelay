@@ -240,24 +240,40 @@ func oauthReplacementAllowed(oldRaw, newRaw []byte) bool {
 	return subtle.ConstantTimeCompare([]byte(oldCred.RefreshToken), []byte(newCred.RefreshToken)) != 1
 }
 
-// addCredentialSecrets registers a credential's raw bytes and, for valid OAuth
-// credentials, its extracted refresh_token and client_secret in red.
-func addCredentialSecrets(red *Redactor, typ string, raw []byte) {
-	if red == nil || len(raw) == 0 {
+// setCredentialSecrets registers a credential's current secret bytes under a
+// bounded per-credential slot in red (retiring any previously rotated values
+// for that credential while retaining optional in-flight previous secrets).
+func setCredentialSecrets(red *Redactor, credID, typ string, raw []byte, extra ...[]byte) {
+	if red == nil || credID == "" {
 		return
 	}
-	red.Add(raw)
-	if typ != CredTypeOAuth {
-		return
+	items := make([][]byte, 0, 3+len(extra))
+	if len(raw) > 0 {
+		items = append(items, raw)
 	}
-	cred, err := parseOAuthCredential(raw)
+	if typ == CredTypeOAuth && len(raw) > 0 {
+		if cred, err := parseOAuthCredential(raw); err == nil {
+			items = append(items, []byte(cred.RefreshToken))
+			if cred.ClientSecret != "" {
+				items = append(items, []byte(cred.ClientSecret))
+			}
+		}
+	}
+	items = append(items, extra...)
+	red.SetSlot(credID, items...)
+}
+
+// oauthRefreshMatches reports whether c is still an active OAuth credential
+// carrying expectedRefresh as its refresh_token (constant-time).
+func oauthRefreshMatches(c credential, expectedRefresh string) bool {
+	if c.Type != CredTypeOAuth || c.Lifecycle.State != StateActive {
+		return false
+	}
+	parsed, err := parseOAuthCredential(c.Secret)
 	if err != nil {
-		return
+		return false
 	}
-	red.Add([]byte(cred.RefreshToken))
-	if cred.ClientSecret != "" {
-		red.Add([]byte(cred.ClientSecret))
-	}
+	return subtle.ConstantTimeCompare([]byte(parsed.RefreshToken), []byte(expectedRefresh)) == 1
 }
 
 func (s *Session) wipeOAuthCacheLocked() {
@@ -714,12 +730,13 @@ func (s *Session) executeOAuthAPI(ctx context.Context, agentID string, partial a
 		if resp != nil {
 			code = resp.StatusCode
 		}
-		// Handle 401 Unauthorized on a cached access token: always evict the
-		// cached token; for safe methods (GET/HEAD) perform at most one forced
-		// refresh and retry. Non-idempotent methods never replay automatically.
-		if code == http.StatusUnauthorized && resolved.fromCache {
+		// Evict any cached access token on every 401 Unauthorized (including
+		// freshly fetched tokens and retry replacements) so a rejected token is
+		// never reused on a later call. Automatic single-refresh retry remains
+		// restricted to previously cached tokens on safe methods (GET/HEAD).
+		if code == http.StatusUnauthorized {
 			s.evictOAuthCacheLocked(partial.CredID)
-			if !retried && (call.method == http.MethodGet || call.method == http.MethodHead) {
+			if resolved.fromCache && !retried && (call.method == http.MethodGet || call.method == http.MethodHead) {
 				s.discard(resp)
 				if err := s.recheckOAuthGrant(agentID, partial, call, true); err != nil {
 					return HTTPResponse{}, err
@@ -1188,18 +1205,10 @@ func (s *Session) performOAuthRefresh(ctx context.Context, agentID string, parti
 		return oauthResolved{}, !sent, ErrBrokerUpstream
 	}
 
-	// Provider-side revocation (RFC 6749 invalid_grant).
-	if tok.providerRevoked {
-		s.evictOAuthCacheLocked(partial.CredID)
-		if err := s.persistOAuthRevocation(partial, startGen); err != nil {
-			return oauthResolved{}, !sent, err
-		}
-		return oauthResolved{}, !sent, ErrDeniedCredential
-	}
-
-	// Verify the credential has not been replaced or revoked while roundTrip
-	// ran before adopting or using the returned access token (even when the
-	// provider did not rotate refresh_token).
+	// Verify the credential has not been replaced, revoked, or concurrently
+	// rotated by another unlocked session while roundTrip ran. Because
+	// automatic rotations preserve Gen, compare the stored refresh_token with
+	// the one actually exchanged rather than relying solely on Gen.
 	curCred, curOK := s.credByID(partial.CredID)
 	if !curOK || curCred.Type != CredTypeOAuth || curCred.Lifecycle.State != StateActive {
 		if aerr := s.oauthRefreshAudit(partial, resultUpstreamError); aerr != nil {
@@ -1207,11 +1216,20 @@ func (s *Session) performOAuthRefresh(ctx context.Context, agentID string, parti
 		}
 		return oauthResolved{}, !sent, ErrDeniedCredential
 	}
-	if curCred.Gen != startGen {
+	if curCred.Gen != startGen || !oauthRefreshMatches(curCred, cred.RefreshToken) {
 		if aerr := s.oauthRefreshAudit(partial, resultUpstreamError); aerr != nil {
 			return oauthResolved{}, false, aerr
 		}
 		return oauthResolved{}, true, ErrConflict
+	}
+
+	// Provider-side revocation (RFC 6749 invalid_grant).
+	if tok.providerRevoked {
+		s.evictOAuthCacheLocked(partial.CredID)
+		if err := s.persistOAuthRevocation(partial, startGen, cred.RefreshToken); err != nil {
+			return oauthResolved{}, !sent, err
+		}
+		return oauthResolved{}, !sent, ErrDeniedCredential
 	}
 
 	// Handle refresh-token rotation if the provider returned a new refresh_token.
@@ -1452,7 +1470,7 @@ func (s *Session) persistOAuthRotation(partial auditEvent, startGen uint64, cred
 		}
 		return ErrDeniedCredential
 	}
-	if next[idx].Gen != startGen {
+	if next[idx].Gen != startGen || !oauthRefreshMatches(next[idx], cred.RefreshToken) {
 		if aerr := s.oauthRefreshAudit(partial, resultUpstreamError); aerr != nil {
 			return aerr
 		}
@@ -1467,7 +1485,11 @@ func (s *Session) persistOAuthRotation(partial auditEvent, startGen uint64, cred
 	oldSecret := next[idx].Secret
 	next[idx].Secret = encoded
 	next[idx].Lifecycle.UpdatedAt = s.now()
-	addCredentialSecrets(s.redactor, CredTypeOAuth, encoded)
+	// Replace this credential's bounded redactor slot: retain the new encoded
+	// payload, new refresh_token, client_secret, and only the immediately
+	// superseded in-flight refresh_token so historical rotations do not grow
+	// session memory without bound.
+	setCredentialSecrets(s.redactor, partial.CredID, CredTypeOAuth, encoded, []byte(cred.RefreshToken))
 	ev := auditEvent{
 		Action:    actionOAuthRefresh,
 		Result:    resultRotated,
@@ -1478,6 +1500,8 @@ func (s *Session) persistOAuthRotation(partial auditEvent, startGen uint64, cred
 		Operation: OpOAuthBroker,
 	}
 	if err := s.writeAudit(ev, next, s.agents, s.grants); err != nil {
+		// Restore slot to the uncommitted credential bytes on rollback.
+		setCredentialSecrets(s.redactor, partial.CredID, CredTypeOAuth, oldSecret)
 		wipe(encoded)
 		return err
 	}
@@ -1488,7 +1512,7 @@ func (s *Session) persistOAuthRotation(partial auditEvent, startGen uint64, cred
 // persistOAuthRevocation atomically marks an OAuth credential StateRevoked
 // alongside an oauth_refresh(provider_revoked) audit row when the provider
 // rejects the refresh token with invalid_grant.
-func (s *Session) persistOAuthRevocation(partial auditEvent, startGen uint64) error {
+func (s *Session) persistOAuthRevocation(partial auditEvent, startGen uint64, exchangedRefresh string) error {
 	next := cloneCreds(s.creds)
 	idx := credIndex(next, partial.CredID)
 	if idx < 0 || next[idx].Type != CredTypeOAuth {
@@ -1497,7 +1521,7 @@ func (s *Session) persistOAuthRevocation(partial auditEvent, startGen uint64) er
 		}
 		return ErrDeniedCredential
 	}
-	if next[idx].Gen != startGen {
+	if next[idx].Gen != startGen || !oauthRefreshMatches(next[idx], exchangedRefresh) {
 		if aerr := s.oauthRefreshAudit(partial, resultUpstreamError); aerr != nil {
 			return aerr
 		}

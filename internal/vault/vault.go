@@ -584,7 +584,7 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 		red.Add(passphrase)
 	}
 	for i := range doc.Credentials {
-		addCredentialSecrets(red, doc.Credentials[i].Type, doc.Credentials[i].Secret)
+		setCredentialSecrets(red, doc.Credentials[i].ID, doc.Credentials[i].Type, doc.Credentials[i].Secret)
 	}
 	s := &Session{
 		path:            path,
@@ -719,9 +719,10 @@ func (s *Session) Put(label, typ string, secret []byte, opt PutOptions) (Credent
 			ReviewEvery:   reviewEvery,
 		},
 	}
-	addCredentialSecrets(s.redactor, typ, secret)
+	setCredentialSecrets(s.redactor, rec.ID, typ, secret)
 	stored, err := s.storeNew(rec)
 	if err != nil {
+		s.redactor.SetSlot(rec.ID)
 		wipe(rec.Secret)
 		return Credential{}, err
 	}
@@ -1002,9 +1003,12 @@ func (s *Session) reloadLocked() error {
 		wipeCredentials(doc.Credentials)
 		return fail(ErrWitness)
 	}
+	keepSlots := make(map[string]struct{}, len(doc.Credentials))
 	for i := range doc.Credentials {
-		addCredentialSecrets(s.redactor, doc.Credentials[i].Type, doc.Credentials[i].Secret)
+		keepSlots[doc.Credentials[i].ID] = struct{}{}
+		setCredentialSecrets(s.redactor, doc.Credentials[i].ID, doc.Credentials[i].Type, doc.Credentials[i].Secret)
 	}
+	s.redactor.RetainSlots(keepSlots)
 	// Zeroing the superseded secrets matches Lock, which an entrant holding
 	// this mutex can already call between a callback and its continuation.
 	wipeCredentials(s.creds)

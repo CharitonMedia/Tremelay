@@ -1046,7 +1046,7 @@ func TestOAuthResourceServer401Handling(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh-token-401-never-retries", func(t *testing.T) {
+	t.Run("fresh-token-401-never-retries-and-evicts-cache", func(t *testing.T) {
 		e := newOAuthTestEnv(t, oauthAuthBasic, "", http.MethodGet)
 		defer e.s.Lock()
 		e.apiHandler = func(w http.ResponseWriter, _ *http.Request) {
@@ -1059,6 +1059,16 @@ func TestOAuthResourceServer401Handling(t *testing.T) {
 		}
 		if resp.StatusCode != http.StatusUnauthorized || e.apiCalls.Load() != 1 || e.tokenCalls.Load() != 1 {
 			t.Fatalf("fresh 401 retried: status=%d apiCalls=%d tokenCalls=%d", resp.StatusCode, e.apiCalls.Load(), e.tokenCalls.Load())
+		}
+		if e.s.oauthCache[e.credID] != nil {
+			t.Fatal("rejected fresh access token remained cached after 401")
+		}
+		// Next call must refresh instead of reusing the rejected token.
+		if _, err := e.principal.BrokerOAuth(e.req(http.MethodGet, oauthTestAPIPrefix)); err != nil {
+			t.Fatalf("call after evicted fresh 401: %v", err)
+		}
+		if e.tokenCalls.Load() != 2 {
+			t.Fatalf("tokenCalls after fresh-401 eviction = %d, want 2", e.tokenCalls.Load())
 		}
 	})
 
@@ -1685,6 +1695,102 @@ func TestOAuthSecurityReviewRegressions(t *testing.T) {
 		}
 		if len(dialed) != 1 || dialed[0] != "1.1.1.1:443" {
 			t.Fatalf("dialed = %v, want [1.1.1.1:443] (pinned token_url IP, ignoring HTTPS_PROXY)", dialed)
+		}
+	})
+
+	t.Run("concurrent-cross-session-rotation-rejected-despite-same-gen", func(t *testing.T) {
+		e := newOAuthTestEnv(t, oauthAuthBasic, "", http.MethodGet)
+		defer e.s.Lock()
+
+		// Open a second unlocked session against the same vault file.
+		s2, err := Unlock(e.path, e.pass, nil)
+		if err != nil {
+			t.Fatalf("Unlock s2: %v", err)
+		}
+		defer s2.Lock()
+		s2.clock = e.s.clock
+		s2.resolve = e.s.resolve
+		s2.httpDo = e.s.httpDo
+		p2, err := s2.Agent(e.agentID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rtWinner := "RtSession2Winner_" + randHex(t, 12)
+		rtStale := "RtSession1Stale_" + randHex(t, 12)
+		atWinner := "AtSession2_" + randHex(t, 12)
+		atStale := "AtSession1_" + randHex(t, 12)
+
+		var callN atomic.Int32
+		e.tokenHandler = func(w http.ResponseWriter, _ *http.Request) {
+			n := callN.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				// While s1's token roundTrip is in flight, s2 completes a
+				// rotation (preserving credential.Gen) and commits rtWinner.
+				if _, err := p2.BrokerOAuth(e.req(http.MethodGet, oauthTestAPIPrefix)); err != nil {
+					t.Errorf("s2 concurrent BrokerOAuth: %v", err)
+				}
+				_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600,"refresh_token":%q}`, atStale, rtStale)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600,"refresh_token":%q}`, atWinner, rtWinner)
+		}
+
+		// s1 must detect the adopted refresh_token change (despite unchanged Gen),
+		// return ErrConflict, and NOT overwrite rtWinner with rtStale.
+		if _, err := e.principal.BrokerOAuth(e.req(http.MethodGet, oauthTestAPIPrefix)); !errors.Is(err, ErrConflict) {
+			t.Fatalf("s1 delayed rotation: got %v, want ErrConflict", err)
+		}
+		stored, err := e.s.Get(e.credID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wipe(stored.Secret)
+		parsed, err := parseOAuthCredential(stored.Secret)
+		if err != nil || parsed.RefreshToken != rtWinner {
+			t.Fatalf("delayed session overwrote newer refresh token (got err=%v)", err)
+		}
+	})
+
+	t.Run("repeated-rotations-bound-session-redactor-memory", func(t *testing.T) {
+		e := newOAuthTestEnv(t, oauthAuthBasic, "", http.MethodGet)
+		defer e.s.Lock()
+
+		const rotations = 20
+		history := make([]string, 0, rotations+1)
+		history = append(history, e.refreshToken)
+		var rotIdx int
+		e.tokenHandler = func(w http.ResponseWriter, _ *http.Request) {
+			rotIdx++
+			nextRT := fmt.Sprintf("RtBound%02d_%s", rotIdx, randHex(t, 12))
+			history = append(history, nextRT)
+			w.Header().Set("Content-Type", "application/json")
+			// expires_in=0 forces a fresh rotating refresh on every call.
+			_, _ = fmt.Fprintf(w, `{"access_token":"AtBound%02d_%s","token_type":"Bearer","expires_in":0,"refresh_token":%q}`, rotIdx, randHex(t, 8), nextRT)
+		}
+
+		for i := 0; i < rotations; i++ {
+			if _, err := e.principal.BrokerOAuth(e.req(http.MethodGet, oauthTestAPIPrefix)); err != nil {
+				t.Fatalf("rotation %d: %v", i+1, err)
+			}
+		}
+
+		// Current and immediately-previous in-flight refresh tokens stay redacted;
+		// older historical tokens are retired so slot size stays strictly bounded.
+		if !e.s.redactor.Contains([]byte(history[len(history)-1])) {
+			t.Fatal("latest rotated refresh token missing from redactor")
+		}
+		if !e.s.redactor.Contains([]byte(history[len(history)-2])) {
+			t.Fatal("immediately-previous in-flight refresh token missing from redactor")
+		}
+		for i := 0; i < len(history)-2; i++ {
+			if e.s.redactor.Contains([]byte(history[i])) {
+				t.Fatalf("historical refresh token #%d was not retired from redactor", i)
+			}
+		}
+		if slotLen := len(e.s.redactor.slots[e.credID]); slotLen > 4 {
+			t.Fatalf("redactor slot grew to %d entries, want <= 4", slotLen)
 		}
 	})
 }

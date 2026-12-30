@@ -413,16 +413,19 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	if !same {
 		next[i].Lifecycle.UpdatedAt = s.now()
 	}
-	addCredentialSecrets(s.redactor, next[i].Type, secret)
+	setCredentialSecrets(s.redactor, id, next[i].Type, secret, old)
 	rows, err := s.rowsForChange(next, id, actionReplace, actionHealth)
 	if err != nil {
+		setCredentialSecrets(s.redactor, id, next[i].Type, old)
 		wipe(fresh)
 		return Credential{}, s.failConflict(actionReplace, err)
 	}
 	if err := s.commitPlans(rows, next, nil); err != nil {
+		setCredentialSecrets(s.redactor, id, next[i].Type, old)
 		wipe(fresh)
 		return Credential{}, err
 	}
+	setCredentialSecrets(s.redactor, id, next[i].Type, fresh)
 	s.evictOAuthCacheLocked(id)
 	wipe(old)
 	return next[i].public(), nil
