@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -884,16 +883,9 @@ func TestAgentCapAndMCPTOTP(t *testing.T) {
 }
 
 func TestTOTPWithWitness(t *testing.T) {
-	dir := t.TempDir()
-	vaultPath := filepath.Join(dir, "vault.db")
-	witnessDir := filepath.Join(t.TempDir(), "witness")
-	if err := CreateWitnessDir(witnessDir); err != nil {
-		t.Fatal(err)
-	}
-	witnessPath := filepath.Join(witnessDir, "vault.witness")
-	pass := []byte("witness-totp-passphrase-" + randHex(t, 8))
+	env := newWitnessEnv(t)
 
-	s, err := CreateWithWitness(vaultPath, witnessPath, pass, nil)
+	s, err := CreateWithWitness(env.vaultPath, env.witness, env.pass, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -923,7 +915,7 @@ func TestTOTPWithWitness(t *testing.T) {
 		t.Fatalf("witness totp: %+v %v", got, err)
 	}
 	s.Lock()
-	if _, _, err := VerifyAuditWithWitness(vaultPath, witnessPath, pass); err != nil {
+	if _, _, err := VerifyAuditWithWitness(env.vaultPath, env.witness, env.pass); err != nil {
 		t.Fatalf("VerifyAuditWithWitness: %v", err)
 	}
 }
