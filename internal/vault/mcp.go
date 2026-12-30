@@ -166,7 +166,7 @@ func bindMCPEndpoint(cap *AgentCapability, stdio bool) (*MCPEndpoint, error) {
 	}, ep.onTool)
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolInvoke,
-		Description:  "Invoke the exact capability named by handle. http_request and totp_generate accept only handle; http_broker takes method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
+		Description:  "Invoke the exact capability named by handle. http_request and totp_generate accept only handle; http_broker and oauth_broker take method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
 		InputSchema:  json.RawMessage(mcpInvokeInSchema),
 		OutputSchema: json.RawMessage(mcpInvokeOutSchema),
 	}, ep.onTool)
@@ -1947,7 +1947,7 @@ func (h *mcpLog) text() string {
 	return h.buf.String()
 }
 
-const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","ssh_userauth","totp_generate"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"const":"http_broker"}},"required":["methods","injection"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth","totp_generate"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]}]}}]}`
+const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","oauth_broker","ssh_userauth","totp_generate"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"enum":["http_broker","oauth_broker"]}},"required":["methods","injection"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth","totp_generate"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]}]}}]}`
 
 const mcpListInSchema = `{"type":"object","additionalProperties":false,"properties":{}}`
 

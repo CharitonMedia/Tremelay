@@ -39,7 +39,7 @@ const (
 
 // grantOperations is the closed set of capability operations. Secret retrieval
 // is not in the set.
-var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate}
+var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate}
 
 // GrantOperations returns a copy of the operation allowlist.
 func GrantOperations() []string {
@@ -182,6 +182,7 @@ type capabilityView interface {
 	authorizeCapability(agentID, credentialID, operation, resource string) (string, error)
 	brokerHTTP(agentID string, req HTTPBrokerRequest) (HTTPBrokerResponse, error)
 	brokerRequest(agentID string, req HTTPRequest) (HTTPResponse, error)
+	brokerOAuth(agentID string, req HTTPRequest) (HTTPResponse, error)
 	localAttest(agentID string, req LocalAttestRequest) (LocalAttestation, error)
 	generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error)
 }
@@ -231,6 +232,13 @@ func (b agentBinder) brokerRequest(agentID string, req HTTPRequest) (HTTPRespons
 		return HTTPResponse{}, err
 	}
 	return b.s.brokerRequest(agentID, req)
+}
+
+func (b agentBinder) brokerOAuth(agentID string, req HTTPRequest) (HTTPResponse, error) {
+	if err := b.bound(agentID); err != nil {
+		return HTTPResponse{}, err
+	}
+	return b.s.brokerOAuth(agentID, req)
 }
 
 func (b agentBinder) localAttest(agentID string, req LocalAttestRequest) (LocalAttestation, error) {
@@ -306,6 +314,19 @@ func (a *AgentPrincipal) BrokerRequest(req HTTPRequest) (HTTPResponse, error) {
 		return HTTPResponse{}, ErrUnauthenticated
 	}
 	return a.view.brokerRequest(a.id, req)
+}
+
+// BrokerOAuth performs one prefix-scoped HTTP request on an oauth_broker
+// grant. The broker exchanges the stored OAuth refresh token at the
+// credential's token_url, caches the short-lived access token in memory,
+// injects it as Bearer auth, and returns a redacted response projection.
+// Neither the refresh token nor the access token is returned. An http_broker
+// or http_request grant does not authorize this call.
+func (a *AgentPrincipal) BrokerOAuth(req HTTPRequest) (HTTPResponse, error) {
+	if a == nil || a.view == nil {
+		return HTTPResponse{}, ErrUnauthenticated
+	}
+	return a.view.brokerOAuth(a.id, req)
 }
 
 // LocalAttest signs one bounded payload with the vault-held Ed25519 key named
@@ -543,10 +564,17 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 	if err := brokerGrantOK(ops, spec); err != nil {
 		return deny(err)
 	}
+	if err := oauthGrantOK(ops, spec, credType); err != nil {
+		return deny(err)
+	}
 	if err := totpGrantOK(ops, spec, credType); err != nil {
 		return deny(err)
 	}
 	methods, _ := canonicalMethods(spec.HTTPMethods)
+	httpInject := spec.HTTPInject
+	if soleOAuthBroker(ops) {
+		httpInject = InjectBearer
+	}
 	keyID := ""
 	if soleLocalAttest(ops) || soleSSH(ops) {
 		secret, ok := s.copySecret(credID)
@@ -556,6 +584,21 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		keyID, err = attestKeyID(secret)
 		wipe(secret)
 		if err != nil {
+			return deny(ErrInvalid)
+		}
+	}
+	if soleOAuthBroker(ops) {
+		c, ok := s.credByID(credID)
+		if !ok || c.Type != CredTypeOAuth || c.Lifecycle.State != StateActive {
+			return deny(ErrInvalid)
+		}
+		secret, ok := s.copySecret(credID)
+		if !ok {
+			return deny(ErrInvalid)
+		}
+		_, perr := parseOAuthCredential(secret)
+		wipe(secret)
+		if perr != nil {
 			return deny(ErrInvalid)
 		}
 	}
@@ -586,7 +629,7 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		SSHUsername:    spec.SSHUsername,
 		SSHHostKey:     dup(spec.SSHHostKey),
 		HTTPMethods:    methods,
-		HTTPInject:     spec.HTTPInject,
+		HTTPInject:     httpInject,
 		HTTPInjectName: spec.HTTPInjectName,
 	}
 	if spec.CredentialID != "" {
@@ -870,6 +913,9 @@ func (s *Session) authorizeCapability(agentID, credentialID, operation, resource
 	if cause == nil && operation == OpTOTPGenerate {
 		partial, cause = s.screenTOTPSeed(partial)
 	}
+	if cause == nil && operation == OpOAuthBroker {
+		partial, cause = s.screenOAuthCred(partial)
+	}
 	partial.Action = actionAuthorize
 	if err := s.finish(partial, cause); err != nil {
 		return "", err
@@ -1045,7 +1091,7 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		}
 		// A class grant or a grant with no key id is not signing authority.
 		// Checked after the operation so a sign or http grant stays denied_operation.
-		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) {
+		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) || !oauthCredScope(g, op) {
 			credMismatch = preferID(credMismatch, g.ID)
 			continue
 		}
@@ -1361,6 +1407,9 @@ func validateAgentsAndGrants(doc document) error {
 			return err
 		}
 		if err := validateBrokerGrant(g); err != nil {
+			return err
+		}
+		if err := validateOAuthGrant(g, credTypes); err != nil {
 			return err
 		}
 		if err := validateTOTPGrant(g, credTypes); err != nil {

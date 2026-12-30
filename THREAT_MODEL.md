@@ -332,3 +332,27 @@ a validly signed build for that tag, though every signing event is publicly
 recorded in Rekor and cryptographically bound to the exact git commit digest.
 Historical releases (`v1.0.0` through `v1.2.0`) predate provenance signing and
 remain checksum-only; local `make release-dry` builds remain unsigned.
+
+## OAuth refresh-token brokering limits
+
+[ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md) adds `oauth_broker` for
+vault-held `oauth` credentials. Neither the stored refresh token, optional
+client secret, nor the exchanged Bearer access token is returned to agents or
+written to audit rows, logs, errors, or notifications. Both the credential's
+bound `token_url` and the granted API origin enforce canonical public HTTPS,
+public-IP-only DNS pinning, proxy refusal, and redirect refusal; cross-origin
+redirects at `token_url` raise a `redirect_escape`/`critical` `oauth_refresh`
+row without forwarding client credentials or the refresh token. Access tokens
+are cached only in session memory with a 30-second clock-skew margin and
+per-credential singleflight refresh serialization, and are zeroed on `Lock`,
+rekey, replacement, revocation, `401` eviction, or vault reload divergence.
+Provider refresh-token rotation and `invalid_grant` revocation commit
+atomically with `oauth_refresh` audit rows; safe methods (`GET`, `HEAD`) retry
+at most once after a cached-token `401`, while non-idempotent methods never
+replay automatically. API response projection redacts and withholds across all
+active secrets (access token, current/rotated refresh tokens, client secret)
+under the same ADR 0025 literal-redaction residual limits (a hostile upstream
+that intentionally re-encodes or splits a token can bypass literal scanning).
+Cross-process concurrent refreshes against the same vault file remain bounded
+by optimistic compare-and-swap (`ErrStale`); interactive browser login / PKCE
+authorization-code flows are outside this boundary.

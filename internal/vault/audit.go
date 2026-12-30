@@ -36,6 +36,7 @@ const (
 	actionAuthorize          = "capability_authorize"
 	actionCapList            = "capability_list"
 	actionBroker             = "broker_http"
+	actionOAuthRefresh       = "oauth_refresh"
 	actionLocalAttest        = "local_attest"
 	actionSSHUserAuth        = "ssh_userauth"
 	actionTOTPGenerate       = "totp_generate"
@@ -82,6 +83,8 @@ const (
 	resultDeniedDestructive = "denied_destructive"
 	resultUpstreamError     = "upstream_error"
 	resultCompleted         = "completed"
+	resultRotated           = "rotated"
+	resultProviderRevoked   = "provider_revoked"
 	resultDeniedKey         = "denied_key"
 	resultDelivered         = "delivered"
 	resultFailed            = "failed"
@@ -462,7 +465,7 @@ func knownAction(action string) bool {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
-		actionBroker, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
@@ -478,7 +481,7 @@ func noticeAction(action string) bool {
 func capabilityAction(action string) bool {
 	switch action {
 	case actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
-		actionDaemonAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
+		actionDaemonAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
 		return true
 	default:
 		return false
@@ -543,6 +546,7 @@ func validAuditShape(ev auditEvent) error {
 		case ev.Action == actionTOTPGenerate && totpGenerateResult(ev.Result):
 		case ev.Action == actionAuthorize && (ev.Result == resultFailed || ev.Result == resultDeniedKey):
 		case ev.Action == actionBroker && brokerOnlyResult(ev.Result):
+		case ev.Action == actionOAuthRefresh && oauthRefreshResult(ev.Result):
 		default:
 			return ErrAudit
 		}
@@ -601,7 +605,8 @@ func validAuditShape(ev auditEvent) error {
 		case resultDeniedKey, resultFailed:
 			ed25519OK := (ev.Operation == OpLocalArtifactAttest || ev.Operation == OpSSHUserAuth) && ev.CredType == CredTypeEd25519
 			totpOK := ev.Result == resultFailed && ev.Operation == OpTOTPGenerate && ev.CredType == CredTypeTOTP
-			if (!ed25519OK && !totpOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
+			oauthOK := ev.Result == resultFailed && ev.Operation == OpOAuthBroker && ev.CredType == CredTypeOAuth
+			if (!ed25519OK && !totpOK && !oauthOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 				return ErrAudit
 			}
 		default:
@@ -639,6 +644,10 @@ func validAuditShape(ev auditEvent) error {
 		}
 	case actionBroker:
 		if err := validBrokerAudit(ev); err != nil {
+			return err
+		}
+	case actionOAuthRefresh:
+		if err := validOAuthRefreshAudit(ev); err != nil {
 			return err
 		}
 	case actionLocalAttest:
@@ -754,7 +763,31 @@ func brokerOnlyResult(result string) bool {
 }
 
 func brokerOp(op string) bool {
-	return op == OpHTTPRequest || op == OpHTTPBroker
+	return op == OpHTTPRequest || op == OpHTTPBroker || op == OpOAuthBroker
+}
+
+func oauthRefreshResult(result string) bool {
+	switch result {
+	case resultAllowed, resultCompleted, resultRotated, resultProviderRevoked,
+		resultUpstreamError, resultDeniedDestination, resultDeniedRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// validOAuthRefreshAudit keeps OAuth refresh-token exchange rows on fixed
+// codes. Token URLs, refresh tokens, access tokens, client secrets, and
+// provider error descriptions are never audit fields.
+func validOAuthRefreshAudit(ev auditEvent) error {
+	if ev.V != auditCapabilityVersion || ev.Operation != OpOAuthBroker ||
+		ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypeOAuth {
+		return ErrAudit
+	}
+	if !oauthRefreshResult(ev.Result) {
+		return ErrAudit
+	}
+	return nil
 }
 
 func localAttestResult(result string) bool {
@@ -811,6 +844,10 @@ func validAgentCapAudit(ev auditEvent) error {
 			}
 		case OpTOTPGenerate:
 			if ev.CredType != CredTypeTOTP {
+				return ErrAudit
+			}
+		case OpOAuthBroker:
+			if ev.CredType != CredTypeOAuth {
 				return ErrAudit
 			}
 		default:

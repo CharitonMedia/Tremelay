@@ -464,13 +464,18 @@ func (s *Session) agentCapList(agentID string) ([]agentCapSnapshot, error) {
 		if g.AgentID != agentID || !s.capGrantSupported(g) {
 			continue
 		}
-		c, _ := s.credByID(g.CredentialID)
+		c, ok := s.credByID(g.CredentialID)
+		status := s.attestCapStatus(g, now)
+		op := g.Operations[0]
+		if (networkOperation(op) || op == OpSSHUserAuth || op == OpTOTPGenerate) && (!ok || c.Lifecycle.State != StateActive) {
+			status = GrantRevoked
+		}
 		snaps = append(snaps, agentCapSnapshot{
 			agentCapGrant: agentCapGrant{
-				grantID: g.ID, credID: g.CredentialID, keyID: g.KeyID, resource: g.Resource, operation: g.Operations[0], credGen: c.Gen, sshUser: g.SSHUsername, sshHost: string(g.SSHHostKey),
+				grantID: g.ID, credID: g.CredentialID, keyID: g.KeyID, resource: g.Resource, operation: op, credGen: c.Gen, sshUser: g.SSHUsername, sshHost: string(g.SSHHostKey),
 				methods: strings.Join(g.HTTPMethods, ","), inject: formatInjection(grantInjectionOf(g)),
 			},
-			status:  s.attestCapStatus(g, now),
+			status:  status,
 			expires: g.ExpiresAt.UTC(),
 		})
 	}
@@ -935,7 +940,7 @@ func encodeEntry(e capEntry) ([]byte, error) {
 	if e.operation == OpLocalArtifactAttest {
 		fields = append(fields, capWire{id: capFieldKeyID, typ: capTypeString, val: []byte(e.keyID)})
 	}
-	if e.operation == OpHTTPBroker {
+	if brokerStyleOp(e.operation) {
 		fields = append(fields,
 			capWire{id: capFieldHTTPMethods, typ: capTypeString, val: []byte(e.methods)},
 			capWire{id: capFieldInjection, typ: capTypeString, val: []byte(e.injection)},
@@ -1037,11 +1042,11 @@ func decodeCapEntryFields(fields map[byte]capWire) (capEntry, error) {
 	switch op {
 	case OpLocalArtifactAttest:
 		want = 6
-	case OpHTTPBroker:
+	case OpHTTPBroker, OpOAuthBroker:
 		want = 7
 	}
 	if !hok || !ook || !rok || !sok || !eok || len(fields) != want ||
-		kok != (op == OpLocalArtifactAttest) || mok != (op == OpHTTPBroker) || iok != (op == OpHTTPBroker) {
+		kok != (op == OpLocalArtifactAttest) || mok != brokerStyleOp(op) || iok != brokerStyleOp(op) {
 		return capEntry{}, ErrInvalid
 	}
 	exp, ok := canonicalAuditTime(expiry)
@@ -1063,15 +1068,18 @@ func decodeCapEntryFields(fields map[byte]capWire) (capEntry, error) {
 	return entry, nil
 }
 
-// brokerEntryOK validates the disclosed http_broker scope, and keeps those
-// fields off every other operation's entry.
+// brokerEntryOK validates the disclosed http_broker / oauth_broker scope, and
+// keeps those fields off every other operation's entry.
 func brokerEntryOK(e capEntry) bool {
-	if e.operation != OpHTTPBroker {
+	if !brokerStyleOp(e.operation) {
 		return e.methods == "" && e.injection == ""
 	}
 	canonical, ok := canonicalMethods(strings.Split(e.methods, ","))
 	if !ok || strings.Join(canonical, ",") != e.methods {
 		return false
+	}
+	if e.operation == OpOAuthBroker {
+		return e.injection == InjectBearer
 	}
 	_, ok = parseInjection(e.injection)
 	return ok

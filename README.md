@@ -217,8 +217,12 @@ Read this before you trust it with anything.
   second. `tremelay audit archive` moves the old rows to a file you keep; it
   never runs by itself. See
   [docs/vault-lifecycle.md](docs/vault-lifecycle.md#archive-old-audit-rows).
-- **No OAuth refresh brokering, no database session brokering, no browser form
-  fill, no provider-assisted rotation.** These are in
+- **No interactive OAuth login flows, no database session brokering, no browser
+  form fill, no provider-assisted rotation.** OAuth 2.0 refresh-token brokering
+  (`oauth_broker`, [ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md))
+  exchanges vault-held refresh tokens for short-lived Bearer access tokens
+  without exposing either token to agents; obtaining the initial refresh token
+  remains a human control-plane step. The remaining items are in
   [VISION.md](VISION.md) and on the roadmap, not in v1.
 - **No third-party audit.** No independent security review yet. New releases
   built by the release workflow carry keyless Sigstore build provenance bundles

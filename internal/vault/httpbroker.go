@@ -337,8 +337,11 @@ func parseHeaderBlock(block string) (map[string]string, bool) {
 }
 
 // brokerGrantOK validates the http_broker scope fields at issuance.
-// They are required for that operation and forbidden on every other one.
+// They are required for that operation and forbidden on non-broker operations.
 func brokerGrantOK(ops []string, spec GrantSpec) error {
+	if soleOAuthBroker(ops) {
+		return nil
+	}
 	if !soleBroker(ops) {
 		if len(spec.HTTPMethods) != 0 || spec.HTTPInject != "" || spec.HTTPInjectName != "" {
 			return ErrInvalid
@@ -376,8 +379,11 @@ func brokerGrantShape(g grantRecord) bool {
 }
 
 // validateBrokerGrant fails a stored document closed when an http_broker grant
-// lost its scope, or when another operation carries broker scope fields.
+// lost its scope, or when a non-broker operation carries broker scope fields.
 func validateBrokerGrant(g grantRecord) error {
+	if soleOAuthBroker(g.Operations) {
+		return nil
+	}
 	if !soleBroker(g.Operations) {
 		if len(g.HTTPMethods) != 0 || g.HTTPInject != "" || g.HTTPInjectName != "" {
 			return ErrCorrupt
@@ -967,9 +973,45 @@ func bodyNotText(body []byte) bool {
 // and the capped body, both with every credential form removed. A form that
 // survives redaction withholds the whole response rather than disclosing it.
 func projectResponse(inj grantInjection, secret []byte, upstream http.Header, body []byte, truncated bool) (HTTPResponse, error) {
-	forms := credentialForms(inj, secret)
+	return projectResponseSecrets(inj, [][]byte{secret}, upstream, body, truncated)
+}
+
+// projectResponseSecrets extends projectResponse to redact and withhold across
+// multiple active secrets (for example, an OAuth access token, current/rotated
+// refresh tokens, and client secret).
+func projectResponseSecrets(inj grantInjection, secrets [][]byte, upstream http.Header, body []byte, truncated bool) (HTTPResponse, error) {
+	var forms [][]byte
+	var shifted [][]byte
+	appendUnique := func(dst [][]byte, src [][]byte) [][]byte {
+		for _, item := range src {
+			if len(item) == 0 {
+				continue
+			}
+			dup := false
+			for _, existing := range dst {
+				if bytes.Equal(existing, item) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				wipe(item)
+				continue
+			}
+			dst = append(dst, item)
+		}
+		return dst
+	}
+	for _, secret := range secrets {
+		if len(secret) == 0 {
+			continue
+		}
+		forms = appendUnique(forms, credentialForms(inj, secret))
+		shifted = appendUnique(shifted, shiftedBase64(secret))
+	}
+	sort.Slice(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
+	sort.Slice(shifted, func(i, j int) bool { return len(shifted[i]) > len(shifted[j]) })
 	defer wipeForms(forms)
-	shifted := shiftedBase64(secret)
 	defer wipeForms(shifted)
 	out := HTTPResponse{
 		Headers:   projectHeaders(upstream, forms),
