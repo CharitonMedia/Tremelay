@@ -489,6 +489,79 @@ func TestRemoteMCPReleaseBoundaryCertRevocationAndExpiry(t *testing.T) {
 		t.Fatalf("expected 1 upstream request before post-response revocation, got %d", upstreamHits.Load())
 	}
 	session.resolve, session.httpDo = origResolve, origHTTPDo
+
+	// Subtest F: Agent token rotated mid-operation during EnrollmentCheck /
+	// attestFault (after requireAgentToken at entry passed) must fail closed
+	// at the release boundary with ErrUnauthenticated.
+	certRevoked.Store(false)
+	certExpired.Store(false)
+	session.attestFault = func() error {
+		rotated, rerr := session.RotateAgentToken(agent.ID)
+		if rerr != nil {
+			return rerr
+		}
+		Wipe(rotated.Token)
+		return nil
+	}
+	if out, err := capAdapter.Exchange(mustEncodeCapInvoke(t, handles[OpLocalArtifactAttest], []byte("payload-tokrot"))); !errors.Is(err, ErrUnauthenticated) || len(out) != 0 {
+		t.Fatalf("attest mid-op token rotation did not fail closed: out=%x err=%v", out, err)
+	}
+	session.attestFault = nil
+
+	// Re-authenticate with the rotated token (first minting a fresh known token),
+	// then revoke it while an upstream HTTP broker response is in flight: the
+	// post-response release check must withhold the body and return ErrUnauthenticated.
+	rotated2, err := session.RotateAgentToken(agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok2 := append([]byte(nil), rotated2.Token...)
+	Wipe(rotated2.Token)
+	defer Wipe(tok2)
+	principal2, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok2, releaseCheck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capAdapter2, err := BindAgentCapability(principal2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listRaw2, err := capAdapter2.Exchange(mustEncodeCapList(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listResp2, err := decodeCapResponse(listRaw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var httpHandle2 [32]byte
+	for _, e := range listResp2.entries {
+		if e.operation == OpHTTPBroker {
+			httpHandle2 = e.handle
+		}
+	}
+	reqMsg2, err := encodeBrokerInvoke(httpHandle2, HTTPRequest{Method: http.MethodGet, Path: "/v1/items"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	session.httpDo = func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Scheme = "https"
+		cloned.URL.Host = strings.TrimPrefix(upstream.URL, "https://")
+		cloned.RequestURI = ""
+		resp, err := upstream.Client().Do(cloned)
+		if rerr := session.RevokeAgentToken(agent.ID); rerr != nil {
+			t.Errorf("RevokeAgentToken during upstream response: %v", rerr)
+		}
+		return resp, err
+	}
+	if out, err := capAdapter2.Exchange(reqMsg2); !errors.Is(err, ErrUnauthenticated) || len(out) != 0 {
+		t.Fatalf("http_broker mid-response token revocation did not withhold response: out=%x err=%v", out, err)
+	}
+	session.resolve, session.httpDo = origResolve, origHTTPDo
 }
 
 // TestRemoteMCPHTTPBrokerMatchingUpstream verifies RM-01 end-to-end with a
