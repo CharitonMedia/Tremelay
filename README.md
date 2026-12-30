@@ -218,8 +218,12 @@ Read this before you trust it with anything.
   never runs by itself. See
   [docs/vault-lifecycle.md](docs/vault-lifecycle.md#archive-old-audit-rows).
 - **No OAuth refresh brokering, no database session brokering, no browser form
-  fill, no provider-assisted rotation.** These are in
-  [VISION.md](VISION.md) and on the roadmap, not in v1.
+  fill.** These are in [VISION.md](VISION.md) and on the roadmap, not in v1.
+  Provider-assisted rotation (`tremelay credential rotate`,
+  [ADR 0037](docs/adr/0037-provider-assisted-rotation.md)) is available on the
+  human control plane behind a general `RotationProvider` interface with
+  Cloudflare User API Tokens (`cloudflare_api_token`) as the first built-in
+  provider.
 - **No third-party audit.** No independent security review yet. New releases
   built by the release workflow carry keyless Sigstore build provenance bundles
   ([ADR 0031](docs/adr/0031-release-provenance.md)); historical releases

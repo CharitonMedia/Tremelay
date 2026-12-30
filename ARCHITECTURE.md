@@ -168,3 +168,20 @@ pinning), and both local MCP profiles including `tremelay daemon`. Two-phase
 version-2 `totp_generate` audit rows commit `allowed` before code computation
 and `completed` before release; neither the seed nor the 6-digit code enters
 audit rows, logs, errors, or notifications.
+
+## Provider-assisted credential rotation
+
+[ADR 0037](docs/adr/0037-provider-assisted-rotation.md) adds a human
+control-plane `RotationProvider` interface and `tremelay credential rotate`
+command implementing overlap-safe rotation (Invariant 9): mint replacement,
+durably stage encrypted candidate before validation, independently validate
+the candidate, atomically promote with `Gen`/`UpdatedAt`/health reassessment,
+revoke predecessor, and clear pending state. Crash recovery across restarts is
+backed by a 3-phase encrypted pending record (`staged`, `revoking`, `cleanup`)
+with `--resume`, `--abort`, and `--abandon` controls. The first built-in
+provider (`cloudflare_api_token`) rotates Cloudflare User API Tokens over
+`https://api.cloudflare.com` using Tremelay's pinned HTTPS transport
+(`RotationHTTPClient`) with SSRF, DNS-pinning, proxy-refusal, and
+redirect-refusal controls and zero new dependencies. Rotation uses version-4
+`credential_rotate` audit rows, integrates atomically with ADR 0034 rollback
+witnesses, and is never exposed to agents, MCP, or daemon sockets.

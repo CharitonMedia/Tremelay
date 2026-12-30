@@ -308,6 +308,33 @@ code already released within its 30-second window; repeated calls in the same
 window return the same code with a separate `allowed`/`completed` audit pair.
 Code accuracy depends on host clock accuracy.
 
+## Provider-assisted credential rotation limits
+
+[ADR 0037](docs/adr/0037-provider-assisted-rotation.md) adds human-only
+provider-assisted rotation behind `RotationProvider` with
+`cloudflare_api_token` as the first built-in provider. Rotation is never
+exposed to agents, MCP, or daemon sockets. Every provider HTTP request runs
+through `RotationHTTPClient` under the broker's HTTPS-only, public-DNS,
+pinned-IP, no-proxy, and no-redirect controls, and secrets (old, candidate,
+management) are redacted, wiped on transition/lock, and absent from plaintext
+audit rows, logs, errors, and CLI output. Invariant 9 is enforced by staging
+the minted candidate before validation, refusing to promote or revoke the
+predecessor if validation fails, and promoting atomically before calling
+`Revoke`.
+
+Remaining limits: a hard process crash (`SIGKILL`/power loss) *after* the
+provider mints a replacement and *before* the vault commits `staged` leaves an
+unrecorded provider token that must be inspected out-of-band (the old
+credential stays active; non-fatal staging commit errors attempt best-effort
+candidate revocation). During `staged` and `revoking`, two valid credentials
+coexist at the provider by design until completion or abort; persistent
+revocation failure leaves the predecessor valid until `--resume` succeeds or
+the owner revokes it at the provider. `cloudflare_api_token` clones existing
+token `policies` and `condition` JSON verbatim and does not audit provider IAM
+semantics; self-rotation requires token-edit permission, while narrow tokens
+require `--auth-credential`. Automated verification uses synthetic local TLS
+fixtures and disposable credentials, not live provider accounts.
+
 ## Signed release provenance limits
 
 [ADR 0031](docs/adr/0031-release-provenance.md) amends
