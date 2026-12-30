@@ -290,3 +290,20 @@ work joins; a later Serve requires fresh binding. No automatic retry is permitte
 after ambiguous output. Existing host-key/username enforcement and replay limits
 remain unchanged. This proves neither remote login nor command/channel policy.
 Remote principal authentication is not added.
+
+## TOTP code generation limits
+
+[ADR 0035](docs/adr/0035-totp-generate.md) adds `totp_generate` for vault-held
+Base32 `totp` seeds. An exact single-operation credential-ID grant authorizes
+generating the current 6-digit RFC 6238 (SHA-1, 30-second) code on the trusted
+session clock; callers cannot supply a clock, algorithm, digit count, period,
+or seed, and `otpauth://` URIs are rejected. The seed never leaves the vault
+and remains registered in `Session.redactor`. The 6-digit code is intentionally
+returned to the authorized agent and is not added to `Session.redactor` or
+`http_broker` redaction (to prevent unbounded state growth and false-positive
+redaction of arbitrary 6-digit numbers), while secret-free dataflow by
+construction keeps it out of audit rows, logs, errors, notifications, and
+storage. Revocation and expiry stop subsequent generations but cannot recall a
+code already released within its 30-second window; repeated calls in the same
+window return the same code with a separate `allowed`/`completed` audit pair.
+Code accuracy depends on host clock accuracy.

@@ -239,6 +239,9 @@ func TestNoGetSecretMethod(t *testing.T) {
 	if _, ok := sessionType.MethodByName("SSHAgent"); ok {
 		t.Fatal("human session exports the SSH agent conversation")
 	}
+	if _, ok := sessionType.MethodByName("GenerateTOTP"); ok {
+		t.Fatal("human session exports TOTP generation")
+	}
 	for _, typ := range []reflect.Type{sessionType, reflect.TypeOf(&AgentPrincipal{})} {
 		for i := 0; i < typ.NumMethod(); i++ {
 			name := strings.ToLower(typ.Method(i).Name)
@@ -248,7 +251,7 @@ func TestNoGetSecretMethod(t *testing.T) {
 		}
 	}
 	typ := reflect.TypeOf(&AgentPrincipal{})
-	if typ.NumMethod() != 7 {
+	if typ.NumMethod() != 8 {
 		t.Fatalf("agent method count %d", typ.NumMethod())
 	}
 	for i := 0; i < typ.NumMethod(); i++ {
@@ -389,6 +392,44 @@ func TestNoGetSecretMethod(t *testing.T) {
 			}
 			if m.Type.Out(0) != reflect.TypeOf(&SSHAgent{}) {
 				t.Fatal(m.Type.Out(0))
+			}
+		case "GenerateTOTP":
+			if m.Type.NumIn() != 2 || m.Type.NumOut() != 2 {
+				t.Fatalf("GenerateTOTP signature in %d out %d", m.Type.NumIn(), m.Type.NumOut())
+			}
+			req := m.Type.In(1)
+			if req != reflect.TypeOf(TOTPGenerateRequest{}) || req.NumField() != 2 {
+				t.Fatalf("totp request %s", req)
+			}
+			for j := 0; j < req.NumField(); j++ {
+				f := req.Field(j)
+				if f.Type.Kind() != reflect.String {
+					t.Fatal(f.Name)
+				}
+				switch f.Name {
+				case "CredentialID", "Resource":
+				default:
+					t.Fatal(f.Name)
+				}
+			}
+			resp := m.Type.Out(0)
+			if resp != reflect.TypeOf(TOTPCode{}) || resp.NumField() != 2 {
+				t.Fatalf("totp response %s", resp)
+			}
+			for j := 0; j < resp.NumField(); j++ {
+				f := resp.Field(j)
+				switch f.Name {
+				case "Code":
+					if f.Type.Kind() != reflect.String {
+						t.Fatal(f.Name)
+					}
+				case "ExpiresAt":
+					if f.Type != reflect.TypeOf(time.Time{}) {
+						t.Fatal(f.Name)
+					}
+				default:
+					t.Fatal(f.Name)
+				}
 			}
 		default:
 			t.Fatal(m.Name)
