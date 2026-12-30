@@ -230,6 +230,9 @@ func TestNoGetSecretMethod(t *testing.T) {
 	if _, ok := sessionType.MethodByName("BrokerRequest"); ok {
 		t.Fatal("human session exports the prefix-scoped broker")
 	}
+	if _, ok := sessionType.MethodByName("BrokerOAuth"); ok {
+		t.Fatal("human session exports the OAuth broker")
+	}
 	if _, ok := sessionType.MethodByName("LocalAttest"); ok {
 		t.Fatal("human session exports local attestation")
 	}
@@ -251,7 +254,7 @@ func TestNoGetSecretMethod(t *testing.T) {
 		}
 	}
 	typ := reflect.TypeOf(&AgentPrincipal{})
-	if typ.NumMethod() != 8 {
+	if typ.NumMethod() != 9 {
 		t.Fatalf("agent method count %d", typ.NumMethod())
 	}
 	for i := 0; i < typ.NumMethod(); i++ {
@@ -297,9 +300,9 @@ func TestNoGetSecretMethod(t *testing.T) {
 			if field.Name != "StatusCode" || field.Type.Kind() != reflect.Int {
 				t.Fatalf("broker response field %s", field.Name)
 			}
-		case "BrokerRequest":
+		case "BrokerRequest", "BrokerOAuth":
 			if m.Type.NumIn() != 2 || m.Type.NumOut() != 2 {
-				t.Fatalf("BrokerRequest signature in %d out %d", m.Type.NumIn(), m.Type.NumOut())
+				t.Fatalf("%s signature in %d out %d", m.Name, m.Type.NumIn(), m.Type.NumOut())
 			}
 			req := m.Type.In(1)
 			if req != reflect.TypeOf(HTTPRequest{}) || req.NumField() != 7 {

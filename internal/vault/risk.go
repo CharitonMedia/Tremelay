@@ -348,6 +348,18 @@ func baseClass(ev auditEvent) Classification {
 			return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
 		}
 	}
+	if ev.Action == actionOAuthRefresh {
+		switch ev.Result {
+		case resultAllowed, resultCompleted, resultRotated, resultUpstreamError:
+			return Classification{Class: ClassRoutine, Severity: SeverityInfo}
+		case resultDeniedRedirect:
+			return Classification{Class: ClassRedirectEscape, Severity: SeverityCritical}
+		case resultDeniedDestination, resultProviderRevoked:
+			return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
+		default:
+			return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
+		}
+	}
 	switch ev.Result {
 	case resultAllowed, resultCompleted, resultUpstreamError:
 		return Classification{Class: ClassRoutine, Severity: SeverityInfo}

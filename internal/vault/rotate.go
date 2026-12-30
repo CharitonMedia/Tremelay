@@ -1172,15 +1172,27 @@ func wipeRotation(r *rotationRecord) {
 	}
 }
 
-func addCredentialSecrets(red *Redactor, creds []credential) {
+func registerCredentialSecrets(red *Redactor, creds []credential, retain bool) {
 	if red == nil {
 		return
 	}
+	var keepSlots map[string]struct{}
+	if retain {
+		keepSlots = make(map[string]struct{}, len(creds))
+	}
 	for i := range creds {
-		red.Add(creds[i].Secret)
-		if creds[i].Rotation != nil && creds[i].Rotation.Pending != nil && len(creds[i].Rotation.Pending.CandidateSecret) > 0 {
-			red.Add(creds[i].Rotation.Pending.CandidateSecret)
+		c := creds[i]
+		if retain {
+			keepSlots[c.ID] = struct{}{}
 		}
+		if c.Rotation != nil && c.Rotation.Pending != nil && len(c.Rotation.Pending.CandidateSecret) > 0 {
+			setCredentialSecrets(red, c.ID, c.Type, c.Secret, c.Rotation.Pending.CandidateSecret)
+		} else {
+			setCredentialSecrets(red, c.ID, c.Type, c.Secret)
+		}
+	}
+	if retain {
+		red.RetainSlots(keepSlots)
 	}
 }
 

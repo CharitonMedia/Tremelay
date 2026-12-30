@@ -169,6 +169,26 @@ version-2 `totp_generate` audit rows commit `allowed` before code computation
 and `completed` before release; neither the seed nor the 6-digit code enters
 audit rows, logs, errors, or notifications.
 
+## OAuth 2.0 refresh-token brokering
+
+[ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md) adds the
+`oauth_broker` grant operation for vault-held `oauth` credentials. Each
+encrypted `oauth` credential binds its canonical public HTTPS `token_url`,
+`client_id`, optional `client_secret` / `client_auth` (`basic`, `post`, or
+`none`), `refresh_token`, and optional `scope`. On an authorized prefix-scoped
+API call, the broker exchanges the refresh token at `token_url` over the
+existing public-IP-pinned, proxy-refusing, redirect-refusing transport, caches
+the short-lived Bearer access token in process memory only (with a 30-second
+clock-skew margin and singleflight refresh serialization), injects it as
+`Authorization: Bearer`, and returns the ADR 0025 response projection redacted
+against all active secrets (access token, current and rotated refresh tokens,
+and client secret). Neither token is retrievable by agents. Provider refresh-
+token rotation and `invalid_grant` provider-side revocation commit atomically
+with version-2 `oauth_refresh` audit rows (including rollback-witness
+finalization under ADR 0034). The operation reuses `HTTPRequest`/`HTTPResponse`
+on `AgentPrincipal.BrokerOAuth` and the existing `http_broker` wire shape on
+`AgentCapability`, local MCP profiles, and `tremelay daemon`.
+
 ## Provider-assisted credential rotation
 
 [ADR 0037](docs/adr/0037-provider-assisted-rotation.md) adds a human
