@@ -272,8 +272,8 @@ func TestRemoteMCPRealNetNSIntegration(t *testing.T) {
 
 	tokStageA := filepath.Join(stageDir, "agent-a.token")
 	tokStageB := filepath.Join(stageDir, "agent-b.token")
-	agentAID := runAsOK(t, brokerUID, brokerGID, brokerEnv, tremelayBin, "agent", "create", "--path", vaultPath, "--witness", witnessPath, "--label", "netns-a", "--token-file", tokStageA)
-	agentBID := runAsOK(t, brokerUID, brokerGID, brokerEnv, tremelayBin, "agent", "create", "--path", vaultPath, "--witness", witnessPath, "--label", "netns-b", "--token-file", tokStageB)
+	agentAID := strings.Fields(runAsOK(t, brokerUID, brokerGID, brokerEnv, tremelayBin, "agent", "create", "--path", vaultPath, "--witness", witnessPath, "--label", "netns-a", "--token-file", tokStageA))[0]
+	agentBID := strings.Fields(runAsOK(t, brokerUID, brokerGID, brokerEnv, tremelayBin, "agent", "create", "--path", vaultPath, "--witness", witnessPath, "--label", "netns-b", "--token-file", tokStageB))[0]
 
 	derA, pubA := newEd25519Fixture(t)
 	derB, pubB := newEd25519Fixture(t)
@@ -368,6 +368,9 @@ func TestRemoteMCPRealNetNSIntegration(t *testing.T) {
 			"client_ca_file":   clientCAPath,
 		},
 		"enrollment_registry": regPath,
+		"limits": map[string]any{
+			"session_idle_timeout": "2m",
+		},
 	})
 	writeOwned(cfgPath, cfgBytes, brokerUID, brokerGID, 0o400)
 
