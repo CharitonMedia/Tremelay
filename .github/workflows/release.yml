@@ -91,6 +91,7 @@ jobs:
           SOURCE_DIGEST: ${{ github.sha }}
           SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/release.yml
           GH_TOKEN: ""
+          GITHUB_TOKEN: ""
         run: |
           set -eu
           bundle="dist/release/tremelay_${TREMELAY_VERSION}.sigstore.json"
@@ -123,7 +124,8 @@ jobs:
               --deny-self-hosted-runners
           done
 
-          # 3. Adversarial negative checks: tampered bytes, wrong ref, and wrong workflow MUST fail.
+          # 3. Adversarial negative checks: tampered bytes, wrong ref, wrong workflow,
+          # and unauthorized repo MUST fail.
           tampered=$(mktemp)
           trap 'rm -f "$tampered"' EXIT
           cp "dist/release/tremelay_${TREMELAY_VERSION}_linux_amd64.tar.gz" "$tampered"

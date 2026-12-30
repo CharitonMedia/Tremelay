@@ -54,6 +54,7 @@ func TestREADMEAndSecurityDocsReleaseVerification(t *testing.T) {
 		"--deny-self-hosted-runners",
 		"--bundle tremelay_<version>.sigstore.json",
 		"cosign verify-blob-attestation FILE",
+		"--new-bundle-format",
 		"--certificate-identity \"https://github.com/CharitonMedia/Tremelay/.github/workflows/release.yml@refs/tags/<version>\"",
 		"--certificate-oidc-issuer \"https://token.actions.githubusercontent.com\"",
 	} {
@@ -154,6 +155,7 @@ func TestReleaseWorkflowGateAndProvenanceInvariants(t *testing.T) {
 		"--deny-self-hosted-runners",
 		"refs/tags/v0.0.0-wrong",
 		"example/unauthorized",
+		"GITHUB_TOKEN: \"\"",
 	} {
 		if !strings.Contains(rel, want) {
 			t.Errorf("release.yml missing required gate/provenance/verification line %q", want)

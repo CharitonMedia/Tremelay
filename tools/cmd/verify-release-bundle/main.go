@@ -23,6 +23,10 @@ func main() {
 	flag.StringVar(&want.SourceDigest, "source-digest", "", "expected 40-hex git commit SHA")
 	flag.Parse()
 
+	if flag.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "verify-release-bundle: unexpected positional arguments: %v\n", flag.Args())
+		os.Exit(2)
+	}
 	if bundlePath == "" || releaseDir == "" {
 		fmt.Fprintln(os.Stderr, "verify-release-bundle: -bundle and -release-dir are required")
 		os.Exit(2)
@@ -31,5 +35,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "verify-release-bundle: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("verify-release-bundle: ok (%s, 26 subjects verified against %s)\n", bundlePath, releaseDir)
+	expected, err := release.ExpectedReleaseFiles(want.Version)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "verify-release-bundle: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("verify-release-bundle: ok (%s, %d subjects verified against %s)\n", bundlePath, len(expected), releaseDir)
 }

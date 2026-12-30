@@ -80,13 +80,13 @@ executes two complementary checks:
    or duplicate subjects) whose SHA-256 digests match the files on disk.
 2. **Cryptographic verification via `gh attestation verify --bundle`** (positive
    and negative):
-   - Verifies representative built artifacts (Linux `.tar.gz`, Windows `.zip`,
-     `.mcpb`, `.cdx.json`, `SHA256SUMS`, and `server.json`) against the
+   - Verifies all 26 built release files individually (4 `.tar.gz`, 2 `.zip`,
+     6 `.mcpb`, 12 `.cdx.json`, `SHA256SUMS`, and `server.json`) against the
      exported bundle with `--repo`, `--signer-workflow`, `--source-ref`,
      `--source-digest`, and `--deny-self-hosted-runners`.
    - Verifies that a 1-byte tampered copy fails verification, a mismatched
-     `--source-ref` fails verification, and a mismatched `--signer-workflow`
-     fails verification.
+     `--source-ref` fails verification, a mismatched `--signer-workflow` fails
+     verification, and an unauthorized `--repo` fails verification.
 
 The Go validator is a structural/completeness complement and MUST NOT replace
 full cryptographic Sigstore verification (`gh attestation verify` or `cosign`).

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -31,23 +32,23 @@ const (
 
 // Fulcio X.509 v2 certificate extension OIDs (UTF8String encoded).
 var (
-	oidFulcioIssuerV2           = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}
-	oidFulcioBuildSignerURI     = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 9}
-	oidFulcioBuildSignerDigest  = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 10}
-	oidFulcioRunnerEnvironment  = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 11}
-	oidFulcioSourceRepoURI      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 12}
-	oidFulcioSourceRepoDigest   = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 13}
-	oidFulcioSourceRepoRef      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 14}
-	validReleaseVersionRe       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-	validSHA256HexRe            = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	validGitCommitHexRe         = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	oidFulcioIssuerV2          = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}
+	oidFulcioBuildSignerURI    = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 9}
+	oidFulcioBuildSignerDigest = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 10}
+	oidFulcioRunnerEnvironment = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 11}
+	oidFulcioSourceRepoURI     = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 12}
+	oidFulcioSourceRepoDigest  = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 13}
+	oidFulcioSourceRepoRef     = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 14}
+	validReleaseVersionRe      = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	validSHA256HexRe           = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	validGitCommitHexRe        = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // BundleExpectations defines policy assertions validated against a Sigstore v0.3
 // provenance bundle. This validator checks bundle format, certificate identity
-// claims, transparency-log presence, and exact 26-subject digest completeness;
-// it complements (and never replaces) cryptographic verification via
-// `gh attestation verify` or `cosign verify-blob-attestation`.
+// claims, transparency-log presence, directory cleanliness, and exact 26-subject
+// digest completeness; it complements (and never replaces) cryptographic
+// verification via `gh attestation verify` or `cosign verify-blob-attestation`.
 type BundleExpectations struct {
 	Version        string
 	Repo           string // e.g. "CharitonMedia/Tremelay"
@@ -67,6 +68,13 @@ type verificationMaterial struct {
 	PublicKey            json.RawMessage   `json:"publicKey"`
 	X509CertificateChain json.RawMessage   `json:"x509CertificateChain"`
 	TlogEntries          []json.RawMessage `json:"tlogEntries"`
+}
+
+type tlogEntry struct {
+	LogIndex string `json:"logIndex"`
+	LogID    *struct {
+		KeyID string `json:"keyId"`
+	} `json:"logId"`
 }
 
 type x509Certificate struct {
@@ -92,6 +100,15 @@ type inTotoStatement struct {
 type inTotoSubject struct {
 	Name   string            `json:"name"`
 	Digest map[string]string `json:"digest"`
+}
+
+// ExpectedBundleFilename returns the canonical exported Sigstore bundle filename
+// for a given release version.
+func ExpectedBundleFilename(version string) (string, error) {
+	if !validReleaseVersionRe.MatchString(version) {
+		return "", fmt.Errorf("invalid release version %q", version)
+	}
+	return fmt.Sprintf("tremelay_%s.sigstore.json", version), nil
 }
 
 // ExpectedReleaseFiles returns the exact sorted list of 26 release files that
@@ -128,8 +145,17 @@ func ExpectedReleaseFiles(version string) ([]string, error) {
 	return files, nil
 }
 
-// ValidateBundleFile reads bundlePath (bounded to 1 MiB) and runs ValidateBundle.
+// ValidateBundleFile reads bundlePath (must be a regular non-symlink file,
+// bounded to 1 MiB) and runs ValidateBundle.
 func ValidateBundleFile(bundlePath, releaseDir string, want BundleExpectations) error {
+	info, err := os.Lstat(bundlePath)
+	if err != nil {
+		return fmt.Errorf("stat bundle: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("bundle %q must be a regular file (mode %s)", bundlePath, info.Mode())
+	}
+
 	f, err := os.Open(bundlePath)
 	if err != nil {
 		return fmt.Errorf("open bundle: %w", err)
@@ -146,8 +172,9 @@ func ValidateBundleFile(bundlePath, releaseDir string, want BundleExpectations) 
 	return ValidateBundle(data, releaseDir, want)
 }
 
-// ValidateBundle performs strict structural, Fulcio certificate-claim, and
-// 26-subject digest completeness validation on a Sigstore v0.3 provenance bundle.
+// ValidateBundle performs strict structural, Fulcio certificate-claim,
+// directory cleanliness, and 26-subject digest completeness validation on a
+// Sigstore v0.3 provenance bundle.
 func ValidateBundle(bundleBytes []byte, releaseDir string, want BundleExpectations) error {
 	if len(bundleBytes) == 0 {
 		return errors.New("bundle is empty")
@@ -165,6 +192,10 @@ func ValidateBundle(bundleBytes []byte, releaseDir string, want BundleExpectatio
 	if err != nil {
 		return err
 	}
+	bundleFilename, err := ExpectedBundleFilename(want.Version)
+	if err != nil {
+		return err
+	}
 
 	var b sigstoreBundle
 	dec := json.NewDecoder(bytes.NewReader(bundleBytes))
@@ -178,14 +209,17 @@ func ValidateBundle(bundleBytes []byte, releaseDir string, want BundleExpectatio
 	if b.MediaType != SigstoreBundleV03MediaType {
 		return fmt.Errorf("unsupported bundle mediaType %q, want %q", b.MediaType, SigstoreBundleV03MediaType)
 	}
-	if len(b.VerificationMaterial.PublicKey) > 0 && string(bytes.TrimSpace(b.VerificationMaterial.PublicKey)) != "null" {
+	if isNonNullJSON(b.VerificationMaterial.PublicKey) {
 		return errors.New("bundle must not use raw publicKey verificationMaterial")
+	}
+	if isNonNullJSON(b.VerificationMaterial.X509CertificateChain) {
+		return errors.New("bundle must not include legacy x509CertificateChain verificationMaterial")
 	}
 	if b.VerificationMaterial.Certificate == nil || b.VerificationMaterial.Certificate.RawBytes == "" {
 		return errors.New("bundle missing X.509 signing certificate")
 	}
-	if len(b.VerificationMaterial.TlogEntries) == 0 {
-		return errors.New("bundle missing Rekor transparency log entries")
+	if err := validateTlogEntries(b.VerificationMaterial.TlogEntries); err != nil {
+		return err
 	}
 
 	certDER, err := base64.StdEncoding.DecodeString(b.VerificationMaterial.Certificate.RawBytes)
@@ -210,8 +244,12 @@ func ValidateBundle(bundleBytes []byte, releaseDir string, want BundleExpectatio
 		if s.Sig == "" {
 			return fmt.Errorf("dsseEnvelope signature[%d] is empty", i)
 		}
-		if _, err := base64.StdEncoding.DecodeString(s.Sig); err != nil {
+		sigBytes, err := base64.StdEncoding.DecodeString(s.Sig)
+		if err != nil {
 			return fmt.Errorf("dsseEnvelope signature[%d] invalid base64: %w", i, err)
+		}
+		if len(sigBytes) == 0 {
+			return fmt.Errorf("dsseEnvelope signature[%d] decoded to empty bytes", i)
 		}
 	}
 
@@ -234,22 +272,43 @@ func ValidateBundle(bundleBytes []byte, releaseDir string, want BundleExpectatio
 		return fmt.Errorf("unexpected statement predicateType %q, want %q", stmt.PredicateType, slsaProvenanceV1Type)
 	}
 
-	return validateSubjectsAgainstDir(stmt.Subject, expectedFiles, releaseDir)
+	return validateSubjectsAgainstDir(stmt.Subject, expectedFiles, bundleFilename, releaseDir)
+}
+
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func validateTlogEntries(entries []json.RawMessage) error {
+	if len(entries) == 0 {
+		return errors.New("bundle missing Rekor transparency log entries")
+	}
+	for i, raw := range entries {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return fmt.Errorf("bundle transparency log entry[%d] must be a JSON object", i)
+		}
+		var e tlogEntry
+		if err := json.Unmarshal(trimmed, &e); err != nil {
+			return fmt.Errorf("bundle transparency log entry[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(e.LogIndex) == "" {
+			return fmt.Errorf("bundle transparency log entry[%d] missing logIndex", i)
+		}
+		if e.LogID == nil || strings.TrimSpace(e.LogID.KeyID) == "" {
+			return fmt.Errorf("bundle transparency log entry[%d] missing logId.keyId", i)
+		}
+	}
+	return nil
 }
 
 func validateFulcioCertificateClaims(cert *x509.Certificate, want BundleExpectations) error {
 	wantSignerURI := "https://github.com/" + want.SignerWorkflow + "@" + want.SourceRef
 	wantRepoURI := "https://github.com/" + want.Repo
 
-	sanMatched := false
-	for _, u := range cert.URIs {
-		if u.String() == wantSignerURI {
-			sanMatched = true
-			break
-		}
-	}
-	if !sanMatched {
-		return fmt.Errorf("certificate SAN URI does not match %q", wantSignerURI)
+	if len(cert.URIs) != 1 || cert.URIs[0].String() != wantSignerURI {
+		return fmt.Errorf("certificate SAN URIs must contain only %q (got %d URI(s))", wantSignerURI, len(cert.URIs))
 	}
 
 	checks := []struct {
@@ -282,23 +341,56 @@ func fulcioUTF8Extension(cert *x509.Certificate, oid asn1.ObjectIdentifier) (str
 		if !ext.Id.Equal(oid) {
 			continue
 		}
-		var val string
-		rest, err := asn1.Unmarshal(ext.Value, &val)
+		var raw asn1.RawValue
+		rest, err := asn1.Unmarshal(ext.Value, &raw)
 		if err != nil {
 			return "", fmt.Errorf("decode ASN.1 UTF8String: %w", err)
 		}
 		if len(rest) != 0 {
 			return "", errors.New("trailing ASN.1 bytes in extension")
 		}
-		return val, nil
+		if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagUTF8String || raw.IsCompound {
+			return "", fmt.Errorf("expected primitive ASN.1 UTF8String (tag %d), got class=%d tag=%d compound=%v",
+				asn1.TagUTF8String, raw.Class, raw.Tag, raw.IsCompound)
+		}
+		if !utf8.Valid(raw.Bytes) {
+			return "", errors.New("extension bytes are not valid UTF-8")
+		}
+		return string(raw.Bytes), nil
 	}
 	return "", errors.New("extension missing")
 }
 
-func validateSubjectsAgainstDir(subjects []inTotoSubject, expectedFiles []string, releaseDir string) error {
+func validateSubjectsAgainstDir(subjects []inTotoSubject, expectedFiles []string, bundleFilename, releaseDir string) error {
 	expectedSet := make(map[string]struct{}, len(expectedFiles))
 	for _, name := range expectedFiles {
 		expectedSet[name] = struct{}{}
+	}
+
+	// Reject any unexpected/unattested files, subdirectories, or symlinks in releaseDir.
+	dirInfo, err := os.Lstat(releaseDir)
+	if err != nil {
+		return fmt.Errorf("stat release dir: %w", err)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("release dir %q must be a directory", releaseDir)
+	}
+	entries, err := os.ReadDir(releaseDir)
+	if err != nil {
+		return fmt.Errorf("read release dir: %w", err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if _, ok := expectedSet[name]; !ok && name != bundleFilename {
+			return fmt.Errorf("unattested unexpected entry %q in release dir", name)
+		}
+		entryInfo, err := os.Lstat(filepath.Join(releaseDir, name))
+		if err != nil {
+			return fmt.Errorf("stat %q: %w", name, err)
+		}
+		if !entryInfo.Mode().IsRegular() {
+			return fmt.Errorf("release dir entry %q must be a regular file (mode %s)", name, entryInfo.Mode())
+		}
 	}
 
 	seen := make(map[string]string, len(subjects))
@@ -325,7 +417,7 @@ func validateSubjectsAgainstDir(subjects []inTotoSubject, expectedFiles []string
 		if !ok {
 			return fmt.Errorf("missing expected subject %q", name)
 		}
-		gotDigest, err := sha256HexFile(filepath.Join(releaseDir, name))
+		gotDigest, err := sha256HexRegularFile(filepath.Join(releaseDir, name))
 		if err != nil {
 			return fmt.Errorf("hash %q: %w", name, err)
 		}
@@ -336,7 +428,14 @@ func validateSubjectsAgainstDir(subjects []inTotoSubject, expectedFiles []string
 	return nil
 }
 
-func sha256HexFile(path string) (string, error) {
+func sha256HexRegularFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("must be a regular file (mode %s)", info.Mode())
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err

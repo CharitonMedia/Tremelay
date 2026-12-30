@@ -130,6 +130,7 @@ gh attestation verify FILE \
   --deny-self-hosted-runners
 
 # With Cosign (no GitHub account or gh CLI required; requires Cosign >= v3.1.3 or >= v2.6.5):
+# (On Cosign v2.6.5+, also pass --new-bundle-format; Cosign v3.1.3+ uses it by default.)
 cosign verify-blob-attestation FILE \
   --bundle tremelay_<version>.sigstore.json \
   --type https://slsa.dev/provenance/v1 \

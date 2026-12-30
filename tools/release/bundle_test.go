@@ -137,7 +137,10 @@ func buildSyntheticBundleJSON(t *testing.T, certDER []byte, subjects []inTotoSub
 				"rawBytes": base64.StdEncoding.EncodeToString(certDER),
 			},
 			"tlogEntries": []any{
-				map[string]any{"logIndex": "123456"},
+				map[string]any{
+					"logIndex": "123456",
+					"logId":    map[string]any{"keyId": "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"},
+				},
 			},
 		},
 		"dsseEnvelope": map[string]any{
@@ -188,12 +191,12 @@ func TestValidateBundlePositive(t *testing.T) {
 	certDER := makeSyntheticFulcioCertDER(t, defaultSyntheticCertOpts())
 	raw := buildSyntheticBundleJSON(t, certDER, subjects, nil)
 
-	bundlePath := filepath.Join(t.TempDir(), "tremelay_v1.3.0.sigstore.json")
+	bundlePath := filepath.Join(dir, "tremelay_v1.3.0.sigstore.json")
 	if err := os.WriteFile(bundlePath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := ValidateBundleFile(bundlePath, dir, defaultExpectations()); err != nil {
-		t.Fatalf("valid synthetic bundle rejected: %v", err)
+		t.Fatalf("valid synthetic bundle inside release dir rejected: %v", err)
 	}
 }
 
@@ -433,6 +436,181 @@ func TestValidateBundleNegativeAndAdversarial(t *testing.T) {
 		err := ValidateBundle(raw, dir, defaultExpectations())
 		if err == nil || !strings.Contains(err.Error(), "missing signatures") {
 			t.Fatalf("expected missing signatures error, got %v", err)
+		}
+	})
+
+	t.Run("whitespace_only_base64_dsse_signature_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		raw := buildSyntheticBundleJSON(t, baseCert(t), subjects, func(doc map[string]any) {
+			doc["dsseEnvelope"].(map[string]any)["signatures"] = []any{
+				map[string]any{"sig": "\n"},
+			}
+		})
+		err := ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "empty bytes") {
+			t.Fatalf("expected empty decoded signature error, got %v", err)
+		}
+	})
+
+	t.Run("legacy_x509_certificate_chain_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		raw := buildSyntheticBundleJSON(t, baseCert(t), subjects, func(doc map[string]any) {
+			vm := doc["verificationMaterial"].(map[string]any)
+			vm["x509CertificateChain"] = map[string]any{"certificates": []any{}}
+		})
+		err := ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "x509CertificateChain") {
+			t.Fatalf("expected x509CertificateChain rejection, got %v", err)
+		}
+	})
+
+	t.Run("null_or_empty_tlog_entry_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			entries []any
+		}{
+			{"null_entry", []any{nil}},
+			{"empty_object", []any{map[string]any{}}},
+			{"missing_log_id", []any{map[string]any{"logIndex": "1"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+				raw := buildSyntheticBundleJSON(t, baseCert(t), subjects, func(doc map[string]any) {
+					vm := doc["verificationMaterial"].(map[string]any)
+					vm["tlogEntries"] = tc.entries
+				})
+				if err := ValidateBundle(raw, dir, defaultExpectations()); err == nil {
+					t.Fatalf("expected tlog entry %s rejection", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("unattested_extra_file_in_release_dir_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		if err := os.WriteFile(filepath.Join(dir, "unattested-extra.bin"), []byte("sneaky"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		raw := buildSyntheticBundleJSON(t, baseCert(t), subjects, nil)
+		err := ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "unattested unexpected entry") {
+			t.Fatalf("expected unattested entry rejection, got %v", err)
+		}
+	})
+
+	t.Run("symlink_in_release_dir_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		raw := buildSyntheticBundleJSON(t, baseCert(t), subjects, nil)
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		serverPath := filepath.Join(dir, "server.json")
+		origBytes, err := os.ReadFile(serverPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, origBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(serverPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, serverPath); err != nil {
+			t.Skipf("symlink creation unavailable on this host: %v", err)
+		}
+		err = ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("expected symlink rejection, got %v", err)
+		}
+	})
+
+	t.Run("build_signer_digest_mismatch_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		opts := defaultSyntheticCertOpts()
+		opts.signerDigest = strings.Repeat("e", 40)
+		raw := buildSyntheticBundleJSON(t, makeSyntheticFulcioCertDER(t, opts), subjects, nil)
+		err := ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "build signer digest") {
+			t.Fatalf("expected build signer digest mismatch, got %v", err)
+		}
+	})
+
+	t.Run("multi_san_uri_certificate_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		opts := defaultSyntheticCertOpts()
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u1, _ := url.Parse(opts.sanURI)
+		u2, _ := url.Parse("https://github.com/attacker/repo/.github/workflows/evil.yml@refs/tags/v1.3.0")
+		utf8Ext := func(oid asn1.ObjectIdentifier, val string) pkix.Extension {
+			b, _ := asn1.MarshalWithParams(val, "utf8")
+			return pkix.Extension{Id: oid, Value: b}
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			NotBefore:    time.Now().Add(-time.Minute),
+			NotAfter:     time.Now().Add(10 * time.Minute),
+			URIs:         []*url.URL{u1, u2},
+			ExtraExtensions: []pkix.Extension{
+				utf8Ext(oidFulcioIssuerV2, opts.issuer),
+				utf8Ext(oidFulcioBuildSignerURI, opts.signerURI),
+				utf8Ext(oidFulcioBuildSignerDigest, opts.signerDigest),
+				utf8Ext(oidFulcioRunnerEnvironment, opts.runnerEnv),
+				utf8Ext(oidFulcioSourceRepoURI, opts.repoURI),
+				utf8Ext(oidFulcioSourceRepoDigest, opts.repoDigest),
+				utf8Ext(oidFulcioSourceRepoRef, opts.repoRef),
+			},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := buildSyntheticBundleJSON(t, der, subjects, nil)
+		err = ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "SAN URIs") {
+			t.Fatalf("expected multi-SAN URI rejection, got %v", err)
+		}
+	})
+
+	t.Run("non_utf8string_asn1_extension_rejected", func(t *testing.T) {
+		dir, subjects := writeSyntheticReleaseDir(t, testReleaseVersion)
+		opts := defaultSyntheticCertOpts()
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u1, _ := url.Parse(opts.sanURI)
+		utf8Ext := func(oid asn1.ObjectIdentifier, val string) pkix.Extension {
+			b, _ := asn1.MarshalWithParams(val, "utf8")
+			return pkix.Extension{Id: oid, Value: b}
+		}
+		printableRunner, err := asn1.MarshalWithParams("github-hosted", "printable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(3),
+			NotBefore:    time.Now().Add(-time.Minute),
+			NotAfter:     time.Now().Add(10 * time.Minute),
+			URIs:         []*url.URL{u1},
+			ExtraExtensions: []pkix.Extension{
+				utf8Ext(oidFulcioIssuerV2, opts.issuer),
+				utf8Ext(oidFulcioBuildSignerURI, opts.signerURI),
+				utf8Ext(oidFulcioBuildSignerDigest, opts.signerDigest),
+				{Id: oidFulcioRunnerEnvironment, Value: printableRunner},
+				utf8Ext(oidFulcioSourceRepoURI, opts.repoURI),
+				utf8Ext(oidFulcioSourceRepoDigest, opts.repoDigest),
+				utf8Ext(oidFulcioSourceRepoRef, opts.repoRef),
+			},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := buildSyntheticBundleJSON(t, der, subjects, nil)
+		err = ValidateBundle(raw, dir, defaultExpectations())
+		if err == nil || !strings.Contains(err.Error(), "UTF8String") {
+			t.Fatalf("expected non-UTF8String ASN.1 rejection, got %v", err)
 		}
 	})
 }
