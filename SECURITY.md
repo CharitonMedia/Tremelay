@@ -1,6 +1,6 @@
 # Security Policy
 
-Tremelay is released security software (v1). Its limits are stated as facts in the README: no independent security audit yet, releases are checksummed but not signed, and brokered response content is not screened for prompt injection (H1).
+Tremelay is released security software (v1). Its limits are stated as facts in the README: no independent security audit yet, new releases built by the release workflow carry keyless Sigstore build provenance bundles ([ADR 0031](docs/adr/0031-release-provenance.md)) while historical releases (`v1.0.0`–`v1.2.0`) remain checksum-only, and brokered response content is not screened for prompt injection (H1).
 
 ## Reporting vulnerabilities
 

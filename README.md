@@ -104,9 +104,44 @@ carries per-platform archives named `tremelay_<version>_<os>_<arch>.tar.gz` (or
 release. It also carries one MCP Bundle per platform,
 `tremelay-mcp_<version>_<os>_<arch>.mcpb`, for clients that install MCP Bundles
 (see the [generic MCP quickstart](docs/quickstarts/generic-mcp.md#install-as-an-mcp-bundle)).
-The release workflow produces GitHub build provenance for new artifacts. Historical releases without attestations remain checksum-only. For a newly attested archive or MCP bundle, verify the exact downloaded file with `gh attestation verify FILE --repo CharitonMedia/Tremelay --signer-workflow CharitonMedia/Tremelay/.github/workflows/release.yml`; also check that the source ref and digest in the verification output match the approved release tag. `make release-dry` builds those artifacts
-locally; see [ADR 0027](docs/adr/0027-release-artifacts.md). Download the archive
-you want and `SHA256SUMS` into one directory, then check that archive by name:
+The release workflow produces keyless Sigstore build provenance for new
+artifacts and ships a downloadable Sigstore bundle
+(`tremelay_<version>.sigstore.json`) covering every archive, MCP bundle, SBOM,
+`SHA256SUMS`, and `server.json` ([ADR 0031](docs/adr/0031-release-provenance.md)).
+Historical releases (`v1.0.0` through `v1.2.0`) predate provenance signing and
+remain checksum-only. For a signed release tag `<version>`, verify the exact
+downloaded archive or MCP bundle in one command — always pinning
+`refs/tags/<version>` so a branch dry-run artifact cannot pass as a release:
+
+```sh
+# With GitHub CLI (online, zero extra downloads):
+gh attestation verify FILE \
+  --repo CharitonMedia/Tremelay \
+  --signer-workflow CharitonMedia/Tremelay/.github/workflows/release.yml \
+  --source-ref refs/tags/<version> \
+  --deny-self-hosted-runners
+
+# With GitHub CLI using the shipped bundle (add --custom-trusted-root trusted_root.jsonl for offline verification):
+gh attestation verify FILE \
+  --bundle tremelay_<version>.sigstore.json \
+  --repo CharitonMedia/Tremelay \
+  --signer-workflow CharitonMedia/Tremelay/.github/workflows/release.yml \
+  --source-ref refs/tags/<version> \
+  --deny-self-hosted-runners
+
+# With Cosign (no GitHub account or gh CLI required; requires Cosign >= v3.1.3 or >= v2.6.5):
+cosign verify-blob-attestation FILE \
+  --bundle tremelay_<version>.sigstore.json \
+  --type https://slsa.dev/provenance/v1 \
+  --certificate-identity "https://github.com/CharitonMedia/Tremelay/.github/workflows/release.yml@refs/tags/<version>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+```
+
+`make release-dry` builds unsigned artifacts locally; see
+[ADR 0027](docs/adr/0027-release-artifacts.md) and
+[ADR 0031](docs/adr/0031-release-provenance.md). To check integrity against
+`SHA256SUMS` (or on historical checksum-only releases), download the archive you
+want and `SHA256SUMS` into one directory, then check that archive by name:
 
 ```sh
 grep tremelay_v1.2.0_linux_amd64.tar.gz SHA256SUMS | sha256sum -c - &&
@@ -184,8 +219,11 @@ Read this before you trust it with anything.
 - **No OAuth refresh brokering, no database session brokering, no browser form
   fill, no TOTP, no provider-assisted rotation.** These are in
   [VISION.md](VISION.md) and on the roadmap, not in v1.
-- **No third-party audit.** No independent security review and no signed releases
-  yet. The audit chain is tamper-evident to *you*; nobody else checkpoints it.
+- **No third-party audit.** No independent security review yet. New releases
+  built by the release workflow carry keyless Sigstore build provenance bundles
+  ([ADR 0031](docs/adr/0031-release-provenance.md)); historical releases
+  (`v1.0.0`–`v1.2.0`) remain checksum-only. The audit chain is tamper-evident
+  to *you*; nobody else checkpoints it.
 - **`credential get` prints the raw secret.** That is the human control plane, by
   design — it is not reachable from any agent interface.
 - **Legacy GitHub issue grants block unlock (H2).** A vault that still holds a

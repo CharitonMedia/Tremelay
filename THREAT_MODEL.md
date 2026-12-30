@@ -290,3 +290,28 @@ work joins; a later Serve requires fresh binding. No automatic retry is permitte
 after ambiguous output. Existing host-key/username enforcement and replay limits
 remain unchanged. This proves neither remote login nor command/channel policy.
 Remote principal authentication is not added.
+
+## Signed release provenance limits
+
+[ADR 0031](docs/adr/0031-release-provenance.md) amends
+[ADR 0027](docs/adr/0027-release-artifacts.md) so `.github/workflows/release.yml`
+gates builds on complete CI (`security-gate`), signs SLSA Build Provenance v1.0
+via `actions/attest-build-provenance` (GitHub Actions OIDC + Sigstore Public
+Good Fulcio + Rekor) over all 26 release files (CLI archives, MCP bundles,
+SBOMs, `SHA256SUMS`, and `server.json`), and exports the self-contained Sigstore
+v0.3 bundle as `tremelay_<version>.sigstore.json` after CI self-verification.
+Repository `contents` remains read-only and publication remains owner-gated.
+
+Verification MUST pin `--source-ref refs/tags/<version>` (or the matching
+`@refs/tags/<version>` certificate identity) so `workflow_dispatch` dry runs on
+non-tag branches cannot verify as an approved release tag, and SHOULD enforce
+`--deny-self-hosted-runners` via `gh attestation verify`. Cosign verifiers MUST
+use `>= v3.1.3` or `>= v2.6.5` (`GHSA-fx35-mq7g-6g98`).
+
+Remaining limits: this model trusts GitHub repository/tag administration, GitHub
+Actions OIDC, GitHub-hosted runners, and Sigstore Public Good roots (Fulcio,
+Rekor, TUF). A compromised maintainer account able to push a `v*` tag can cause
+a validly signed build for that tag, though every signing event is publicly
+recorded in Rekor and cryptographically bound to the exact git commit digest.
+Historical releases (`v1.0.0` through `v1.2.0`) predate provenance signing and
+remain checksum-only; local `make release-dry` builds remain unsigned.
