@@ -192,7 +192,7 @@ func (s *Session) brokerExchange(agentID string, call brokerAttempt) (int, error
 		return 0, err
 	}
 	if call.bound != nil {
-		if err := s.checkExactNetwork(agentID, call, false); err != nil {
+		if err := s.checkExactNetwork(agentID, call, false, true); err != nil {
 			return 0, err
 		}
 	} else if err := s.adoptLocked(); err != nil {
@@ -271,7 +271,7 @@ func (s *Session) brokerExchange(agentID string, call brokerAttempt) (int, error
 		return 0, err
 	}
 	if call.bound != nil {
-		if err := s.checkExactNetwork(agentID, call, false); err != nil {
+		if err := s.checkExactNetwork(agentID, call, false, true); err != nil {
 			return 0, err
 		}
 	} else if s.header.AuditSeq != seq || s.defunct {
@@ -334,7 +334,7 @@ func (s *Session) finishStatus(partial auditEvent, upstream *http.Request, pin n
 	}
 	var status, kind int
 	s.duringCallback(func() { status, kind = takeStatus(resp) })
-	if err := s.checkExactNetwork(partial.AgentID, call, true); err != nil {
+	if err := s.checkExactNetwork(partial.AgentID, call, true, false); err != nil {
 		return 0, err
 	}
 	return s.finishKind(partial, method, status, kind)
@@ -385,7 +385,7 @@ func (s *Session) finishCaptured(partial auditEvent, upstream *http.Request, pin
 	if kind == brokerBodyOK && call.capture(call.injection, secret, resp.Header, body, truncated) != nil {
 		kind = brokerBodyBad
 	}
-	if err := s.checkExactNetwork(partial.AgentID, call, true); err != nil {
+	if err := s.checkExactNetwork(partial.AgentID, call, true, false); err != nil {
 		return 0, err
 	}
 	return s.finishKind(partial, method, status, kind)

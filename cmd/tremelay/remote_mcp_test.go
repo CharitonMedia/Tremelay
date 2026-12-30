@@ -1698,3 +1698,113 @@ func TestRemoteMCPAuditOrderingAndNoSecretLeak(t *testing.T) {
 		t.Fatal("ECDSA P-256 key rejected")
 	}
 }
+
+// TestRemoteMCPSessionReservationConcurrentLifecycle verifies that reserving a
+// session slot during handleBootstrapPOST never publishes a nil entry into
+// s.sessions while concurrent evictIdleSessions, evictSessionsForCert,
+// concurrent cap-bound initialize requests, and Shutdown execute.
+func TestRemoteMCPSessionReservationConcurrentLifecycle(t *testing.T) {
+	t.Run("sweep_cert_evict_and_cap_while_pending", func(t *testing.T) {
+		h := newRemoteTestHarness(t, func(lim *remoteLimits) {
+			lim.MaxSessions = 1
+			lim.MaxSessionsPerPrin = 1
+		}, false)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.srv.beforeNewSession = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+
+		cA := h.clientA()
+		type initOut struct {
+			code int
+			sid  string
+		}
+		resCh := make(chan initOut, 1)
+		go func() {
+			resp, _ := h.postRaw(cA, "", "", initJSON(1), nil)
+			resCh <- initOut{code: resp.StatusCode, sid: resp.Header.Get(remoteMCPHeaderSession)}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for pending session reservation")
+		}
+
+		// Concurrent lifecycle iteration while a reservation is pending must not panic.
+		h.srv.evictIdleSessions()
+		h.srv.evictSessionsForCert(h.fpA)
+
+		// Second concurrent initialize must still observe the pending reservation
+		// and hit the exact global session ceiling (503).
+		respCap, _ := h.postRaw(h.clientB(), "", "", initJSON(2), nil)
+		if respCap.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("concurrent initialize beyond pending cap = %d, want 503", respCap.StatusCode)
+		}
+
+		close(release)
+		out := <-resCh
+		if out.code != http.StatusOK || out.sid == "" {
+			t.Fatalf("first initialize failed: code=%d sid=%q", out.code, out.sid)
+		}
+	})
+
+	t.Run("shutdown_while_reservation_pending", func(t *testing.T) {
+		h := newRemoteTestHarness(t, nil, false)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.srv.beforeNewSession = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+
+		cA := h.clientA()
+		doneInit := make(chan struct{})
+		go func() {
+			defer close(doneInit)
+			req, _ := http.NewRequest(http.MethodPost, h.endpoint, strings.NewReader(initJSON(1)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("Authorization", "Bearer "+hex.EncodeToString(h.tokA))
+			resp, err := cA.Do(req)
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for pending session reservation")
+		}
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			h.srv.Shutdown()
+			h.srv = nil
+		}()
+
+		// Give Shutdown a moment to set s.closed and iterate s.sessions while
+		// the reservation is still pending, then unblock newSession.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+
+		select {
+		case <-shutdownDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown did not complete cleanly with pending reservation")
+		}
+		<-doneInit
+	})
+}

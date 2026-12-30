@@ -202,12 +202,15 @@ func (s *Session) judgeExactNetwork(agentID string, bound agentCapGrant) (auditE
 }
 
 // Recheck after a callback and before both credential transmission and result
-// release. Audit errors are host errors and outrank a routine refusal.
-func (s *Session) checkExactNetwork(agentID string, call brokerAttempt, sent bool) error {
+// release. preSend distinguishes authorization checks preceding a new
+// credential-backed transmission (initial send, OAuth token refresh, OAuth
+// retry send) from post-response checks after the final upstream response.
+// Audit errors are host errors and outrank a routine refusal.
+func (s *Session) checkExactNetwork(agentID string, call brokerAttempt, sent, preSend bool) error {
 	if call.bound == nil {
 		return nil
 	}
-	if !sent && call.releaseCheck != nil {
+	if preSend && call.releaseCheck != nil {
 		if err := s.runReleaseCheckLocked(agentID, call.releaseCheck); err != nil {
 			return err
 		}

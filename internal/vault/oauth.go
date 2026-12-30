@@ -649,7 +649,7 @@ func (s *Session) brokerOAuthUnlockedWithCheck(ctx context.Context, agentID stri
 		return HTTPResponse{}, aerr
 	}
 	if bound != nil {
-		if err := s.checkExactNetwork(agentID, call, false); err != nil {
+		if err := s.checkExactNetwork(agentID, call, false, true); err != nil {
 			return HTTPResponse{}, err
 		}
 	} else if s.header.AuditSeq != seq || s.defunct {
@@ -822,7 +822,7 @@ func (s *Session) executeOAuthAPI(ctx context.Context, agentID string, partial a
 				out = projected
 			}
 		}
-		if err := s.checkExactNetwork(partial.AgentID, call, true); err != nil {
+		if err := s.checkExactNetwork(partial.AgentID, call, true, false); err != nil {
 			wipe(out.Body)
 			return HTTPResponse{}, err
 		}
@@ -865,7 +865,7 @@ func (s *Session) recheckOAuthGrant(agentID string, partial auditEvent, call bro
 		return err
 	}
 	if call.bound != nil {
-		return s.checkExactNetwork(agentID, call, sent)
+		return s.checkExactNetwork(agentID, call, sent, true)
 	}
 	if err := s.adoptLocked(); err != nil {
 		return err

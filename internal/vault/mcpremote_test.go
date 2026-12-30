@@ -558,3 +558,184 @@ func TestRemoteMCPHTTPBrokerMatchingUpstream(t *testing.T) {
 		t.Fatalf("VerifyAudit failed: %v", err)
 	}
 }
+
+// TestRemoteMCPOAuth401RetryReleaseBoundary verifies ADR 0039's
+// credential-release boundary on OAuth 401 refresh/retry paths:
+//  1. If the remote client certificate expires or is revoked while an initial
+//     GET using a cached access token returns 401, the broker MUST NOT send
+//     the OAuth refresh_token/client_secret or a retry API request.
+//  2. If the remote client certificate expires or is revoked while the OAuth
+//     provider token refresh is in flight, the broker MUST NOT transmit the
+//     replacement access token to the API upstream.
+func TestRemoteMCPOAuth401RetryReleaseBoundary(t *testing.T) {
+	runCase := func(t *testing.T, revokeDuring string) {
+		path, pass, session := mustCreate(t, log.New(io.Discard, "", 0))
+		defer session.Lock()
+
+		refreshSecret := "oauth-refresh-sentinel-" + randHex(t, 12)
+		clientSecret := "oauth-client-secret-" + randHex(t, 12)
+		oauthPayload := `{"token_url":"https://auth.example.com/oauth/token","client_id":"cid-1","client_secret":"` + clientSecret + `","client_auth":"post","refresh_token":"` + refreshSecret + `"}`
+		cred, err := session.Put("remote-oauth-cred", CredTypeOAuth, []byte(oauthPayload), PutOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := session.CreateAgent("remote-oauth-agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok := append([]byte(nil), agent.Token...)
+		Wipe(agent.Token)
+		defer Wipe(tok)
+
+		if _, err := session.IssueGrant(GrantSpec{
+			AgentID:     agent.ID,
+			CredentialID: cred.ID,
+			Operations:  []string{OpOAuthBroker},
+			Resource:    "https://api.example.com/v1",
+			HTTPMethods: []string{http.MethodGet},
+			HTTPInject:  InjectBearer,
+			ExpiresAt:   time.Now().UTC().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var certRevoked atomic.Bool
+		var tokenHits atomic.Int32
+		var apiHits atomic.Int32
+
+		session.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+		session.httpDo = func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Host {
+			case "auth.example.com":
+				n := tokenHits.Add(1)
+				if revokeDuring == "refresh" && n == 2 {
+					certRevoked.Store(true)
+				}
+				body := `{"access_token":"tok-gen-` + string(rune('0'+n)) + `","token_type":"Bearer","expires_in":3600}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			case "api.example.com":
+				n := apiHits.Add(1)
+				if n == 1 {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+					}, nil
+				}
+				if n == 2 {
+					if revokeDuring == "initial_401" {
+						certRevoked.Store(true)
+					}
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":"expired"}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"retried":true}`)),
+				}, nil
+			default:
+				return nil, errors.New("unexpected host: " + req.URL.Host)
+			}
+		}
+
+		principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, func() error {
+			if certRevoked.Load() {
+				return errors.New("client cert revoked mid-operation")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		capAdapter, err := BindAgentCapability(principal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listRaw, err := capAdapter.Exchange(mustEncodeCapList(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		listResp, err := decodeCapResponse(listRaw)
+		if err != nil || len(listResp.entries) != 1 {
+			t.Fatalf("List failed: %v %+v", err, listResp)
+		}
+		handle := listResp.entries[0].handle
+
+		reqMsg, err := encodeBrokerInvoke(handle, HTTPRequest{Method: http.MethodGet, Path: "/v1/items"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Call 1 populates the in-memory OAuth access-token cache (1 token hit, 1 API hit).
+		out1, err := capAdapter.Exchange(reqMsg)
+		if err != nil || len(out1) == 0 {
+			t.Fatalf("call 1 failed: err=%v out=%x", err, out1)
+		}
+		resp1, err := decodeCapResponse(out1)
+		if err != nil || resp1.code != "" || resp1.network.status != http.StatusOK {
+			t.Fatalf("call 1 response = %+v, err=%v", resp1, err)
+		}
+		if tokenHits.Load() != 1 || apiHits.Load() != 1 {
+			t.Fatalf("after call 1: tokenHits=%d apiHits=%d, want 1, 1", tokenHits.Load(), apiHits.Load())
+		}
+
+		// Call 2 uses the cached access token, receives 401, and hits revocation.
+		out2, err := capAdapter.Exchange(reqMsg)
+		if !errors.Is(err, ErrUnauthenticated) || len(out2) != 0 {
+			t.Fatalf("call 2 out=%x err=%v, want ErrUnauthenticated", out2, err)
+		}
+
+		switch revokeDuring {
+		case "initial_401":
+			if tokenHits.Load() != 1 {
+				t.Fatalf("OAuth refresh token was transmitted after revocation during 401: tokenHits=%d, want 1", tokenHits.Load())
+			}
+			if apiHits.Load() != 2 {
+				t.Fatalf("OAuth retry API request was transmitted after revocation during 401: apiHits=%d, want 2", apiHits.Load())
+			}
+		case "refresh":
+			if tokenHits.Load() != 2 {
+				t.Fatalf("expected second refresh attempt before mid-refresh revocation: tokenHits=%d, want 2", tokenHits.Load())
+			}
+			if apiHits.Load() != 2 {
+				t.Fatalf("replacement access token was transmitted on retry after mid-refresh revocation: apiHits=%d, want 2", apiHits.Load())
+			}
+		}
+
+		rows, err := session.AuditHistory(AuditFilter{Action: actionRemoteAuth, Limit: auditPageMax})
+		if err != nil {
+			t.Fatalf("AuditHistory failed: %v", err)
+		}
+		sawRemoteDeny := false
+		for _, row := range rows {
+			if row.Result == resultDeniedAgent && row.AgentID == agent.ID {
+				sawRemoteDeny = true
+			}
+		}
+		if !sawRemoteDeny {
+			t.Fatalf("expected remote_auth denied_agent audit row after mid-OAuth revocation; rows=%+v", rows)
+		}
+
+		session.Lock()
+		if _, err := VerifyAudit(path, pass); err != nil {
+			t.Fatalf("VerifyAudit failed: %v", err)
+		}
+	}
+
+	t.Run("revoked_during_initial_401_blocks_refresh_and_retry", func(t *testing.T) {
+		runCase(t, "initial_401")
+	})
+	t.Run("revoked_during_refresh_blocks_retry_send", func(t *testing.T) {
+		runCase(t, "refresh")
+	})
+}

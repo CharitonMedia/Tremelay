@@ -63,10 +63,14 @@ type remoteMCPServer struct {
 	mu               sync.Mutex
 	closed           bool
 	sessions         map[string]*remoteMCPSession
+	pendingSessions  int
 	sessPerPrincipal map[string]int
 	inflightPerPrin  map[string]int
 	connPerPrincipal map[string]int
 	rates            map[string]remoteRateWindow
+
+	// Test-only hook invoked while a session reservation is pending outside s.mu.
+	beforeNewSession func()
 
 	sweeperDone chan struct{}
 	serveDone   chan struct{}
@@ -649,7 +653,7 @@ func (s *remoteMCPServer) handleBootstrapPOST(w http.ResponseWriter, r *http.Req
 		writeFixedHTTPClose(w, http.StatusServiceUnavailable, "service shutting down")
 		return
 	}
-	if len(s.sessions) >= s.limits.MaxSessions {
+	if len(s.sessions)+s.pendingSessions >= s.limits.MaxSessions {
 		s.mu.Unlock()
 		if aerr := s.session.AuditRemoteCapDeny(r.Context(), enrolledAgentID); aerr != nil {
 			s.checkTerminal(aerr)
@@ -665,27 +669,41 @@ func (s *remoteMCPServer) handleBootstrapPOST(w http.ResponseWriter, r *http.Req
 		writeFixedHTTP(w, http.StatusTooManyRequests, "too many sessions for principal")
 		return
 	}
-	// Reserve slot immediately so concurrent initialize races obey exact ceiling.
-	s.sessions[newID] = nil
+	// Reserve capacity separately from s.sessions so concurrent lifecycle
+	// iteration (idle sweep, cert eviction, shutdown) never sees a nil entry.
+	s.pendingSessions++
 	s.sessPerPrincipal[enrolledAgentID]++
 	s.mu.Unlock()
+
+	if s.beforeNewSession != nil {
+		s.beforeNewSession()
+	}
 
 	sess, err := s.newSession(newID, certSHA256, enrolledAgentID, gen, principal)
 	if err != nil {
 		s.mu.Lock()
-		delete(s.sessions, newID)
+		s.pendingSessions--
 		s.decPrincipalSessLocked(enrolledAgentID)
 		s.mu.Unlock()
 		writeFixedHTTP(w, http.StatusInternalServerError, "session initialization failed")
 		return
 	}
 	s.mu.Lock()
+	s.pendingSessions--
 	if s.closed {
-		delete(s.sessions, newID)
 		s.decPrincipalSessLocked(enrolledAgentID)
 		s.mu.Unlock()
 		sess.Close()
+		<-sess.done
 		writeFixedHTTPClose(w, http.StatusServiceUnavailable, "service shutting down")
+		return
+	}
+	if _, dup := s.sessions[newID]; dup {
+		s.decPrincipalSessLocked(enrolledAgentID)
+		s.mu.Unlock()
+		sess.Close()
+		<-sess.done
+		writeFixedHTTP(w, http.StatusInternalServerError, "session initialization failed")
 		return
 	}
 	s.sessions[newID] = sess
