@@ -195,7 +195,7 @@ type remoteTestHarness struct {
 func newRemoteTestHarness(t *testing.T, customLimits func(*remoteLimits), withWitness bool) *remoteTestHarness {
 	t.Helper()
 	now := time.Now().UTC()
-	dir := t.TempDir()
+	dir := canonicalTestRoot(t)
 	vaultDir := filepath.Join(dir, "vault")
 	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
 		t.Fatal(err)
