@@ -187,15 +187,27 @@ type capabilityView interface {
 	generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error)
 }
 
+// RemoteReleaseCheck holds the two-phase remote custody recheck run at every
+// credential-release boundary (ADR 0039 §5.3):
+//   - EnrollmentCheck runs with Session.mu released (it may stat/reload the
+//     enrollment registry from disk).
+//   - CertValidityCheck runs strictly in-memory AFTER Session.mu is reacquired
+//     so certificate expiry during registry I/O or lock contention cannot pass
+//     with an obsolete timestamp.
+type RemoteReleaseCheck struct {
+	EnrollmentCheck   func() error
+	CertValidityCheck func() error
+}
+
 // agentBinder is one principal's view of a session. gen is the agent token
 // generation that principal authenticated with, so the binding outlives the
 // handshake: see bound. releaseCheck, when set (ADR 0039 remote MCP), verifies
-// live client certificate validity and enrollment status at every capability
-// entry and immediately before credential release.
+// live enrollment status and in-memory client certificate validity at every
+// capability entry and immediately before credential release.
 type agentBinder struct {
 	s            *Session
 	gen          uint64
-	releaseCheck func() error
+	releaseCheck *RemoteReleaseCheck
 }
 
 // bound is the gate every agent-facing call passes. A daemon connection
@@ -453,7 +465,7 @@ func (s *Session) AuthenticateBoundAgentToken(ctx context.Context, expectedAgent
 // client certificate's enrollment registry entry, never from caller wire data.
 // releaseCheck re-verifies client certificate validity and live enrollment
 // status at capability entry and immediately before credential release.
-func (s *Session) AuthenticateRemoteAgentToken(ctx context.Context, expectedAgentID string, token []byte, releaseCheck func() error) (*AgentPrincipal, uint64, error) {
+func (s *Session) AuthenticateRemoteAgentToken(ctx context.Context, expectedAgentID string, token []byte, releaseCheck *RemoteReleaseCheck) (*AgentPrincipal, uint64, error) {
 	if safeID(expectedAgentID) == "" {
 		return nil, 0, ErrUnauthenticated
 	}
@@ -545,11 +557,18 @@ func (s *Session) AuditRemoteCapDeny(ctx context.Context, agentID string) error 
 	return s.agentCapDeny(agentID, false)
 }
 
-func (s *Session) checkRemoteRelease(agentID string, releaseCheck func() error) error {
-	if releaseCheck == nil {
+func (s *Session) checkRemoteRelease(agentID string, rc *RemoteReleaseCheck) error {
+	if rc == nil || (rc.EnrollmentCheck == nil && rc.CertValidityCheck == nil) {
 		return nil
 	}
-	if err := releaseCheck(); err == nil {
+	var checkErr error
+	if rc.EnrollmentCheck != nil {
+		checkErr = rc.EnrollmentCheck()
+	}
+	if checkErr == nil && rc.CertValidityCheck != nil {
+		checkErr = rc.CertValidityCheck()
+	}
+	if checkErr == nil {
 		return nil
 	}
 	if err := s.begin(); err != nil {
@@ -562,21 +581,26 @@ func (s *Session) checkRemoteRelease(agentID string, releaseCheck func() error) 
 	return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, ErrUnauthenticated)
 }
 
-// runReleaseCheckLocked re-verifies remote client certificate validity and live
-// enrollment status immediately before a credential-backed side effect is
-// released (ADR 0039). It releases Session.mu during the callback so filesystem
-// stat/reload never blocks other vault operations, then re-checks session
-// liveness and audits a remote_auth denial on failure.
-func (s *Session) runReleaseCheckLocked(agentID string, releaseCheck func() error) error {
-	if releaseCheck == nil {
+// runReleaseCheckLocked re-verifies remote live enrollment status (unlocked)
+// and in-memory client certificate validity (after reacquiring Session.mu)
+// immediately before a credential-backed side effect is released (ADR 0039 §5.3).
+func (s *Session) runReleaseCheckLocked(agentID string, rc *RemoteReleaseCheck) error {
+	if rc == nil || (rc.EnrollmentCheck == nil && rc.CertValidityCheck == nil) {
 		return nil
 	}
 	var checkErr error
-	s.duringCallback(func() {
-		checkErr = releaseCheck()
-	})
+	if rc.EnrollmentCheck != nil {
+		s.duringCallback(func() {
+			checkErr = rc.EnrollmentCheck()
+		})
+	}
 	if err := s.live(); err != nil {
 		return err
+	}
+	// Recheck certificate validity in memory AFTER reacquiring Session.mu so
+	// expiry during registry I/O or lock contention fails closed before release.
+	if checkErr == nil && rc.CertValidityCheck != nil {
+		checkErr = rc.CertValidityCheck()
 	}
 	if checkErr == nil {
 		return nil
@@ -590,7 +614,7 @@ func (s *Session) runReleaseCheckLocked(agentID string, releaseCheck func() erro
 	return s.finish(auditEvent{Action: actionRemoteAuth, Result: resultDenied}, ErrUnauthenticated)
 }
 
-func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID string, token []byte, action string, releaseCheck func() error) (*AgentPrincipal, uint64, error) {
+func (s *Session) authenticateAgentToken(ctx context.Context, expectedAgentID string, token []byte, action string, releaseCheck *RemoteReleaseCheck) (*AgentPrincipal, uint64, error) {
 	s.paceBoundLogin(ctx, expectedAgentID, token)
 	if err := s.begin(); err != nil {
 		return nil, 0, err

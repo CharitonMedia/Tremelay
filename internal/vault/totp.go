@@ -194,7 +194,7 @@ func (s *Session) totpGenerateExact(agentID string, bound agentCapGrant) (TOTPCo
 	return s.totpGenerateExactWithCheck(agentID, bound, nil)
 }
 
-func (s *Session) totpGenerateExactWithCheck(agentID string, bound agentCapGrant, releaseCheck func() error) (TOTPCode, error) {
+func (s *Session) totpGenerateExactWithCheck(agentID string, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (TOTPCode, error) {
 	if err := s.begin(); err != nil {
 		return TOTPCode{}, err
 	}
@@ -304,7 +304,7 @@ func (s *Session) releaseTOTP(partial auditEvent, seed []byte, boundGen uint64, 
 	return s.releaseTOTPWithCheck(partial, seed, boundGen, resource, nil)
 }
 
-func (s *Session) releaseTOTPWithCheck(partial auditEvent, seed []byte, boundGen uint64, resource string, releaseCheck func() error) (TOTPCode, error) {
+func (s *Session) releaseTOTPWithCheck(partial auditEvent, seed []byte, boundGen uint64, resource string, releaseCheck *RemoteReleaseCheck) (TOTPCode, error) {
 	defer wipe(seed)
 	// The allowed row is durable before the seed is used to compute a code.
 	if err := s.totpWrite(partial, resultAllowed); err != nil {

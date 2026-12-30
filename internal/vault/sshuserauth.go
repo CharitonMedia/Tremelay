@@ -635,7 +635,7 @@ func (s *Session) sshRelease(agentID string, bound agentCapGrant, hostKey, sessi
 	return s.sshReleaseWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, nil)
 }
 
-func (s *Session) sshReleaseWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck func() error) ([]byte, error) {
+func (s *Session) sshReleaseWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck *RemoteReleaseCheck) ([]byte, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
@@ -647,7 +647,7 @@ func (s *Session) sshReleaseUnlocked(agentID string, bound agentCapGrant, hostKe
 	return s.sshReleaseUnlockedWithCheck(agentID, bound, hostKey, sessionID, hostSig, signBody, nil)
 }
 
-func (s *Session) sshReleaseUnlockedWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck func() error) ([]byte, error) {
+func (s *Session) sshReleaseUnlockedWithCheck(agentID string, bound agentCapGrant, hostKey, sessionID, hostSig, signBody []byte, releaseCheck *RemoteReleaseCheck) ([]byte, error) {
 	ev, pinned, err := s.sshJudgeUnlocked(agentID, bound)
 	if err != nil {
 		if stopSSH(err) {

@@ -348,11 +348,26 @@ func TestRemoteMCPReleaseBoundaryCertRevocationAndExpiry(t *testing.T) {
 	}
 
 	var certRevoked atomic.Bool
-	releaseCheck := func() error {
-		if certRevoked.Load() {
-			return errors.New("certificate revoked or expired at release boundary")
-		}
-		return nil
+	var certExpired atomic.Bool
+	var expireDuringEnrollment atomic.Bool
+	releaseCheck := &RemoteReleaseCheck{
+		EnrollmentCheck: func() error {
+			if certRevoked.Load() {
+				return errors.New("certificate revoked at release boundary")
+			}
+			// Simulate client certificate expiring while enrollment-registry I/O
+			// runs unlocked before Session.mu is reacquired.
+			if expireDuringEnrollment.CompareAndSwap(true, false) {
+				certExpired.Store(true)
+			}
+			return nil
+		},
+		CertValidityCheck: func() error {
+			if certExpired.Load() {
+				return errors.New("certificate expired at release boundary")
+			}
+			return nil
+		},
 	}
 
 	principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, releaseCheck)
@@ -424,6 +439,30 @@ func TestRemoteMCPReleaseBoundaryCertRevocationAndExpiry(t *testing.T) {
 		t.Fatalf("upstream received %d requests despite release-boundary revocation", upstreamHits.Load())
 	}
 	session.resolve, session.httpDo = origResolve, origHTTPDo
+
+	// Subtest D: Certificate expires DURING EnrollmentCheck I/O (after entry
+	// check passes, before Session.mu is reacquired). CertValidityCheck runs
+	// after reacquiring Session.mu and blocks attestation and TOTP release.
+	certRevoked.Store(false)
+	certExpired.Store(false)
+	session.attestFault = func() error {
+		expireDuringEnrollment.Store(true)
+		return nil
+	}
+	if out, err := capAdapter.Exchange(mustEncodeCapInvoke(t, handles[OpLocalArtifactAttest], []byte("payload-exp"))); !errors.Is(err, ErrUnauthenticated) || len(out) != 0 {
+		t.Fatalf("attest post-lock cert-expiry check did not fail closed: out=%x err=%v", out, err)
+	}
+	session.attestFault = nil
+
+	certExpired.Store(false)
+	session.totpFault = func() error {
+		expireDuringEnrollment.Store(true)
+		return nil
+	}
+	if out, err := capAdapter.Exchange(mustEncodeCapInvoke(t, handles[OpTOTPGenerate], nil)); !errors.Is(err, ErrUnauthenticated) || len(out) != 0 {
+		t.Fatalf("totp post-lock cert-expiry check did not fail closed: out=%x err=%v", out, err)
+	}
+	session.totpFault = nil
 }
 
 // TestRemoteMCPHTTPBrokerMatchingUpstream verifies RM-01 end-to-end with a
@@ -480,7 +519,10 @@ func TestRemoteMCPHTTPBrokerMatchingUpstream(t *testing.T) {
 		return upstream.Client().Do(cloned)
 	}
 
-	principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, func() error { return nil })
+	principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, &RemoteReleaseCheck{
+		EnrollmentCheck:   func() error { return nil },
+		CertValidityCheck: func() error { return nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,11 +690,19 @@ func TestRemoteMCPOAuth401RetryReleaseBoundary(t *testing.T) {
 			}
 		}
 
-		principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, func() error {
-			if certRevoked.Load() {
-				return errors.New("client cert revoked mid-operation")
-			}
-			return nil
+		principal, _, err := session.AuthenticateRemoteAgentToken(t.Context(), agent.ID, tok, &RemoteReleaseCheck{
+			EnrollmentCheck: func() error {
+				if certRevoked.Load() {
+					return errors.New("client cert revoked mid-operation")
+				}
+				return nil
+			},
+			CertValidityCheck: func() error {
+				if certRevoked.Load() {
+					return errors.New("client cert expired mid-operation")
+				}
+				return nil
+			},
 		})
 		if err != nil {
 			t.Fatal(err)

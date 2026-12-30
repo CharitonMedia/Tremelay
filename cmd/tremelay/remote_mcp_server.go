@@ -821,20 +821,22 @@ func (s *remoteMCPServer) handleSessionPOST(w http.ResponseWriter, r *http.Reque
 	writeJSONResponse(w, status, respLine)
 }
 
-func (s *remoteMCPServer) makeReleaseCheck(leaf *x509.Certificate, certSHA256, enrolledAgentID string) func() error {
-	return func() error {
-		if err := validateRemoteLeafCert(leaf, x509.ExtKeyUsageClientAuth, s.now().UTC()); err != nil {
-			return err
-		}
-		reg, err := s.loadRegistry()
-		if err != nil {
-			return err
-		}
-		entry, ok := reg.byCert[certSHA256]
-		if !ok || entry.Revoked || entry.AgentID != enrolledAgentID {
-			return errRemoteMCPCertRevoked
-		}
-		return nil
+func (s *remoteMCPServer) makeReleaseCheck(leaf *x509.Certificate, certSHA256, enrolledAgentID string) *vault.RemoteReleaseCheck {
+	return &vault.RemoteReleaseCheck{
+		EnrollmentCheck: func() error {
+			reg, err := s.loadRegistry()
+			if err != nil {
+				return err
+			}
+			entry, ok := reg.byCert[certSHA256]
+			if !ok || entry.Revoked || entry.AgentID != enrolledAgentID {
+				return errRemoteMCPCertRevoked
+			}
+			return nil
+		},
+		CertValidityCheck: func() error {
+			return validateRemoteLeafCert(leaf, x509.ExtKeyUsageClientAuth, s.now().UTC())
+		},
 	}
 }
 

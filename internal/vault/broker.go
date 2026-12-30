@@ -76,7 +76,7 @@ type brokerAttempt struct {
 	// These are host-bound by the capability adapter, never caller fields.
 	bound        *agentCapGrant
 	ctx          context.Context
-	releaseCheck func() error
+	releaseCheck *RemoteReleaseCheck
 }
 
 // brokerHTTP is the trusted broker path for one agent id.

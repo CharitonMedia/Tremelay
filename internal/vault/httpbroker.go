@@ -513,7 +513,7 @@ func (s *Session) brokerRequestUnlocked(ctx context.Context, agentID string, req
 	return s.brokerRequestUnlockedWithCheck(ctx, agentID, req, bound, nil)
 }
 
-func (s *Session) brokerRequestUnlockedWithCheck(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant, releaseCheck func() error) (HTTPResponse, error) {
+func (s *Session) brokerRequestUnlockedWithCheck(ctx context.Context, agentID string, req HTTPRequest, bound *agentCapGrant, releaseCheck *RemoteReleaseCheck) (HTTPResponse, error) {
 	if err := s.live(); err != nil {
 		return HTTPResponse{}, err
 	}

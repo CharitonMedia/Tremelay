@@ -84,7 +84,7 @@ func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound age
 	return s.agentCapNetworkWithCheck(ctx, agentID, bound, req, nil)
 }
 
-func (s *Session) agentCapNetworkWithCheck(ctx context.Context, agentID string, bound agentCapGrant, req HTTPRequest, releaseCheck func() error) (capNetworkResult, error) {
+func (s *Session) agentCapNetworkWithCheck(ctx context.Context, agentID string, bound agentCapGrant, req HTTPRequest, releaseCheck *RemoteReleaseCheck) (capNetworkResult, error) {
 	if err := s.begin(); err != nil {
 		return capNetworkResult{}, err
 	}

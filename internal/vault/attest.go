@@ -201,7 +201,7 @@ func (s *Session) releaseAttestation(partial auditEvent, priv ed25519.PrivateKey
 	return s.releaseAttestationWithCheck(partial, priv, resource, payload, nil)
 }
 
-func (s *Session) releaseAttestationWithCheck(partial auditEvent, priv ed25519.PrivateKey, resource string, payload []byte, releaseCheck func() error) (LocalAttestation, error) {
+func (s *Session) releaseAttestationWithCheck(partial auditEvent, priv ed25519.PrivateKey, resource string, payload []byte, releaseCheck *RemoteReleaseCheck) (LocalAttestation, error) {
 	msg, err := AttestMessage(resource, payload)
 	if err != nil {
 		wipe(priv)

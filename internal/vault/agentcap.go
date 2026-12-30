@@ -578,7 +578,7 @@ func (s *Session) localAttestExact(agentID, grantID string, payload []byte) (Loc
 	return s.localAttestExactWithCheck(agentID, grantID, payload, nil)
 }
 
-func (s *Session) localAttestExactWithCheck(agentID, grantID string, payload []byte, releaseCheck func() error) (LocalAttestation, error) {
+func (s *Session) localAttestExactWithCheck(agentID, grantID string, payload []byte, releaseCheck *RemoteReleaseCheck) (LocalAttestation, error) {
 	if err := s.begin(); err != nil {
 		return LocalAttestation{}, err
 	}
