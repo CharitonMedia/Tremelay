@@ -39,7 +39,7 @@ const (
 
 // grantOperations is the closed set of capability operations. Secret retrieval
 // is not in the set.
-var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpLocalArtifactAttest, OpSSHUserAuth}
+var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate}
 
 // GrantOperations returns a copy of the operation allowlist.
 func GrantOperations() []string {
@@ -183,6 +183,7 @@ type capabilityView interface {
 	brokerHTTP(agentID string, req HTTPBrokerRequest) (HTTPBrokerResponse, error)
 	brokerRequest(agentID string, req HTTPRequest) (HTTPResponse, error)
 	localAttest(agentID string, req LocalAttestRequest) (LocalAttestation, error)
+	generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error)
 }
 
 // agentBinder is one principal's view of a session. gen is the agent token
@@ -237,6 +238,13 @@ func (b agentBinder) localAttest(agentID string, req LocalAttestRequest) (LocalA
 		return LocalAttestation{}, err
 	}
 	return b.s.localAttest(agentID, req)
+}
+
+func (b agentBinder) generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error) {
+	if err := b.bound(agentID); err != nil {
+		return TOTPCode{}, err
+	}
+	return b.s.generateTOTP(agentID, req)
 }
 
 // AgentPrincipal is the agent-facing handle for one identity.
@@ -308,6 +316,16 @@ func (a *AgentPrincipal) LocalAttest(req LocalAttestRequest) (LocalAttestation, 
 		return LocalAttestation{}, ErrUnauthenticated
 	}
 	return a.view.localAttest(a.id, req)
+}
+
+// GenerateTOTP computes the current 6-digit RFC 6238 code for the vault-held
+// totp credential named by an exact totp_generate grant. The seed stays in the
+// vault and the code is never written to audit rows, logs, or errors.
+func (a *AgentPrincipal) GenerateTOTP(req TOTPGenerateRequest) (TOTPCode, error) {
+	if a == nil || a.view == nil {
+		return TOTPCode{}, ErrUnauthenticated
+	}
+	return a.view.generateTOTP(a.id, req)
 }
 
 // CreateAgent persists a new agent principal and mints its bearer token.
@@ -525,6 +543,9 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 	if err := brokerGrantOK(ops, spec); err != nil {
 		return deny(err)
 	}
+	if err := totpGrantOK(ops, spec, credType); err != nil {
+		return deny(err)
+	}
 	methods, _ := canonicalMethods(spec.HTTPMethods)
 	keyID := ""
 	if soleLocalAttest(ops) || soleSSH(ops) {
@@ -535,6 +556,18 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		keyID, err = attestKeyID(secret)
 		wipe(secret)
 		if err != nil {
+			return deny(ErrInvalid)
+		}
+	}
+	if soleTOTP(ops) {
+		secret, ok := s.copySecret(credID)
+		if !ok {
+			return deny(ErrInvalid)
+		}
+		canonical, perr := parseTOTPSeed(secret)
+		wipe(secret)
+		wipe(canonical)
+		if perr != nil {
 			return deny(ErrInvalid)
 		}
 	}
@@ -834,6 +867,9 @@ func (s *Session) authorizeCapability(agentID, credentialID, operation, resource
 	if cause == nil && operation == OpSSHUserAuth {
 		partial, cause = s.screenSSHKey(partial)
 	}
+	if cause == nil && operation == OpTOTPGenerate {
+		partial, cause = s.screenTOTPSeed(partial)
+	}
 	partial.Action = actionAuthorize
 	if err := s.finish(partial, cause); err != nil {
 		return "", err
@@ -1009,7 +1045,7 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		}
 		// A class grant or a grant with no key id is not signing authority.
 		// Checked after the operation so a sign or http grant stays denied_operation.
-		if !attestCredScope(g, op) || !sshCredScope(g, op) {
+		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) {
 			credMismatch = preferID(credMismatch, g.ID)
 			continue
 		}
@@ -1325,6 +1361,9 @@ func validateAgentsAndGrants(doc document) error {
 			return err
 		}
 		if err := validateBrokerGrant(g); err != nil {
+			return err
+		}
+		if err := validateTOTPGrant(g, credTypes); err != nil {
 			return err
 		}
 	}

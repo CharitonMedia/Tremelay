@@ -218,7 +218,7 @@ Read this before you trust it with anything.
   never runs by itself. See
   [docs/vault-lifecycle.md](docs/vault-lifecycle.md#archive-old-audit-rows).
 - **No OAuth refresh brokering, no database session brokering, no browser form
-  fill, no TOTP, no provider-assisted rotation.** These are in
+  fill, no provider-assisted rotation.** These are in
   [VISION.md](VISION.md) and on the roadmap, not in v1.
 - **No third-party audit.** No independent security review yet. New releases
   built by the release workflow carry keyless Sigstore build provenance bundles

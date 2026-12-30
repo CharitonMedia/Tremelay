@@ -154,3 +154,17 @@ equal- or higher-sequence forks, wrong vault IDs, and missing or tampered
 witnesses. Emergency rollback recovery requires explicit owner passphrase
 authentication and confirmation (`tremelay witness reset --confirm-rollback-reset`)
 and writes a `witness_reset` audit row.
+
+## TOTP code generation
+
+[ADR 0035](docs/adr/0035-totp-generate.md) adds the `totp_generate` grant
+operation for vault-held `totp` credentials. An exact credential-ID,
+single-operation grant authorizes an agent to obtain the current 6-digit RFC
+6238 (SHA-1, 30-second period) code and its window expiry evaluated on the
+trusted session clock via `github.com/pquerna/otp`, while the Base32 seed stays
+encrypted in the vault. The operation is exposed on `AgentPrincipal`, the
+version-1 `AgentCapability` TLV interface (handle-only invoke with `credGen`
+pinning), and both local MCP profiles including `tremelay daemon`. Two-phase
+version-2 `totp_generate` audit rows commit `allowed` before code computation
+and `completed` before release; neither the seed nor the 6-digit code enters
+audit rows, logs, errors, or notifications.

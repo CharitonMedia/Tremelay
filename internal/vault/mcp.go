@@ -166,7 +166,7 @@ func bindMCPEndpoint(cap *AgentCapability, stdio bool) (*MCPEndpoint, error) {
 	}, ep.onTool)
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolInvoke,
-		Description:  "Invoke the exact capability named by handle. http_request accepts only handle; http_broker takes method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
+		Description:  "Invoke the exact capability named by handle. http_request and totp_generate accept only handle; http_broker takes method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
 		InputSchema:  json.RawMessage(mcpInvokeInSchema),
 		OutputSchema: json.RawMessage(mcpInvokeOutSchema),
 	}, ep.onTool)
@@ -562,6 +562,15 @@ func projectCap(raw []byte, err error) (*mcp.CallToolResult, error) {
 	case capMethodDescribe:
 		return toolValue(entryBody(resp.entry))
 	case capMethodInvoke:
+		if resp.totp != nil {
+			return toolValue(struct {
+				Code      string `json:"code"`
+				ExpiresAt string `json:"expires_at"`
+			}{
+				Code:      resp.totp.Code,
+				ExpiresAt: resp.totp.ExpiresAt.UTC().Format(timeRFC3339Nano),
+			})
+		}
 		if resp.sshResponse != nil {
 			return toolValue(struct {
 				Response string `json:"ssh_response"`
@@ -1938,7 +1947,7 @@ func (h *mcpLog) text() string {
 	return h.buf.String()
 }
 
-const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","ssh_userauth"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"const":"http_broker"}},"required":["methods","injection"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]}]}}]}`
+const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","ssh_userauth","totp_generate"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"const":"http_broker"}},"required":["methods","injection"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth","totp_generate"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]}]}}]}`
 
 const mcpListInSchema = `{"type":"object","additionalProperties":false,"properties":{}}`
 
@@ -1953,5 +1962,6 @@ const mcpAttestOutSchema = `{"type":"object","additionalProperties":false,"requi
 const mcpHTTPOutSchema = `{"type":"object","additionalProperties":false,"required":["status_code"],"properties":{"status_code":{"type":"integer","minimum":200,"maximum":599,"not":{"minimum":300,"maximum":399}}}}`
 const mcpBrokerOutSchema = `{"type":"object","additionalProperties":false,"required":["status_code","headers","truncated"],"properties":{"status_code":{"type":"integer","minimum":200,"maximum":599,"not":{"minimum":300,"maximum":399}},"headers":{"type":"object","maxProperties":16,"additionalProperties":{"type":"string"}},"body":{"type":"string"},"body_base64":{"type":"string","contentEncoding":"base64"},"truncated":{"type":"boolean"}},"not":{"required":["body","body_base64"]}}`
 const mcpSSHOutSchema = `{"type":"object","additionalProperties":false,"required":["ssh_response"],"properties":{"ssh_response":{"type":"string","minLength":4,"maxLength":120,"contentEncoding":"base64"}}}`
+const mcpTOTPOutSchema = `{"type":"object","additionalProperties":false,"required":["code","expires_at"],"properties":{"code":{"type":"string","minLength":6,"maxLength":6,"pattern":"^[0-9]{6}$"},"expires_at":{"type":"string"}}}`
 
-const mcpInvokeOutSchema = `{"type":"object","oneOf":[` + mcpAttestOutSchema + `,` + mcpHTTPOutSchema + `,` + mcpBrokerOutSchema + `,` + mcpSSHOutSchema + `]}`
+const mcpInvokeOutSchema = `{"type":"object","oneOf":[` + mcpAttestOutSchema + `,` + mcpHTTPOutSchema + `,` + mcpBrokerOutSchema + `,` + mcpSSHOutSchema + `,` + mcpTOTPOutSchema + `]}`
