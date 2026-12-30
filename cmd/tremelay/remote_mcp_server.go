@@ -69,8 +69,9 @@ type remoteMCPServer struct {
 	connPerPrincipal map[string]int
 	rates            map[string]remoteRateWindow
 
-	// Test-only hook invoked while a session reservation is pending outside s.mu.
-	beforeNewSession func()
+	// Test-only hooks for deterministic lifecycle testing.
+	beforeNewSession    func()
+	cancelSettleTimeout time.Duration
 
 	sweeperDone chan struct{}
 	serveDone   chan struct{}
@@ -879,14 +880,23 @@ func (s *remoteMCPServer) exchangeCall(ctx context.Context, sess *remoteMCPSessi
 	case <-ctx.Done():
 		// Client disconnected or timed out mid-request: forward cancellation
 		// to the in-flight handler and wait for it to settle cleanly without
-		// leaking the admission slot.
+		// leaking the admission slot or session quota.
 		if info.IDValid {
 			_ = sess.writeFrame(vault.RemoteMCPCancelFrame(info.IDRaw))
 		}
+		settle := s.cancelSettleTimeout
+		if settle <= 0 {
+			settle = 2 * time.Second
+		}
 		select {
-		case <-sess.respCh:
+		case _, ok := <-sess.respCh:
+			if !ok {
+				s.evictSessionByID(sess.id)
+			}
 		case <-sess.done:
-		case <-time.After(2 * time.Second):
+			s.evictSessionByID(sess.id)
+		case <-time.After(settle):
+			s.evictSessionByID(sess.id)
 			sess.Close()
 			<-sess.done
 		}

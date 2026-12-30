@@ -1808,3 +1808,62 @@ func TestRemoteMCPSessionReservationConcurrentLifecycle(t *testing.T) {
 		<-doneInit
 	})
 }
+
+// TestRemoteMCPCancelTimeoutEvictsSessionQuota verifies that if an interrupted
+// invocation exceeds the cancellation settle timeout and forcibly closes the
+// session, the server evicts the session from s.sessions and reclaims the
+// principal's session quota immediately.
+func TestRemoteMCPCancelTimeoutEvictsSessionQuota(t *testing.T) {
+	h := newRemoteTestHarness(t, func(lim *remoteLimits) {
+		lim.MaxSessions = 1
+		lim.MaxSessionsPerPrin = 1
+	}, false)
+	h.srv.cancelSettleTimeout = 40 * time.Millisecond
+
+	cA := h.clientA()
+	sid := h.mustInitSession(cA)
+
+	// Confirm the 1/1 quota is occupied while sid is active.
+	respFull, _ := h.postRaw(cA, "", "", initJSON(2), nil)
+	if respFull.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("initialize at session cap = %d, want 503", respFull.StatusCode)
+	}
+
+	h.srv.mu.Lock()
+	sess := h.srv.sessions[sid]
+	h.srv.mu.Unlock()
+	if sess == nil {
+		t.Fatalf("expected active session %q", sid)
+	}
+
+	// Send a notification frame through exchangeCall with an already-canceled
+	// context so no response arrives on sess.respCh and the cancellation settle
+	// timeout forcibly closes and evicts the session.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	info := vault.RemoteMCPFrameInfo{IDValid: true, IDRaw: json.RawMessage("99")}
+	_, status, fatal := h.srv.exchangeCall(cancelCtx, sess, info, []byte(initializedJSON()))
+	if fatal != nil || status != http.StatusRequestTimeout {
+		t.Fatalf("exchangeCall on cancel timeout: status=%d fatal=%v, want 408/nil", status, fatal)
+	}
+
+	// The evicted session must no longer occupy s.sessions or s.sessPerPrincipal.
+	h.srv.mu.Lock()
+	remSessions := len(h.srv.sessions)
+	remPrin := h.srv.sessPerPrincipal[h.agentA.ID]
+	h.srv.mu.Unlock()
+	if remSessions != 0 || remPrin != 0 {
+		t.Fatalf("session quota leaked after cancel timeout: sessions=%d prin=%d", remSessions, remPrin)
+	}
+
+	// Using the evicted session ID must return 404, and creating a fresh session
+	// must succeed immediately under the 1/1 cap.
+	respOld, _ := h.postRaw(cA, sid, vault.RemoteMCPProtocolVersion, callToolJSON(3, "list_capabilities", map[string]any{}), nil)
+	if respOld.StatusCode != http.StatusNotFound {
+		t.Fatalf("evicted session reuse = %d, want 404", respOld.StatusCode)
+	}
+	newSID := h.mustInitSession(cA)
+	if newSID == "" || newSID == sid {
+		t.Fatalf("expected fresh session after quota reclamation, got %q", newSID)
+	}
+}
