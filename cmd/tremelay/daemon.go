@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -97,7 +97,11 @@ func daemonDialDiagnostic(err error) string {
 		return ""
 	}
 	var tooLong *daemonSocketTooLongError
-	if errors.As(err, &tooLong) || errors.Is(err, errDaemonSocketRelative) {
+	if errors.As(err, &tooLong) ||
+		errors.Is(err, errDaemonSocketRelative) ||
+		errors.Is(err, errIsolatedUnsupported) ||
+		errors.Is(err, errIsolatedBrokerUID) ||
+		errors.Is(err, errIsolatedSocketRequired) {
 		return err.Error()
 	}
 	return errDaemonReach.Error()
@@ -111,8 +115,25 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	idle := fs.Duration("idle-timeout", time.Hour, "lock and exit after this much idle time")
 	lifetime := fs.Duration("max-unlock-time", defaultUnlockLifetime, "absolute unlock lifetime")
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
+	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
+	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
 		*idle < minIdleTimeout || *idle > maxIdleTimeout || *lifetime < minIdleTimeout || *lifetime > defaultUnlockLifetime {
+		fmt.Fprintln(stderr, daemonUsage)
+		return 2
+	}
+	switch *mode {
+	case daemonModeDesktop:
+		if *isolatedCfg != "" {
+			fmt.Fprintln(stderr, daemonUsage)
+			return 2
+		}
+	case daemonModeIsolated:
+		if *isolatedCfg == "" {
+			fmt.Fprintln(stderr, daemonUsage)
+			return 2
+		}
+	default:
 		fmt.Fprintln(stderr, daemonUsage)
 		return 2
 	}
@@ -126,7 +147,11 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stopPipe()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveDaemonWithOptions(ctx, *path, resolveWitness(*witness, getenv), *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
+	witnessPath := resolveWitness(*witness, getenv)
+	if *mode == daemonModeIsolated {
+		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, getenv, stdin, stdout, stderr)
+	}
+	return serveDaemonWithOptions(ctx, *path, witnessPath, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }
 
 func serveDaemon(ctx context.Context, path string, idle time.Duration, alertCommand string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -189,40 +214,7 @@ func serveDaemonWithOptions(ctx context.Context, path, witness string, idle, lif
 	// The owner's alert command, when one is named. Without it high-risk
 	// events are audited and nobody is told. One final bounded attempt runs
 	// before the session locks below.
-	stopAlerts := func() {}
-	if alertCommand != "" {
-		sink := newAlertSink(alertCommand, stderr)
-		alertCtx, cancelAlerts := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sink.run(alertCtx, session, d.checkTerminal)
-		}()
-		stopAlerts = sync.OnceFunc(func() {
-			cancelAlerts()
-			<-done
-			if d.fault.Load() {
-				return
-			}
-			select {
-			case <-session.Rekeyed():
-				return
-			default:
-			}
-			if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
-				return sink.deliver(context.Background(), notes, alertFinalTimeout)
-			}); err != nil {
-				d.checkTerminal(err)
-				if !d.fault.Load() {
-					select {
-					case <-session.Rekeyed():
-					default:
-						fmt.Fprintln(stderr, "alert audit update failed")
-					}
-				}
-			}
-		})
-	}
+	stopAlerts := startDaemonAlerts(alertCommand, session, d, stderr)
 	defer stopAlerts()
 	d.conns.Go(func() { d.accept(listener) })
 	if _, err := fmt.Fprintln(stdout, endpoint); err != nil {
@@ -252,6 +244,46 @@ func serveDaemonWithOptions(ctx context.Context, path, witness string, idle, lif
 		return 1
 	}
 	return 0
+}
+
+// startDaemonAlerts runs durable alert batch delivery for alertCommand and
+// returns an idempotent stop function that performs one final bounded flush
+// before the daemon locks its session.
+func startDaemonAlerts(alertCommand string, session *vault.Session, d *daemon, stderr io.Writer) func() {
+	if alertCommand == "" {
+		return func() {}
+	}
+	sink := newAlertSink(alertCommand, stderr)
+	alertCtx, cancelAlerts := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sink.run(alertCtx, session, d.checkTerminal)
+	}()
+	return sync.OnceFunc(func() {
+		cancelAlerts()
+		<-done
+		if d.fault.Load() {
+			return
+		}
+		select {
+		case <-session.Rekeyed():
+			return
+		default:
+		}
+		if _, err := session.DeliverPendingBatch(func(notes []vault.Notification) error {
+			return sink.deliver(context.Background(), notes, alertFinalTimeout)
+		}); err != nil {
+			d.checkTerminal(err)
+			if !d.fault.Load() {
+				select {
+				case <-session.Rekeyed():
+				default:
+					fmt.Fprintln(stderr, "alert audit update failed")
+				}
+			}
+		}
+	})
 }
 
 // daemonPassphrase is readPassphrase with a prompt that a signal ends. The
@@ -294,6 +326,10 @@ type daemon struct {
 // accept serves until shutdown. An endpoint that stays dead locks the daemon:
 // an unlocked vault nobody can reach could not be locked either.
 func (d *daemon) accept(listener net.Listener) {
+	d.acceptWith(listener, d.handle)
+}
+
+func (d *daemon) acceptWith(listener net.Listener, handler func(net.Conn)) {
 	err := acceptLoop(d.ctx, listener, acceptRetryLimit, func(conn net.Conn) {
 		if !d.enter() {
 			conn.Close()
@@ -303,7 +339,7 @@ func (d *daemon) accept(listener net.Listener) {
 		go func() {
 			defer d.conns.Done()
 			defer d.leave()
-			d.handle(conn)
+			handler(conn)
 		}()
 	})
 	if err != nil {
@@ -409,6 +445,10 @@ func (d *daemon) handle(conn net.Conn) {
 		_, _ = io.WriteString(conn, daemonErr)
 		return
 	}
+	d.serveAuthenticated(conn, verb, principal, stopHandshake)
+}
+
+func (d *daemon) serveAuthenticated(conn net.Conn, verb string, principal *vault.AgentPrincipal, stopHandshake func() bool) {
 	if verb == daemonVerbSSHAgent {
 		if !stopHandshake() {
 			return
@@ -568,6 +608,10 @@ func cmdLock(args []string, getenv func(string) string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, lockUsage)
 		return 2
 	}
+	if _, isolated, _ := parseIsolatedBrokerUID("", getenv); isolated {
+		fmt.Fprintln(stderr, errIsolatedLockRefused.Error())
+		return 1
+	}
 	conn, err := daemonDial(getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
@@ -588,14 +632,18 @@ func cmdLock(args []string, getenv func(string) string, stdout, stderr io.Writer
 // relayDaemonMCP is the stdio command an MCP client launches. It authenticates
 // with the agent's own token and then relays protocol bytes; it holds no vault
 // state, derives no identity, and cannot name an agent.
-func relayDaemonMCP(getenv func(string) string, tokenFile string, stdin io.Reader, stdout, stderr io.Writer) int {
+func relayDaemonMCP(getenv func(string) string, tokenFile string, target daemonTarget, stdin io.Reader, stdout, stderr io.Writer) int {
+	if err := validateDaemonTarget(getenv, target); err != nil {
+		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
+		return 1
+	}
 	token, err := readAgentToken(tokenFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	defer vault.Wipe(token)
-	conn, err := daemonDial(getenv)
+	conn, err := daemonDialTarget(getenv, target)
 	if err != nil {
 		fmt.Fprintln(stderr, daemonDialDiagnostic(err))
 		return 1

@@ -59,6 +59,19 @@ func daemonEndpoint(getenv func(string) string) (string, error) {
 // sshAgentDefaultSocket sits beside the daemon endpoint, in the same
 // already-verified user-only directory, including a TREMELAY_DAEMON_SOCKET one.
 func sshAgentDefaultSocket(getenv func(string) string) string {
+	return sshAgentDefaultSocketFor(getenv, daemonTarget{})
+}
+
+// sshAgentDefaultSocketFor keeps desktop ssh-agent beside the daemon socket,
+// while isolated mode places the agent's local ssh-agent socket inside the
+// agent's own runtime directory rather than the broker-owned endpoint dir.
+func sshAgentDefaultSocketFor(getenv func(string) string, target daemonTarget) string {
+	if _, isolated, _ := parseIsolatedBrokerUID(target.brokerUID, getenv); isolated {
+		return filepath.Join(daemonDir(getenv), sshAgentSocketName)
+	}
+	if target.socket != "" && filepath.IsAbs(target.socket) {
+		return filepath.Join(filepath.Dir(target.socket), sshAgentSocketName)
+	}
 	if path, err := daemonEndpoint(getenv); err == nil {
 		return filepath.Join(filepath.Dir(path), sshAgentSocketName)
 	}
@@ -154,6 +167,30 @@ func (l lockedListener) Close() error {
 // this uid. Without XDG_RUNTIME_DIR the endpoint is under the shared temp dir,
 // where another user can create the path first.
 func daemonDial(getenv func(string) string) (net.Conn, error) {
+	return daemonDialTarget(getenv, daemonTarget{})
+}
+
+func daemonDialTarget(getenv func(string) string, target daemonTarget) (net.Conn, error) {
+	brokerUID, isolated, err := parseIsolatedBrokerUID(target.brokerUID, getenv)
+	if isolated {
+		if !isolatedModeSupported {
+			return nil, errIsolatedUnsupported
+		}
+		if err != nil {
+			return nil, err
+		}
+		socketPath := target.socket
+		if socketPath == "" && getenv != nil {
+			socketPath = getenv(daemonSocketEnv)
+		}
+		return daemonDialIsolated(socketPath, brokerUID)
+	}
+	if target.socket != "" {
+		if !filepath.IsAbs(target.socket) {
+			return nil, errDaemonSocketRelative
+		}
+		return dialSelf(target.socket, os.Getuid())
+	}
 	path, err := daemonEndpoint(getenv)
 	if err != nil {
 		return nil, err
@@ -214,17 +251,25 @@ func ownedExclusively(path string, kind os.FileMode) error {
 func daemonPeerAllowed(conn net.Conn) bool { return peerIsSelf(conn, os.Getuid()) }
 
 func peerIsSelf(conn net.Conn, self int) bool {
+	if self < 0 {
+		return false
+	}
+	return peerHasUID(conn, uint32(self))
+}
+
+func peerHasUID(conn net.Conn, want uint32) bool {
 	unixConn, ok := conn.(*net.UnixConn)
-	if !ok || self < 0 {
+	if !ok {
 		return false
 	}
 	raw, err := unixConn.SyscallConn()
 	if err != nil {
 		return false
 	}
-	uid := -1
-	if err := raw.Control(func(fd uintptr) { uid = peerUID(int(fd)) }); err != nil {
+	var uid uint32
+	var valid bool
+	if err := raw.Control(func(fd uintptr) { uid, valid = peerUID(int(fd)) }); err != nil {
 		return false
 	}
-	return uid >= 0 && uid == self
+	return valid && uid == want
 }

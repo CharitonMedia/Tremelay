@@ -16,6 +16,13 @@ func daemonListen(func(string) string) (net.Listener, string, error) {
 
 func daemonDial(func(string) string) (net.Conn, error) { return nil, errDaemonEndpoint }
 
+func daemonDialTarget(getenv func(string) string, target daemonTarget) (net.Conn, error) {
+	if _, isolated, _ := parseIsolatedBrokerUID(target.brokerUID, getenv); isolated {
+		return daemonDialIsolated(target.socket, 0)
+	}
+	return nil, errDaemonEndpoint
+}
+
 func daemonPeerAllowed(net.Conn) bool { return false }
 
 func userOnlyFile(string) error { return errAgentToken }

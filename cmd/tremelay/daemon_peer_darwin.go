@@ -2,7 +2,11 @@
 
 package main
 
-import "golang.org/x/sys/unix"
+import (
+	"math"
+
+	"golang.org/x/sys/unix"
+)
 
 // xucredVersion is XNU's only defined xucred layout version. x/sys does not
 // export it. An unknown version means the uid field is not where this build
@@ -12,10 +16,10 @@ const xucredVersion = 0
 
 // peerUID reads the kernel's record of the connected peer's credentials.
 // Darwin reports them through LOCAL_PEERCRED, the same source getpeereid uses.
-func peerUID(fd int) int {
+func peerUID(fd int) (uint32, bool) {
 	cred, err := unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
-	if err != nil || cred == nil || cred.Version != xucredVersion {
-		return -1
+	if err != nil || cred == nil || cred.Version != xucredVersion || cred.Uid == math.MaxUint32 {
+		return 0, false
 	}
-	return int(cred.Uid)
+	return cred.Uid, true
 }

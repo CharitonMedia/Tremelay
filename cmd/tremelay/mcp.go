@@ -15,7 +15,7 @@ import (
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 )
 
-const mcpServeUsage = "usage: tremelay mcp --daemon --token-file PATH\n   or: tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--witness PATH] [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]"
+const mcpServeUsage = "usage: tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]\n   or: tremelay mcp serve --path PATH --agent ID --pinentry /absolute/helper [--witness PATH] [--pinentry-tty /absolute/tty] [--unlock-timeout 2m]"
 
 var errMCPStdio = errors.New("mcp serve requires supported, close-interruptible stdin and stdout pipes")
 
@@ -55,13 +55,16 @@ func cmdMCPDaemon(args []string, getenv func(string) string, stdin io.Reader, st
 	fs.SetOutput(io.Discard) // Never reflect flag values or token bytes.
 	useDaemon := fs.Bool("daemon", false, "connect to the running tremelay daemon")
 	tokenFile := fs.String("token-file", "", "this agent's token file")
+	daemonSocket := fs.String("daemon-socket", "", "absolute path to the daemon socket")
+	brokerUID := fs.String("broker-uid", "", "expected isolated broker OS UID (Linux only)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || !*useDaemon || *tokenFile == "" {
 		fmt.Fprintln(stderr, mcpServeUsage)
 		return 2
 	}
 	stopPipe := lifecyclePipeErrors()
 	defer stopPipe()
-	return relayDaemonMCP(getenv, *tokenFile, stdin, stdout, stderr)
+	target := daemonTarget{socket: *daemonSocket, brokerUID: *brokerUID}
+	return relayDaemonMCP(getenv, *tokenFile, target, stdin, stdout, stderr)
 }
 
 func serveMCP(ctx context.Context, path, witness, agentID string, options pinentryOptions, timeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) int {

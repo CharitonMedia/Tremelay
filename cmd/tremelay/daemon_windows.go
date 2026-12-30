@@ -237,6 +237,16 @@ func connectPipe(handle windows.Handle, overlap *windows.Overlapped) error {
 }
 
 func daemonDial(getenv func(string) string) (net.Conn, error) {
+	return daemonDialTarget(getenv, daemonTarget{})
+}
+
+func daemonDialTarget(getenv func(string) string, target daemonTarget) (net.Conn, error) {
+	if _, isolated, _ := parseIsolatedBrokerUID(target.brokerUID, getenv); isolated {
+		return daemonDialIsolated(target.socket, 0)
+	}
+	if target.socket != "" {
+		return nil, errIsolatedUnsupported
+	}
 	name := daemonEndpoint(getenv)
 	self, err := currentUserSID()
 	if name == "" || err != nil {
