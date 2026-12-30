@@ -396,10 +396,13 @@ func startRealPGFixture(t *testing.T) *realPGFixture {
 
 	setupSQL := []string{
 		fmt.Sprintf("CREATE ROLE fixture_reader LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS", readerPass),
+		fmt.Sprintf("CREATE ROLE fixture_reader_latin1 LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS", readerPass),
+		"ALTER ROLE fixture_reader_latin1 SET client_encoding = 'LATIN1'",
 		"REVOKE ALL ON DATABASE postgres FROM PUBLIC",
 		"REVOKE TEMP ON DATABASE postgres FROM PUBLIC",
 		"REVOKE CREATE, USAGE ON SCHEMA public FROM PUBLIC",
 		"GRANT CONNECT ON DATABASE postgres TO fixture_reader",
+		"GRANT CONNECT ON DATABASE postgres TO fixture_reader_latin1",
 		"CREATE SCHEMA app",
 		`CREATE TABLE app.orders (
 			order_id BIGINT PRIMARY KEY,
@@ -1074,6 +1077,7 @@ func TestDBQueryIgnoresPGEnvAndRefusesPGService(t *testing.T) {
 	t.Setenv("PGSSLMODE", "disable")
 	t.Setenv("PGSSLROOTCERT", filepath.Join(t.TempDir(), "nonexistent.crt"))
 	t.Setenv("PGOPTIONS", "-c default_transaction_read_only=off")
+	t.Setenv("PGCLIENTENCODING", "LATIN1")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
@@ -1592,6 +1596,50 @@ func TestDBQueryRealPostgresEndToEnd(t *testing.T) {
 	if bytes.Contains(rawVault, []byte(fx.readerPass)) {
 		t.Fatal("password sentinel leaked in plaintext into vault SQLite file")
 	}
+
+	// Verify UTF-8 client_encoding pinning overrides a role whose default
+	// client_encoding is LATIN1 (non-ASCII parameter and result round-trip).
+	stmtIDUTF8 := randHex(t, 16)
+	latin1CredRaw := fx.credentialJSON(t, func(m map[string]any) {
+		m["role"] = "fixture_reader_latin1"
+		m["statements"] = []any{
+			map[string]any{
+				"statement_id": stmtIDUTF8,
+				"name":         "utf8_echo",
+				"rev":          1,
+				"sql":          "SELECT $1::TEXT AS echoed, current_setting('client_encoding') AS enc WHERE $1::TEXT = 'café-naïve-λ'",
+				"params": []any{
+					map[string]any{"name": "label", "type": "text", "nullable": false, "max_bytes": 64},
+				},
+				"columns": []any{
+					map[string]any{"name": "echoed", "type": "text", "nullable": false, "max_bytes": 64},
+					map[string]any{"name": "enc", "type": "text", "nullable": false, "max_bytes": 32},
+				},
+			},
+		}
+	})
+	latin1Cred, err := s.Put("pg-latin1-role", CredTypeDatabase, latin1CredRaw, PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueGrant(GrantSpec{
+		AgentID:      ag.ID,
+		CredentialID: latin1Cred.ID,
+		Operations:   []string{OpDBQuery},
+		Resource:     "db:utf8_echo@1",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	utf8Resp, err := p.QueryDatabase(context.Background(), DBQueryRequest{
+		CredentialID: latin1Cred.ID,
+		Resource:     "db:utf8_echo@1",
+		Params:       map[string]any{"label": "café-naïve-λ"},
+	})
+	if err != nil || len(utf8Resp.Rows) != 1 || utf8Resp.Rows[0][0] != "café-naïve-λ" || !strings.EqualFold(utf8Resp.Rows[0][1].(string), "UTF8") {
+		t.Fatalf("UTF-8 client_encoding override failed on LATIN1 role: resp=%+v err=%v", utf8Resp, err)
+	}
+
 	_ = grant
 	s.Lock()
 	if _, err := VerifyAudit(path, pass); err != nil {

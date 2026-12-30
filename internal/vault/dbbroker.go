@@ -238,15 +238,15 @@ var dbAlwaysDeniedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
-// pgConnBaseline overrides all 22 non-service PG* environment keys without
+// pgConnBaseline overrides all 23 non-service PG* environment keys without
 // mutating the process environment. PGSERVICE and PGSERVICEFILE are refused
 // fail-closed before ParseConfig is ever called (ADR 0038 Clarification 4).
 const pgConnBaseline = "host=placeholder.invalid port=5432 database=x user=x password=x " +
 	"passfile='' application_name=tremelay-db-broker connect_timeout=5 " +
 	"sslmode=disable sslkey='' sslcert='' sslsni=1 sslrootcert='' sslpassword='' " +
 	"sslnegotiation=postgres target_session_attrs=any timezone=UTC options='' " +
-	"min_protocol_version=3.0 max_protocol_version=3.0 channel_binding=prefer " +
-	"require_auth=scram-sha-256"
+	"client_encoding=UTF8 min_protocol_version=3.0 max_protocol_version=3.0 " +
+	"channel_binding=prefer require_auth=scram-sha-256"
 
 func soleDBQuery(ops []string) bool {
 	return len(ops) == 1 && ops[0] == OpDBQuery
@@ -1351,6 +1351,7 @@ func (s *Session) buildPGConnConfig(cred dbCredential, pin net.IP, password []by
 		"statement_timeout":             timeoutMS,
 		"lock_timeout":                  timeoutMS,
 		"application_name":              "tremelay-db-broker",
+		"client_encoding":               "UTF8",
 		"TimeZone":                      "UTC",
 		"DateStyle":                     "ISO, MDY",
 		"bytea_output":                  "hex",
@@ -1796,8 +1797,9 @@ func executePGStatement(ctx context.Context, cfg *pgconn.Config, stmt dbStatemen
 	}
 	defer closeConn()
 
-	// DB-04 defense-in-depth: refuse any superuser login role before executing SQL.
-	if conn.ParameterStatus("is_superuser") != "off" {
+	// DB-04 defense-in-depth: refuse any superuser login role or non-UTF8
+	// client encoding before executing SQL.
+	if conn.ParameterStatus("is_superuser") != "off" || !strings.EqualFold(conn.ParameterStatus("client_encoding"), "UTF8") {
 		return DBQueryResponse{}, ErrDBUpstream
 	}
 
