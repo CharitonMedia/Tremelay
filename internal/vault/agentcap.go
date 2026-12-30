@@ -58,6 +58,8 @@ const (
 	capFieldHTTPQuery     = 26
 	capFieldHTTPMethods   = 27
 	capFieldInjection     = 28
+	capFieldTOTPCode      = 29
+	capFieldTOTPExpiresAt = 30
 
 	capTypeBytes  = 1
 	capTypeString = 2
@@ -74,6 +76,7 @@ const (
 	capDeniedExpired      = "denied_expired"
 	capDeniedKey          = "denied_key"
 	capFailed             = "failed"
+	capTOTPFailed         = "totp_failed"
 )
 
 // errCapStale means a handle this adapter issued no longer matches the grant
@@ -117,6 +120,7 @@ type agentCapBroker interface {
 	agentCapDescribe(agentID string, bound agentCapGrant) (agentCapView, error)
 	agentCapInvoke(agentID, grantID string, payload []byte) (LocalAttestation, error)
 	agentCapNetwork(context.Context, string, agentCapGrant, HTTPRequest) (capNetworkResult, error)
+	agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode, error)
 	agentCapDeny(agentID string, invoke bool) error
 	paceAgent(ctx context.Context, agentID string)
 }
@@ -281,6 +285,26 @@ func (a *AgentCapability) invokeBroker(ctx context.Context, req capRequest, epoc
 	if !ok {
 		return a.protocolDeny(true, capUnknownHandle)
 	}
+	if bound.operation == OpTOTPGenerate {
+		if payload != nil || req.broker != nil {
+			return a.protocolDeny(false, capMalformed)
+		}
+		code, err := a.broker.agentCapTOTP(a.agentID, bound)
+		if err != nil {
+			if capHost(err) {
+				return nil, err
+			}
+			return encodeCapError(capFromErr(err))
+		}
+		exp, err := requireTime(code.ExpiresAt)
+		if err != nil || !validTOTPCode(code.Code) {
+			return nil, ErrTOTPFailed
+		}
+		return encodeCap(capMethodInvoke, []capWire{
+			{id: capFieldTOTPCode, typ: capTypeString, val: []byte(code.Code)},
+			{id: capFieldTOTPExpiresAt, typ: capTypeString, val: []byte(exp.Format(time.RFC3339Nano))},
+		})
+	}
 	if bound.operation == OpSSHUserAuth {
 		if req.broker != nil || len(payload) == 0 || len(payload) > MaxSSHFrame {
 			return a.protocolDeny(false, capMalformed)
@@ -359,7 +383,7 @@ func (a *AgentCapability) bindAll(snaps []agentCapSnapshot) ([]capEntry, error) 
 		// An existing handle keeps its original grant, credential, key, and
 		// resource. A later list does not point it at another grant.
 		stored := a.byHandle[handle]
-		if (networkOperation(stored.operation) || stored.operation == OpSSHUserAuth) && stored != sn.agentCapGrant {
+		if (networkOperation(stored.operation) || stored.operation == OpSSHUserAuth || stored.operation == OpTOTPGenerate) && stored != sn.agentCapGrant {
 			sn.status = GrantRevoked
 		}
 		exp, err := requireTime(sn.expires)
@@ -399,6 +423,13 @@ func (b agentBinder) agentCapInvoke(agentID, grantID string, payload []byte) (Lo
 		return LocalAttestation{}, err
 	}
 	return b.s.localAttestExact(agentID, grantID, payload)
+}
+
+func (b agentBinder) agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode, error) {
+	if err := b.bound(agentID); err != nil {
+		return TOTPCode{}, err
+	}
+	return b.s.totpGenerateExact(agentID, bound)
 }
 
 func (b agentBinder) paceAgent(ctx context.Context, agentID string) { b.s.paceAgent(ctx, agentID) }
@@ -507,7 +538,7 @@ func (s *Session) agentCapDescribe(agentID string, bound agentCapGrant) (agentCa
 		return agentCapView{}, ErrInvalid
 	}
 	status := s.attestCapStatus(g, now)
-	if networkOperation(bound.operation) || bound.operation == OpSSHUserAuth {
+	if networkOperation(bound.operation) || bound.operation == OpSSHUserAuth || bound.operation == OpTOTPGenerate {
 		c, ok := s.credByID(bound.credID)
 		if !ok || c.Gen != bound.credGen || c.Lifecycle.State != StateActive {
 			status = GrantRevoked
@@ -635,6 +666,8 @@ func capFromErr(err error) string {
 		return capDeniedKey
 	case errors.Is(err, ErrSignFailed):
 		return capFailed
+	case errors.Is(err, ErrTOTPFailed):
+		return capTOTPFailed
 	default:
 		return capDenied
 	}
@@ -664,6 +697,8 @@ func capText(code string) (string, bool) {
 		return "key identity does not match", true
 	case capFailed:
 		return "attestation failed", true
+	case capTOTPFailed:
+		return "totp generation failed", true
 	default:
 		return "", false
 	}
@@ -704,6 +739,7 @@ type capResponse struct {
 	att         LocalAttestation
 	network     capNetworkResult
 	sshResponse []byte
+	totp        *TOTPCode
 }
 
 func parseCapRequest(msg []byte) (capRequest, string) {
@@ -1042,6 +1078,14 @@ func brokerEntryOK(e capEntry) bool {
 }
 
 func decodeCapInvoke(fields map[byte]capWire) (capResponse, error) {
+	if code, ok := capString(fields, capFieldTOTPCode); ok {
+		expStr, eok := capString(fields, capFieldTOTPExpiresAt)
+		exp, tok := canonicalAuditTime(expStr)
+		if !eok || !tok || len(fields) != 2 || !validTOTPCode(code) {
+			return capResponse{}, ErrInvalid
+		}
+		return capResponse{method: capMethodInvoke, totp: &TOTPCode{Code: code, ExpiresAt: exp}}, nil
+	}
 	if f, ok := fields[capFieldSSHResponse]; ok {
 		if len(fields) != 1 || f.typ != capTypeBytes || !validCapSSHResponse(f.val) {
 			return capResponse{}, ErrInvalid

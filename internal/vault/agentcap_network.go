@@ -22,7 +22,7 @@ func capEntryScopeOK(op, resource, keyID string) bool {
 	if op == OpLocalArtifactAttest {
 		return canonicalKeyID(keyID) && validateResource(resource) == nil
 	}
-	if op == OpSSHUserAuth {
+	if op == OpSSHUserAuth || op == OpTOTPGenerate {
 		return keyID == "" && validateResource(resource) == nil
 	}
 	if keyID != "" {
@@ -51,6 +51,10 @@ func (s *Session) capGrantSupported(g grantRecord) bool {
 	if op == OpSSHUserAuth {
 		c, ok := s.credByID(g.CredentialID)
 		return sshGrantShape(g) && validateResource(g.Resource) == nil && ok && c.Type == CredTypeEd25519
+	}
+	if op == OpTOTPGenerate {
+		c, ok := s.credByID(g.CredentialID)
+		return totpGrantShape(g) && validateResource(g.Resource) == nil && ok && c.Type == CredTypeTOTP
 	}
 	if op == OpHTTPBroker && !brokerGrantShape(g) {
 		return false

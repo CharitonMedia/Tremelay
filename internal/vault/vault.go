@@ -79,7 +79,7 @@ var credentialTypes = []string{
 	"ssh_key",
 	"certificate",
 	"database",
-	"totp",
+	CredTypeTOTP,
 	"generic",
 	CredTypeEd25519,
 }
@@ -158,6 +158,9 @@ var (
 	// ErrSignFailed means a local attestation did not produce a signature.
 	// The text is fixed. It does not include key bytes, payloads, or parser output.
 	ErrSignFailed = errors.New("signing failed")
+	// ErrTOTPFailed means TOTP generation could not produce a code.
+	// The text is fixed. It does not include seed bytes, codes, or parser output.
+	ErrTOTPFailed = errors.New("totp generation failed")
 	// ErrConflict means a credential changed while it was being evaluated.
 	// The in-flight evaluation is discarded. The text is fixed.
 	ErrConflict = errors.New("credential changed during evaluation")
@@ -288,10 +291,10 @@ type Session struct {
 	witness         string
 	witnessRequired bool
 	header          fileHeader
-	creds  []credential
-	agents []agentRecord
-	grants []grantRecord
-	audit  []auditEvent
+	creds           []credential
+	agents          []agentRecord
+	grants          []grantRecord
+	audit           []auditEvent
 	// base is the last archived audit row, nil until an archive. audit[0]
 	// follows it.
 	base     *auditBase
@@ -317,6 +320,10 @@ type Session struct {
 	// before Ed25519 signing. A non-nil error withholds the signature.
 	// Tests use it. Production leaves it nil.
 	sshFault func() error
+	// totpFault, when set, runs after the TOTP allowed row commits and before
+	// code generation. A non-nil error withholds the code. Tests use it.
+	// Production leaves it nil.
+	totpFault func() error
 	// clock, when set, is the trusted time for grant expiry and capability
 	// status. Production leaves it nil and uses time.Now. Agent-facing
 	// methods cannot set it.

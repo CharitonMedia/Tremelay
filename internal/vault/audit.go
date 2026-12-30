@@ -38,6 +38,7 @@ const (
 	actionBroker             = "broker_http"
 	actionLocalAttest        = "local_attest"
 	actionSSHUserAuth        = "ssh_userauth"
+	actionTOTPGenerate       = "totp_generate"
 	actionAgentCap           = "agent_capability"
 	actionNotify             = "notify"
 	actionContain            = "contain"
@@ -461,7 +462,7 @@ func knownAction(action string) bool {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
-		actionBroker, actionLocalAttest, actionSSHUserAuth, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBroker, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
@@ -477,7 +478,7 @@ func noticeAction(action string) bool {
 func capabilityAction(action string) bool {
 	switch action {
 	case actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
-		actionDaemonAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionLocalAttest, actionSSHUserAuth, actionAgentCap:
+		actionDaemonAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
 		return true
 	default:
 		return false
@@ -539,6 +540,7 @@ func validAuditShape(ev auditEvent) error {
 		switch {
 		case ev.Action == actionLocalAttest && localAttestResult(ev.Result):
 		case ev.Action == actionSSHUserAuth && sshUserAuthResult(ev.Result):
+		case ev.Action == actionTOTPGenerate && totpGenerateResult(ev.Result):
 		case ev.Action == actionAuthorize && (ev.Result == resultFailed || ev.Result == resultDeniedKey):
 		case ev.Action == actionBroker && brokerOnlyResult(ev.Result):
 		default:
@@ -597,7 +599,9 @@ func validAuditShape(ev auditEvent) error {
 		}
 		switch ev.Result {
 		case resultDeniedKey, resultFailed:
-			if (ev.Operation != OpLocalArtifactAttest && ev.Operation != OpSSHUserAuth) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypeEd25519 {
+			ed25519OK := (ev.Operation == OpLocalArtifactAttest || ev.Operation == OpSSHUserAuth) && ev.CredType == CredTypeEd25519
+			totpOK := ev.Result == resultFailed && ev.Operation == OpTOTPGenerate && ev.CredType == CredTypeTOTP
+			if (!ed25519OK && !totpOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 				return ErrAudit
 			}
 		default:
@@ -643,6 +647,10 @@ func validAuditShape(ev auditEvent) error {
 		}
 	case actionSSHUserAuth:
 		if err := validSSHUserAuthAudit(ev); err != nil {
+			return err
+		}
+	case actionTOTPGenerate:
+		if err := validTOTPGenerateAudit(ev); err != nil {
 			return err
 		}
 	case actionAgentCap:
@@ -758,6 +766,10 @@ func localAttestResult(result string) bool {
 	}
 }
 
+func totpGenerateResult(result string) bool {
+	return result == resultCompleted || result == resultFailed
+}
+
 func sshUserAuthResult(result string) bool {
 	switch result {
 	case resultAllowed, resultCompleted, resultFailed, resultDeniedKey, resultDenied,
@@ -789,12 +801,49 @@ func validSSHUserAuthAudit(ev auditEvent) error {
 // Handles, payloads, and caller method text are not fields.
 func validAgentCapAudit(ev auditEvent) error {
 	if ev.Result == resultAllowed {
-		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ((ev.Operation == OpLocalArtifactAttest || ev.Operation == OpSSHUserAuth) && ev.CredType != CredTypeEd25519) || (ev.Operation != OpLocalArtifactAttest && ev.Operation != OpSSHUserAuth && (!networkOperation(ev.Operation) || ev.CredType == "")) {
+		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 			return ErrAudit
+		}
+		switch ev.Operation {
+		case OpLocalArtifactAttest, OpSSHUserAuth:
+			if ev.CredType != CredTypeEd25519 {
+				return ErrAudit
+			}
+		case OpTOTPGenerate:
+			if ev.CredType != CredTypeTOTP {
+				return ErrAudit
+			}
+		default:
+			if !networkOperation(ev.Operation) || ev.CredType == "" {
+				return ErrAudit
+			}
 		}
 		return nil
 	}
 	if ev.Result != resultDenied || ev.GrantID != "" || ev.Operation != "" || ev.CredID != "" || ev.CredType != "" {
+		return ErrAudit
+	}
+	return nil
+}
+
+// validTOTPGenerateAudit keeps TOTP generation rows on fixed codes.
+// The seed, generated 6-digit code, and resource string are never fields.
+func validTOTPGenerateAudit(ev auditEvent) error {
+	if stringsContainComma(ev.Operation) || (ev.Operation != "" && ev.Operation != OpTOTPGenerate) {
+		return ErrAudit
+	}
+	switch ev.Result {
+	case resultAllowed, resultCompleted, resultFailed:
+		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypeTOTP || ev.Operation != OpTOTPGenerate {
+			return ErrAudit
+		}
+	case resultDenied:
+		if ev.GrantID != "" || ev.Operation != "" || ev.CredID != "" || ev.CredType != "" {
+			return ErrAudit
+		}
+	case resultDeniedAgent, resultDeniedCredential, resultDeniedOperation,
+		resultDeniedScope, resultDeniedExpired, resultDeniedRevoked, resultDeniedMissing:
+	default:
 		return ErrAudit
 	}
 	return nil
