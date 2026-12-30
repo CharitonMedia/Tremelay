@@ -360,6 +360,24 @@ func baseClass(ev auditEvent) Classification {
 			return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
 		}
 	}
+	if ev.Action == actionDBQuery {
+		switch ev.Result {
+		case resultAllowed, resultCompleted, resultUpstreamError, resultLimitExceeded, resultTimeout:
+			return Classification{Class: ClassRoutine, Severity: SeverityInfo}
+		case resultDeniedRevoked:
+			return Classification{Class: ClassReplay, Severity: SeverityHigh}
+		case resultDeniedSSRF:
+			return Classification{Class: ClassSSRF, Severity: SeverityCritical}
+		case resultDeniedAbuse:
+			return Classification{Class: ClassRate, Severity: SeverityHigh}
+		case resultDenied, resultDeniedAgent, resultDeniedCredential, resultDeniedOperation,
+			resultDeniedScope, resultDeniedExpired, resultDeniedMissing, resultDeniedDestination,
+			resultDeniedMalformed, resultDeniedConcurrency:
+			return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
+		default:
+			return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
+		}
+	}
 	switch ev.Result {
 	case resultAllowed, resultCompleted, resultUpstreamError:
 		return Classification{Class: ClassRoutine, Severity: SeverityInfo}
@@ -652,6 +670,7 @@ type AuditRecord struct {
 	RefSeq         uint64 `json:"ref_seq,omitempty"`
 	Reasons        string `json:"reasons,omitempty"`
 	CredGen        uint64 `json:"cred_gen,omitempty"`
+	StatementID    string `json:"statement_id,omitempty"`
 	Hash           string `json:"hash"`
 }
 
@@ -832,6 +851,7 @@ func auditRecordClass(ev auditEvent, class Classification) AuditRecord {
 		RefSeq:         ev.RefSeq,
 		Reasons:        ev.Reasons,
 		CredGen:        ev.CredGen,
+		StatementID:    ev.StatementID,
 		Hash:           ev.Hash,
 	}
 }

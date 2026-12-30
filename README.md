@@ -217,8 +217,8 @@ Read this before you trust it with anything.
   second. `tremelay audit archive` moves the old rows to a file you keep; it
   never runs by itself. See
   [docs/vault-lifecycle.md](docs/vault-lifecycle.md#archive-old-audit-rows).
-- **No interactive OAuth login flows, no database session brokering, no browser
-  form fill.** OAuth 2.0 refresh-token brokering (`oauth_broker`,
+- **No interactive OAuth login flows, no browser form fill.** OAuth 2.0
+  refresh-token brokering (`oauth_broker`,
   [ADR 0036](docs/adr/0036-oauth-refresh-token-broker.md)) exchanges vault-held
   refresh tokens for short-lived Bearer access tokens without exposing either
   token to agents; obtaining the initial refresh token remains a human
@@ -226,8 +226,12 @@ Read this before you trust it with anything.
   [ADR 0037](docs/adr/0037-provider-assisted-rotation.md)) is available on the
   human control plane behind a general `RotationProvider` interface with
   Cloudflare User API Tokens (`cloudflare_api_token`) as the first built-in
-  provider. The remaining items are in [VISION.md](VISION.md) and on the
-  roadmap, not in v1.
+  provider. Read-only PostgreSQL query brokering (`db_query`,
+  [ADR 0038](docs/adr/0038-database-session-brokering.md)) executes
+  human-defined immutable statements with typed driver parameters and fixed
+  column projections without exposing passwords, SQL, or sessions to agents
+  (other database engines, writes/DDL, and arbitrary SQL remain excluded). The
+  remaining items are in [VISION.md](VISION.md) and on the roadmap, not in v1.
 - **No third-party audit.** No independent security review yet. New releases
   built by the release workflow carry keyless Sigstore build provenance bundles
   ([ADR 0031](docs/adr/0031-release-provenance.md)); historical releases
@@ -250,7 +254,7 @@ Read this before you trust it with anything.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) · [VISION.md](VISION.md) ·
 [ADRs](docs/adr/) · [vault lifecycle](docs/vault-lifecycle.md) ·
-[HTTP broker](docs/adr/0025-http-broker-v1.md) · [SSH signing](docs/ssh-agent.md) ·
+[HTTP broker](docs/adr/0025-http-broker-v1.md) · [database broker](docs/database-broker.md) · [SSH signing](docs/ssh-agent.md) ·
 [measured client integrations](docs/named-client-mcp-tests.md) ·
 [what is in v1](V1.md) · [milestone history](MILESTONES.md)
 

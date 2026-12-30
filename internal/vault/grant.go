@@ -39,7 +39,7 @@ const (
 
 // grantOperations is the closed set of capability operations. Secret retrieval
 // is not in the set.
-var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate}
+var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate, OpDBQuery}
 
 // GrantOperations returns a copy of the operation allowlist.
 func GrantOperations() []string {
@@ -105,6 +105,12 @@ type Grant struct {
 	HTTPMethods    []string
 	HTTPInject     string
 	HTTPInjectName string
+	// DBStatementID, DBStatementRev, and DBBindingDigest pin a db_query grant
+	// to one immutable statement revision and full destination/role/TLS/CIDR/
+	// limit configuration (ADR 0038). Empty for every other operation.
+	DBStatementID   string
+	DBStatementRev  uint64
+	DBBindingDigest string
 }
 
 // Capability is the agent-visible description of one grant.
@@ -130,6 +136,10 @@ type Capability struct {
 	HTTPMethods    []string
 	HTTPInject     string
 	HTTPInjectName string
+	// DBStatementID and DBStatementRev describe a db_query grant (ADR 0038).
+	DBStatementID   string
+	DBStatementRev  uint64
+	DBBindingDigest string
 }
 
 type agentRecord struct {
@@ -173,6 +183,9 @@ type grantRecord struct {
 	HTTPMethods     []string   `json:"http_methods,omitempty"`
 	HTTPInject      string     `json:"http_inject,omitempty"`
 	HTTPInjectName  string     `json:"http_inject_name,omitempty"`
+	DBStatementID   string     `json:"db_statement_id,omitempty"`
+	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
+	DBBindingDigest string     `json:"db_binding_digest,omitempty"`
 }
 
 // capabilityView is the slice of the vault an agent principal can call.
@@ -185,6 +198,7 @@ type capabilityView interface {
 	brokerOAuth(agentID string, req HTTPRequest) (HTTPResponse, error)
 	localAttest(agentID string, req LocalAttestRequest) (LocalAttestation, error)
 	generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error)
+	queryDatabase(ctx context.Context, agentID string, req DBQueryRequest) (DBQueryResponse, error)
 }
 
 // RemoteReleaseCheck holds the two-phase remote custody recheck run at every
@@ -275,6 +289,13 @@ func (b agentBinder) generateTOTP(agentID string, req TOTPGenerateRequest) (TOTP
 		return TOTPCode{}, err
 	}
 	return b.s.generateTOTP(agentID, req)
+}
+
+func (b agentBinder) queryDatabase(ctx context.Context, agentID string, req DBQueryRequest) (DBQueryResponse, error) {
+	if err := b.bound(agentID); err != nil {
+		return DBQueryResponse{}, err
+	}
+	return b.s.dbQuery(ctx, agentID, b.gen, req, nil)
 }
 
 // AgentPrincipal is the agent-facing handle for one identity.
@@ -369,6 +390,17 @@ func (a *AgentPrincipal) GenerateTOTP(req TOTPGenerateRequest) (TOTPCode, error)
 		return TOTPCode{}, ErrUnauthenticated
 	}
 	return a.view.generateTOTP(a.id, req)
+}
+
+// QueryDatabase executes one human-defined, immutable read-only PostgreSQL
+// statement revision authorized by an exact db_query grant, returning only the
+// approved typed result-column projection. The database password and SQL never
+// leave the broker. See ADR 0038.
+func (a *AgentPrincipal) QueryDatabase(ctx context.Context, req DBQueryRequest) (DBQueryResponse, error) {
+	if a == nil || a.view == nil {
+		return DBQueryResponse{}, ErrUnauthenticated
+	}
+	return a.view.queryDatabase(ctx, a.id, req)
 }
 
 // CreateAgent persists a new agent principal and mints its bearer token.
@@ -770,6 +802,9 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 	if err := totpGrantOK(ops, spec, credType); err != nil {
 		return deny(err)
 	}
+	if err := dbGrantOK(ops, spec, credType); err != nil {
+		return deny(err)
+	}
 	methods, _ := canonicalMethods(spec.HTTPMethods)
 	httpInject := spec.HTTPInject
 	if soleOAuthBroker(ops) {
@@ -814,23 +849,55 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 			return deny(ErrInvalid)
 		}
 	}
+	var dbStmtID string
+	var dbStmtRev uint64
+	var dbBindDigest string
+	if soleDBQuery(ops) {
+		c, ok := s.credByID(credID)
+		if !ok || c.Type != CredTypeDatabase || c.Lifecycle.State != StateActive {
+			return deny(ErrInvalid)
+		}
+		secret, ok := s.copySecret(credID)
+		if !ok {
+			return deny(ErrInvalid)
+		}
+		cred, perr := parseDBCredentialMode(secret, s.dbTestHostAllowed)
+		wipe(secret)
+		if perr != nil {
+			return deny(ErrInvalid)
+		}
+		stName, stRev, ok := parseDBResource(spec.Resource)
+		if !ok {
+			return deny(ErrInvalid)
+		}
+		st, found := cred.findStatement(stName, stRev)
+		if !found {
+			return deny(ErrInvalid)
+		}
+		dbStmtID = st.StatementID
+		dbStmtRev = st.Rev
+		dbBindDigest = dbBindingDigest(cred, st)
+	}
 	id, err := newID()
 	if err != nil {
 		return Grant{}, err
 	}
 	rec := grantRecord{
-		ID:             id,
-		AgentID:        agentID,
-		Operations:     ops,
-		Resource:       spec.Resource,
-		CreatedAt:      now,
-		ExpiresAt:      expires,
-		KeyID:          keyID,
-		SSHUsername:    spec.SSHUsername,
-		SSHHostKey:     dup(spec.SSHHostKey),
-		HTTPMethods:    methods,
-		HTTPInject:     httpInject,
-		HTTPInjectName: spec.HTTPInjectName,
+		ID:              id,
+		AgentID:         agentID,
+		Operations:      ops,
+		Resource:        spec.Resource,
+		CreatedAt:       now,
+		ExpiresAt:       expires,
+		KeyID:           keyID,
+		SSHUsername:     spec.SSHUsername,
+		SSHHostKey:      dup(spec.SSHHostKey),
+		HTTPMethods:     methods,
+		HTTPInject:      httpInject,
+		HTTPInjectName:  spec.HTTPInjectName,
+		DBStatementID:   dbStmtID,
+		DBStatementRev:  dbStmtRev,
+		DBBindingDigest: dbBindDigest,
 	}
 	if spec.CredentialID != "" {
 		rec.CredentialID = credID
@@ -1116,6 +1183,9 @@ func (s *Session) authorizeCapability(agentID, credentialID, operation, resource
 	if cause == nil && operation == OpOAuthBroker {
 		partial, cause = s.screenOAuthCred(partial)
 	}
+	if cause == nil && operation == OpDBQuery {
+		partial, cause = s.screenDBCred(partial)
+	}
 	partial.Action = actionAuthorize
 	if err := s.finish(partial, cause); err != nil {
 		return "", err
@@ -1291,7 +1361,7 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		}
 		// A class grant or a grant with no key id is not signing authority.
 		// Checked after the operation so a sign or http grant stays denied_operation.
-		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) || !oauthCredScope(g, op) {
+		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) || !oauthCredScope(g, op) || !dbCredScope(g, op) {
 			credMismatch = preferID(credMismatch, g.ID)
 			continue
 		}
@@ -1390,6 +1460,9 @@ func (g grantRecord) capability(now time.Time) Capability {
 		HTTPMethods:     append([]string(nil), g.HTTPMethods...),
 		HTTPInject:      g.HTTPInject,
 		HTTPInjectName:  g.HTTPInjectName,
+		DBStatementID:   g.DBStatementID,
+		DBStatementRev:  g.DBStatementRev,
+		DBBindingDigest: g.DBBindingDigest,
 	}
 }
 
@@ -1424,6 +1497,9 @@ func (g grantRecord) public() Grant {
 		HTTPMethods:     append([]string(nil), g.HTTPMethods...),
 		HTTPInject:      g.HTTPInject,
 		HTTPInjectName:  g.HTTPInjectName,
+		DBStatementID:   g.DBStatementID,
+		DBStatementRev:  g.DBStatementRev,
+		DBBindingDigest: g.DBBindingDigest,
 	}
 }
 
@@ -1613,6 +1689,9 @@ func validateAgentsAndGrants(doc document) error {
 			return err
 		}
 		if err := validateTOTPGrant(g, credTypes); err != nil {
+			return err
+		}
+		if err := validateDBGrant(g, credTypes); err != nil {
 			return err
 		}
 	}

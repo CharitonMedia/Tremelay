@@ -259,6 +259,14 @@ func setCredentialSecrets(red *Redactor, credID, typ string, raw []byte, extra .
 			}
 		}
 	}
+	if typ == CredTypeDatabase && len(raw) > 0 {
+		// Opaque pre-ADR-0038 database credentials remain valid; when raw
+		// parses as an ADR 0038 database credential JSON, also register its
+		// password explicitly in this credential's bounded redactor slot.
+		if cred, err := parseDBCredentialMode(raw, true); err == nil && cred.Password != "" {
+			items = append(items, []byte(cred.Password))
+		}
+	}
 	items = append(items, extra...)
 	red.SetSlot(credID, items...)
 }

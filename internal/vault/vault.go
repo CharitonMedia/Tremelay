@@ -81,7 +81,7 @@ var credentialTypes = []string{
 	"oauth",
 	"ssh_key",
 	"certificate",
-	"database",
+	CredTypeDatabase,
 	CredTypeTOTP,
 	"generic",
 	CredTypeEd25519,
@@ -164,6 +164,16 @@ var (
 	// ErrTOTPFailed means TOTP generation could not produce a code.
 	// The text is fixed. It does not include seed bytes, codes, or parser output.
 	ErrTOTPFailed = errors.New("totp generation failed")
+	// ErrDBUpstream means a brokered PostgreSQL query failed or could not be completed.
+	// The text is fixed and never includes SQL, parameters, rows, passwords, or PgError text.
+	ErrDBUpstream = errors.New("database query failed")
+	// ErrDBLimit means a brokered PostgreSQL result exceeded a configured row, field,
+	// wire-message, or total-byte ceiling.
+	ErrDBLimit = errors.New("database result limit exceeded")
+	// ErrDBTimeout means a brokered PostgreSQL query exceeded its deadline.
+	ErrDBTimeout = errors.New("database query timed out")
+	// ErrDBConcurrency means a brokered PostgreSQL concurrency ceiling was reached.
+	ErrDBConcurrency = errors.New("database concurrency limit exceeded")
 	// ErrConflict means a credential changed while it was being evaluated.
 	// The in-flight evaluation is discarded. The text is fixed.
 	ErrConflict = errors.New("credential changed during evaluation")
@@ -342,6 +352,16 @@ type Session struct {
 	oauthRefreshing map[string]chan struct{}
 	// oauthRefreshSeq counts completed refreshes per credential ID.
 	oauthRefreshSeq map[string]uint64
+	// dbSlotMu guards in-flight db_query concurrency counters.
+	dbSlotMu         sync.Mutex
+	dbInFlightTotal  int
+	dbInFlightByCred map[string]int
+	// dbFaultBeforeDial, dbFaultAfterExec, and dbTestHostAllowed are unexported
+	// test-only seams for db_query fault injection and synthetic fixture hosts.
+	// Production leaves them nil/false.
+	dbFaultBeforeDial func() error
+	dbFaultAfterExec  func() error
+	dbTestHostAllowed bool
 	// clock, when set, is the trusted time for grant expiry and capability
 	// status. Production leaves it nil and uses time.Now. Agent-facing
 	// methods cannot set it.
