@@ -66,6 +66,9 @@ const (
 
 	// StateActive is the lifecycle state of a newly stored credential.
 	StateActive = "active"
+	// StateRevoked marks an OAuth credential whose refresh token was revoked
+	// by the provider (RFC 6749 invalid_grant). See ADR 0036.
+	StateRevoked = "revoked"
 )
 
 // credentialTypes is the allowlist stored with each credential.
@@ -324,6 +327,17 @@ type Session struct {
 	// code generation. A non-nil error withholds the code. Tests use it.
 	// Production leaves it nil.
 	totpFault func() error
+	// oauthFault, when set, runs unlocked after OAuth access-token resolution
+	// and before API credential injection. Tests use it. Production leaves it nil.
+	oauthFault func() error
+	// oauthCache holds short-lived in-memory OAuth access tokens keyed by
+	// credential ID. Never persisted to disk; wiped on Lock/rekey/eviction.
+	oauthCache map[string]*oauthCacheEntry
+	// oauthRefreshing serializes concurrent refreshes of the same OAuth
+	// credential inside this session so a rotating refresh token is not raced.
+	oauthRefreshing map[string]chan struct{}
+	// oauthRefreshSeq counts completed refreshes per credential ID.
+	oauthRefreshSeq map[string]uint64
 	// clock, when set, is the trusted time for grant expiry and capability
 	// status. Production leaves it nil and uses time.Now. Agent-facing
 	// methods cannot set it.
@@ -570,7 +584,7 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 		red.Add(passphrase)
 	}
 	for i := range doc.Credentials {
-		red.Add(doc.Credentials[i].Secret)
+		addCredentialSecrets(red, doc.Credentials[i].Type, doc.Credentials[i].Secret)
 	}
 	s := &Session{
 		path:            path,
@@ -634,6 +648,9 @@ func (s *Session) lockLocked() {
 	s.checker = nil
 	s.hpolicy = healthPolicy{}
 	s.dekReloadPubKey = nil
+	s.wipeOAuthCacheLocked()
+	s.oauthRefreshing = nil
+	s.oauthRefreshSeq = nil
 	s.locked.Store(false)
 	if s.redactor != nil {
 		s.redactor.Wipe()
@@ -702,7 +719,7 @@ func (s *Session) Put(label, typ string, secret []byte, opt PutOptions) (Credent
 			ReviewEvery:   reviewEvery,
 		},
 	}
-	s.redactor.Add(secret)
+	addCredentialSecrets(s.redactor, typ, secret)
 	stored, err := s.storeNew(rec)
 	if err != nil {
 		wipe(rec.Secret)
@@ -809,6 +826,7 @@ func (s *Session) adoptLocked() error {
 		// never heals, so the session is retired and a daemon locks and
 		// exits. Before this it answered every call with an IO error forever.
 		if errors.Is(err, sql.ErrNoRows) || s.fileReplaced() {
+			s.wipeOAuthCacheLocked()
 			s.defunct = true
 			return ErrCorrupt
 		}
@@ -817,6 +835,7 @@ func (s *Session) adoptLocked() error {
 		return ErrIO
 	}
 	if seq < 0 || tip < 0 {
+		s.wipeOAuthCacheLocked()
 		s.defunct = true
 		return ErrAudit
 	}
@@ -824,6 +843,7 @@ func (s *Session) adoptLocked() error {
 	case uint64(seq) == s.header.AuditSeq && head == s.header.AuditHead && uint64(tip) == s.header.AuditSeq:
 		return nil
 	case uint64(seq) < s.header.AuditSeq || uint64(tip) < s.header.AuditSeq:
+		s.wipeOAuthCacheLocked()
 		s.defunct = true
 		return ErrCorrupt
 	}
@@ -835,29 +855,30 @@ func (s *Session) adoptLocked() error {
 // under the exclusive witness lock and retiring the session on any divergence,
 // rollback, custody failure, or missing witness.
 func (s *Session) adoptWithWitnessLocked() error {
+	retire := func(err error) error {
+		s.wipeOAuthCacheLocked()
+		s.defunct = true
+		return err
+	}
 	unlockW, err := lockWitness(s.witness)
 	if err != nil {
-		s.defunct = true
-		return ErrWitness
+		return retire(ErrWitness)
 	}
 	defer unlockW()
 	w, err := readWitnessState(s.witness)
 	if err != nil || w.VaultID != s.id {
-		s.defunct = true
-		return ErrWitness
+		return retire(ErrWitness)
 	}
 	var seq, tip int64
 	var head string
 	if err := s.db.QueryRow(`SELECT audit_seq, audit_head, COALESCE((SELECT seq FROM audit ORDER BY seq DESC LIMIT 1), 0) FROM vault WHERE id=?`, s.id).Scan(&seq, &head, &tip); err != nil {
 		if errors.Is(err, sql.ErrNoRows) || s.fileReplaced() {
-			s.defunct = true
-			return ErrCorrupt
+			return retire(ErrCorrupt)
 		}
 		return ErrIO
 	}
 	if seq < 0 || tip < 0 {
-		s.defunct = true
-		return ErrAudit
+		return retire(ErrAudit)
 	}
 	if w.Pending != nil {
 		snapH, snapEv, serr := readVaultSnapshot(s.db, false)
@@ -865,35 +886,30 @@ func (s *Session) adoptWithWitnessLocked() error {
 			return serr
 		}
 		if serr != nil {
-			s.defunct = true
-			return serr
+			return retire(serr)
 		}
 		w, err = reconcileWitnessLocked(s.witness, w, snapH, snapEv)
 		if err != nil {
-			s.defunct = true
-			return ErrWitness
+			return retire(ErrWitness)
 		}
 		seq = int64(snapH.AuditSeq)
 		head = snapH.AuditHead
 		tip = int64(snapEv[len(snapEv)-1].Seq)
 	}
 	if uint64(seq) != w.Committed.Seq || head != w.Committed.Hash {
-		s.defunct = true
-		return ErrWitness
+		return retire(ErrWitness)
 	}
 	switch {
 	case w.Committed.Seq == s.header.AuditSeq && w.Committed.Hash == s.header.AuditHead && uint64(tip) == s.header.AuditSeq:
 		return nil
 	case w.Committed.Seq < s.header.AuditSeq || uint64(tip) < s.header.AuditSeq:
-		s.defunct = true
-		return ErrWitness
+		return retire(ErrWitness)
 	}
 	if err := s.reloadLocked(); err != nil {
 		return err
 	}
 	if s.header.AuditSeq != w.Committed.Seq || s.header.AuditHead != w.Committed.Hash {
-		s.defunct = true
-		return ErrWitness
+		return retire(ErrWitness)
 	}
 	return nil
 }
@@ -932,6 +948,7 @@ func (s *Session) fileReplaced() bool {
 // than leaving it serving unverified state.
 func (s *Session) reloadLocked() error {
 	fail := func(err error) error {
+		s.wipeOAuthCacheLocked()
 		s.defunct = true
 		return err
 	}
@@ -966,6 +983,7 @@ func (s *Session) reloadLocked() error {
 		s.dek = nil
 		wipeCredentials(s.creds)
 		s.creds = nil
+		s.wipeOAuthCacheLocked()
 		s.defunct = true
 		close(s.rekeyCh())
 		if aerr := appendDenial(s.db, s.id); aerr != nil {
@@ -985,7 +1003,7 @@ func (s *Session) reloadLocked() error {
 		return fail(ErrWitness)
 	}
 	for i := range doc.Credentials {
-		s.redactor.Add(doc.Credentials[i].Secret)
+		addCredentialSecrets(s.redactor, doc.Credentials[i].Type, doc.Credentials[i].Secret)
 	}
 	// Zeroing the superseded secrets matches Lock, which an entrant holding
 	// this mutex can already call between a callback and its continuation.
@@ -993,6 +1011,7 @@ func (s *Session) reloadLocked() error {
 	s.reloads++
 	s.header = header
 	s.creds = doc.Credentials
+	s.reconcileOAuthCacheLocked()
 	s.agents = doc.Agents
 	s.grants = doc.Grants
 	s.audit = events
@@ -1439,6 +1458,7 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 	if rot != nil {
 		wipe(s.dek)
 		s.dek = append([]byte(nil), rot.newDEK...)
+		s.wipeOAuthCacheLocked()
 	}
 	// Append only after the transaction succeeds. A failed commit leaves the
 	// prefix in place, and append grows the backing array instead of copying
@@ -1681,7 +1701,8 @@ func validateStored(creds []credential) error {
 			return ErrCorrupt
 		}
 		seen[c.ID] = struct{}{}
-		if c.Lifecycle.State != StateActive || c.Lifecycle.CreatedAt.IsZero() || c.Lifecycle.UpdatedAt.IsZero() {
+		stateOK := c.Lifecycle.State == StateActive || (c.Type == CredTypeOAuth && c.Lifecycle.State == StateRevoked)
+		if !stateOK || c.Lifecycle.CreatedAt.IsZero() || c.Lifecycle.UpdatedAt.IsZero() {
 			return ErrCorrupt
 		}
 		if c.Lifecycle.RotationEvery < 0 || c.Lifecycle.ReviewEvery < 0 || c.Lifecycle.RotationEvery > maxPolicySeconds || c.Lifecycle.ReviewEvery > maxPolicySeconds {

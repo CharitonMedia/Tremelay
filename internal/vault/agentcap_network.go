@@ -15,7 +15,7 @@ type capNetworkResult struct {
 }
 
 func networkOperation(op string) bool {
-	return op == OpHTTPRequest || op == OpHTTPBroker
+	return op == OpHTTPRequest || op == OpHTTPBroker || op == OpOAuthBroker
 }
 
 func capEntryScopeOK(op, resource, keyID string) bool {
@@ -28,7 +28,7 @@ func capEntryScopeOK(op, resource, keyID string) bool {
 	if keyID != "" {
 		return false
 	}
-	if op == OpHTTPBroker {
+	if brokerStyleOp(op) {
 		_, _, _, ok := brokerScope(resource)
 		return ok
 	}
@@ -58,6 +58,10 @@ func (s *Session) capGrantSupported(g grantRecord) bool {
 	}
 	if op == OpHTTPBroker && !brokerGrantShape(g) {
 		return false
+	}
+	if op == OpOAuthBroker {
+		c, ok := s.credByID(g.CredentialID)
+		return oauthGrantShape(g) && ok && c.Type == CredTypeOAuth
 	}
 	if !capEntryScopeOK(op, g.Resource, g.KeyID) {
 		return false
@@ -90,7 +94,7 @@ func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound age
 		return capNetworkResult{}, err
 	}
 	out := capNetworkResult{operation: bound.operation}
-	if bound.operation == OpHTTPBroker {
+	if brokerStyleOp(bound.operation) {
 		// The handle pins one origin, method set and prefix. The invoke
 		// message supplies the rest of the request, so the pinned scope is
 		// enforced here, before the destination is resolved.
@@ -103,7 +107,13 @@ func (s *Session) agentCapNetwork(ctx context.Context, agentID string, bound age
 			partial.Result = boundScopeResult(cause)
 			return capNetworkResult{}, s.failExactNetwork(partial, req.Method, cause)
 		}
-		resp, err := s.brokerRequestUnlocked(ctx, agentID, req, &bound)
+		var resp HTTPResponse
+		var err error
+		if bound.operation == OpOAuthBroker {
+			resp, err = s.brokerOAuthUnlocked(ctx, agentID, req, &bound)
+		} else {
+			resp, err = s.brokerRequestUnlocked(ctx, agentID, req, &bound)
+		}
 		if err != nil {
 			return capNetworkResult{}, err
 		}
@@ -226,7 +236,7 @@ func encodeNetworkResult(out capNetworkResult) ([]byte, error) {
 	fields := []capWire{{id: capFieldHTTPStatus, typ: capTypeString, val: []byte(strconv.Itoa(out.status))}}
 	switch out.operation {
 	case OpHTTPRequest:
-	case OpHTTPBroker:
+	case OpHTTPBroker, OpOAuthBroker:
 		block := encodeHeaderBlock(out.response.Headers)
 		if len(out.response.Body) > maxAgentBody || len(block) > maxAgentHeaderBytes {
 			return nil, ErrInvalid

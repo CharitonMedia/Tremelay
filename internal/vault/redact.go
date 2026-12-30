@@ -4,6 +4,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const redacted = "[redacted]"
@@ -14,6 +15,7 @@ const redacted = "[redacted]"
 // a log line. Secrets shorter than one byte are ignored because the vault
 // rejects them.
 type Redactor struct {
+	mu      sync.RWMutex
 	secrets [][]byte
 }
 
@@ -22,6 +24,8 @@ func (r *Redactor) Add(secret []byte) {
 	if r == nil || len(secret) == 0 {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, existing := range r.secrets {
 		if string(existing) == string(secret) {
 			return
@@ -35,6 +39,8 @@ func (r *Redactor) Contains(secret []byte) bool {
 	if r == nil || len(secret) == 0 {
 		return false
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	for _, existing := range r.secrets {
 		if string(existing) == string(secret) {
 			return true
@@ -45,11 +51,20 @@ func (r *Redactor) Contains(secret []byte) bool {
 
 // Redact returns msg with every added secret replaced.
 func (r *Redactor) Redact(msg string) string {
-	if r == nil || len(r.secrets) == 0 {
+	if r == nil {
+		return msg
+	}
+	r.mu.RLock()
+	if len(r.secrets) == 0 {
+		r.mu.RUnlock()
 		return msg
 	}
 	order := make([][]byte, len(r.secrets))
-	copy(order, r.secrets)
+	for i, s := range r.secrets {
+		order[i] = append([]byte(nil), s...)
+	}
+	r.mu.RUnlock()
+	defer wipeForms(order)
 	sort.Slice(order, func(i, j int) bool {
 		return len(order[i]) > len(order[j])
 	})
@@ -67,6 +82,8 @@ func (r *Redactor) Wipe() {
 	if r == nil {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := range r.secrets {
 		wipe(r.secrets[i])
 		r.secrets[i] = nil

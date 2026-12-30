@@ -392,6 +392,12 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	}
 	old := next[i].Secret
 	same := subtle.ConstantTimeCompare(old, secret) == 1
+	if next[i].Type == CredTypeOAuth && next[i].Lifecycle.State == StateRevoked {
+		if same || !oauthReplacementAllowed(old, secret) {
+			return Credential{}, s.denyAction(actionReplace, ErrInvalid)
+		}
+		lc.State = StateActive
+	}
 	fresh := append([]byte(nil), secret...)
 	next[i].Secret = fresh
 	next[i].Lifecycle = lc
@@ -407,7 +413,7 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 	if !same {
 		next[i].Lifecycle.UpdatedAt = s.now()
 	}
-	s.redactor.Add(secret)
+	addCredentialSecrets(s.redactor, next[i].Type, secret)
 	rows, err := s.rowsForChange(next, id, actionReplace, actionHealth)
 	if err != nil {
 		wipe(fresh)
@@ -417,6 +423,7 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 		wipe(fresh)
 		return Credential{}, err
 	}
+	s.evictOAuthCacheLocked(id)
 	wipe(old)
 	return next[i].public(), nil
 }
