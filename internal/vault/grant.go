@@ -291,11 +291,7 @@ func (b agentBinder) listCapabilities(agentID string) ([]Capability, error) {
 	if err := b.bound(agentID); err != nil {
 		return nil, err
 	}
-	caps, err := b.s.listCapabilities(agentID)
-	if b.releaseCheck != nil {
-		caps = slices.DeleteFunc(caps, func(c Capability) bool { return slices.Contains(c.Operations, OpBrowserRead) })
-	}
-	return caps, err
+	return b.s.listCapabilities(agentID)
 }
 
 func (b agentBinder) authorizeCapability(agentID, credentialID, operation, resource string) (string, error) {
@@ -1263,6 +1259,17 @@ func (s *Session) RejectAuthorize(cause error) error {
 }
 
 func (s *Session) listCapabilities(agentID string) ([]Capability, error) {
+	return s.listCapabilitiesMode(agentID, false)
+}
+
+// HumanCapabilities exposes grant metadata to the unlocked human control plane.
+// In particular, browser_read grants are here for review/revocation, never on
+// the raw agent principal surface.
+func (s *Session) HumanCapabilities(agentID string) ([]Capability, error) {
+	return s.listCapabilitiesMode(agentID, true)
+}
+
+func (s *Session) listCapabilitiesMode(agentID string, human bool) ([]Capability, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
@@ -1282,7 +1289,21 @@ func (s *Session) listCapabilities(agentID string) ([]Capability, error) {
 	}
 	caps := capabilitiesForOrg(s.org, s.grants, agentID, now)
 	// Browser read is only exposed by the opaque handle protocol.
-	caps = slices.DeleteFunc(caps, func(c Capability) bool { return slices.Contains(c.Operations, OpBrowserRead) })
+	if !human || s.org != nil {
+		caps = slices.DeleteFunc(caps, func(c Capability) bool { return slices.Contains(c.Operations, OpBrowserRead) })
+	} else {
+		for i := range caps {
+			if caps[i].Status != GrantActive || !slices.Contains(caps[i].Operations, OpBrowserRead) {
+				continue
+			}
+			g, ok := s.grantByID(caps[i].GrantID)
+			c, cok := s.credByID(caps[i].CredentialID)
+			_, wok := s.boundWorkflow(g)
+			if !ok || !cok || !wok || c.Gen != g.BrowserCredGen || c.Lifecycle.State != StateActive || c.Lifecycle.ExpiresAt != nil && !now.Before(*c.Lifecycle.ExpiresAt) {
+				caps[i].Status = GrantRevoked
+			}
+		}
+	}
 	if err := s.finish(auditEvent{Action: actionCapList, Result: resultAllowed, AgentID: agentID}, nil); err != nil {
 		return nil, err
 	}

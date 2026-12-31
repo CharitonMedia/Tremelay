@@ -76,6 +76,10 @@ func TestBrowserReadCLIWorkflowAndWitness(t *testing.T) {
 	if !strings.Contains(updated, `"revision":2`) {
 		t.Fatal("workflow not revised")
 	}
+	listed := must("capability", "list", "--path", v, "--witness", w, "--agent", a)
+	if !strings.Contains(listed, g) || !strings.Contains(listed, wf.ID) || !strings.Contains(listed, `"status":"revoked"`) {
+		t.Fatal("human grant review missing stale read grant")
+	}
 	must("audit", "verify", "--path", v, "--witness", w)
 	code, _, errText = call("daemon", "--vault", v, "--enable-browser-login-prototype", "--enable-browser-read", "--browser-config", "/not/used")
 	if code == 0 || !strings.Contains(errText, "unsupported") {

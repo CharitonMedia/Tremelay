@@ -1142,11 +1142,7 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 		if fs.NArg() != 0 || *agentID == "" {
 			return session.RejectCapabilityList(vault.ErrInvalid)
 		}
-		agent, err := session.Agent(*agentID)
-		if err != nil {
-			return err
-		}
-		caps, err := agent.Capabilities()
+		caps, err := session.HumanCapabilities(*agentID)
 		if err != nil {
 			return err
 		}
@@ -1168,6 +1164,13 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 				SSHHostKey:      cap.SSHHostKey,
 				DBStatementID:   cap.DBStatementID,
 				DBStatementRev:  cap.DBStatementRev,
+			}
+			if cap.WorkflowID != "" {
+				view.WorkflowID = cap.WorkflowID
+				view.WorkflowRev = cap.WorkflowRev
+				view.TemplateID = cap.TemplateID
+				view.TemplateRev = cap.TemplateRev
+				view.BrowserCredGen = cap.BrowserCredGen
 			}
 			if err := enc.Encode(view); err != nil {
 				return errors.New("stdout write failed")
@@ -1227,6 +1230,11 @@ type capabilityEntry struct {
 	SSHHostKey      []byte     `json:"ssh_host_key,omitempty"`
 	DBStatementID   string     `json:"db_statement_id,omitempty"`
 	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
+	WorkflowID      string     `json:"workflow_id,omitempty"`
+	WorkflowRev     uint64     `json:"workflow_rev,omitempty"`
+	TemplateID      string     `json:"template_id,omitempty"`
+	TemplateRev     uint64     `json:"template_rev,omitempty"`
+	BrowserCredGen  uint64     `json:"browser_cred_gen,omitempty"`
 }
 
 type opsFlag []string
