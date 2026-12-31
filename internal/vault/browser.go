@@ -133,6 +133,9 @@ func (s *Session) SetBrowserRunner(runner BrowserRunner, maxConcurrent int) erro
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrBrowserUnsupported
+	}
 	if runner == nil {
 		s.browserRunner = nil
 		s.browserSem = nil
@@ -152,6 +155,9 @@ func (s *Session) CreateBrowserTemplate(tpl BrowserLoginTemplate) (BrowserLoginT
 		return BrowserLoginTemplate{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return BrowserLoginTemplate{}, ErrBrowserUnsupported
+	}
 	if len(s.browserTemplates) >= maxBrowserTemplates {
 		return BrowserLoginTemplate{}, s.denyAction(actionBrowserTemplateCreate, ErrInvalid)
 	}
@@ -183,6 +189,9 @@ func (s *Session) UpdateBrowserTemplate(id string, tpl BrowserLoginTemplate) (Br
 		return BrowserLoginTemplate{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return BrowserLoginTemplate{}, ErrBrowserUnsupported
+	}
 	if safeID(id) == "" {
 		return BrowserLoginTemplate{}, s.denyAction(actionBrowserTemplateUpdate, ErrInvalid)
 	}
@@ -215,6 +224,9 @@ func (s *Session) DeleteBrowserTemplate(id string) error {
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrBrowserUnsupported
+	}
 	if safeID(id) == "" {
 		return s.denyAction(actionBrowserTemplateDelete, ErrInvalid)
 	}
@@ -236,6 +248,9 @@ func (s *Session) ListBrowserTemplates() ([]BrowserLoginTemplate, error) {
 		return nil, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return nil, ErrBrowserUnsupported
+	}
 	out := make([]BrowserLoginTemplate, len(s.browserTemplates))
 	for i := range s.browserTemplates {
 		out[i] = cloneBrowserTemplate(s.browserTemplates[i])
@@ -252,6 +267,9 @@ func (s *Session) GetBrowserTemplate(id string) (BrowserLoginTemplate, error) {
 		return BrowserLoginTemplate{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return BrowserLoginTemplate{}, ErrBrowserUnsupported
+	}
 	if safeID(id) == "" {
 		return BrowserLoginTemplate{}, ErrInvalid
 	}
@@ -480,6 +498,9 @@ func browserGrantOK(s *Session, ops []string, spec GrantSpec, credType string) (
 		}
 		return 0, nil
 	}
+	if s.org != nil {
+		return 0, ErrBrowserUnsupported
+	}
 	if !soleBrowserLogin(ops) || spec.CredentialClass != "" || spec.CredentialID == "" || credType != CredTypePassword {
 		return 0, ErrInvalid
 	}
@@ -564,6 +585,10 @@ func parseTemplateRev(s string) (uint64, bool) {
 }
 
 func (s *Session) screenBrowserLogin(partial auditEvent) (auditEvent, error) {
+	if s.org != nil {
+		partial.Result = resultDeniedOperation
+		return partial, ErrBrowserUnsupported
+	}
 	g, ok := s.grantByID(partial.GrantID)
 	if !ok || !browserGrantShape(g) || g.CredentialID != partial.CredID {
 		partial.Result = resultFailed
@@ -590,6 +615,9 @@ func (s *Session) brokerBrowserLogin(ctx context.Context, agentID string, tokenG
 	defer s.end()
 	if err := s.checkAgentTokenLocked(agentID, tokenGen); err != nil {
 		return BrowserLoginReceipt{}, err
+	}
+	if s.org != nil {
+		return s.browserDeny(s.destinationEvent(agentID, req.CredentialID, resultDeniedOperation, OpBrowserFormLogin), ErrBrowserUnsupported)
 	}
 	if s.agentExists(agentID) && !s.agentActive(agentID) {
 		return s.browserDeny(s.destinationEvent(agentID, req.CredentialID, resultDeniedAgent, OpBrowserFormLogin), ErrDeniedAgent)
@@ -631,6 +659,9 @@ func (s *Session) agentCapBrowserLogin(ctx context.Context, agentID string, toke
 	defer s.end()
 	if err := s.checkAgentTokenLocked(agentID, tokenGen); err != nil {
 		return BrowserLoginReceipt{}, err
+	}
+	if s.org != nil {
+		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedOperation, OpBrowserFormLogin), ErrBrowserUnsupported)
 	}
 	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck)
 }

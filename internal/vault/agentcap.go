@@ -621,6 +621,9 @@ func (s *Session) attestCapStatus(g grantRecord, now time.Time) string {
 	if g.RevokedAt != nil {
 		return GrantRevoked
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		return GrantRevoked
+	}
 	if !now.Before(g.ExpiresAt) {
 		return GrantExpired
 	}
@@ -762,6 +765,10 @@ func (s *Session) prepareExactAttest(agentID, grantID string) (ed25519.PrivateKe
 		partial.Result = resultFailed
 		return nil, partial, ErrSignFailed
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		partial.Result = resultDeniedAuthority
+		return nil, partial, ErrDeniedAuthority
+	}
 	if !now.Before(g.ExpiresAt) {
 		partial.Result = resultDeniedExpired
 		return nil, partial, ErrDeniedExpired
@@ -799,7 +806,7 @@ func capFromErr(err error) string {
 	switch {
 	case errors.Is(err, ErrDeniedAgent), errors.Is(err, ErrAgentNotFound):
 		return capDeniedAgent
-	case errors.Is(err, ErrDeniedRevoked):
+	case errors.Is(err, ErrDeniedRevoked), errors.Is(err, ErrDeniedAuthority):
 		return capDeniedRevoked
 	case errors.Is(err, ErrDeniedExpired):
 		return capDeniedExpired

@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	checkpointVersion = "tremelay-checkpoint-v1"
-	checkpointMaxText = 512
-	copyBuf           = 32 * 1024
-	backupStepPages   = 64
+	checkpointVersion    = "tremelay-checkpoint-v1"
+	checkpointVersionOrg = "tremelay-checkpoint-v2"
+	checkpointMaxText    = 512
+	copyBuf              = 32 * 1024
+	backupStepPages      = 64
 )
 
 // restorePublishFault, when set, runs after a staged copy has been validated
@@ -57,6 +58,7 @@ var ErrPublicationUncertain = errors.New("vault restore publication uncertain")
 // match an older artifact, and Restore then refuses.
 type Checkpoint struct {
 	VaultID  string
+	OrgID    string
 	AuditSeq uint64
 	AuditTip string
 	Digest   string
@@ -163,7 +165,7 @@ func Backup(srcPath, artifactPath string, passphrase []byte, logger *log.Logger)
 	if again != sum {
 		return Checkpoint{}, ErrIO
 	}
-	cp = Checkpoint{VaultID: view.id, AuditSeq: view.seq, AuditTip: view.tip, Digest: sum}
+	cp = Checkpoint{VaultID: view.id, OrgID: view.orgID, AuditSeq: view.seq, AuditTip: view.tip, Digest: sum}
 	if err = cp.canonical(); err != nil {
 		return Checkpoint{}, ErrCorrupt
 	}
@@ -268,6 +270,9 @@ func (c Checkpoint) canonical() error {
 	if !canonicalID(c.VaultID) {
 		return ErrInvalid
 	}
+	if c.OrgID != "" && !canonicalID(c.OrgID) {
+		return ErrInvalid
+	}
 	if c.AuditSeq == 0 || !canonicalHexN(c.AuditTip, 64) || !canonicalHexN(c.Digest, 64) {
 		return ErrInvalid
 	}
@@ -275,7 +280,7 @@ func (c Checkpoint) canonical() error {
 }
 
 func (c Checkpoint) matches(v snapshotView) error {
-	if c.VaultID != v.id || c.AuditSeq != v.seq || c.AuditTip != v.tip {
+	if c.VaultID != v.id || c.OrgID != v.orgID || c.AuditSeq != v.seq || c.AuditTip != v.tip {
 		return ErrCheckpoint
 	}
 	return nil
@@ -287,13 +292,26 @@ func (c Checkpoint) MarshalText() ([]byte, error) {
 	if err := c.canonical(); err != nil {
 		return nil, err
 	}
-	text := strings.Join([]string{
-		checkpointVersion,
-		"vault " + c.VaultID,
-		"seq " + strconv.FormatUint(c.AuditSeq, 10),
-		"tip " + c.AuditTip,
-		"sha256 " + c.Digest,
-	}, "\n")
+	var lines []string
+	if c.OrgID != "" {
+		lines = []string{
+			checkpointVersionOrg,
+			"vault " + c.VaultID,
+			"org " + c.OrgID,
+			"seq " + strconv.FormatUint(c.AuditSeq, 10),
+			"tip " + c.AuditTip,
+			"sha256 " + c.Digest,
+		}
+	} else {
+		lines = []string{
+			checkpointVersion,
+			"vault " + c.VaultID,
+			"seq " + strconv.FormatUint(c.AuditSeq, 10),
+			"tip " + c.AuditTip,
+			"sha256 " + c.Digest,
+		}
+	}
+	text := strings.Join(lines, "\n")
 	if len(text) > checkpointMaxText {
 		return nil, ErrInvalid
 	}
@@ -311,10 +329,15 @@ func (c *Checkpoint) UnmarshalText(text []byte) error {
 	}
 	body := strings.TrimSuffix(string(text), "\n")
 	lines := strings.Split(body, "\n")
-	if len(lines) != 5 || lines[0] != checkpointVersion {
+	var fields []string
+	switch {
+	case len(lines) == 5 && lines[0] == checkpointVersion:
+		fields = []string{"vault", "seq", "tip", "sha256"}
+	case len(lines) == 6 && lines[0] == checkpointVersionOrg:
+		fields = []string{"vault", "org", "seq", "tip", "sha256"}
+	default:
 		return ErrInvalid
 	}
-	fields := []string{"vault", "seq", "tip", "sha256"}
 	got := map[string]string{}
 	for i, key := range fields {
 		name, value, ok := strings.Cut(lines[i+1], " ")
@@ -330,9 +353,13 @@ func (c *Checkpoint) UnmarshalText(text []byte) error {
 	}
 	parsed := Checkpoint{
 		VaultID:  got["vault"],
+		OrgID:    got["org"],
 		AuditSeq: seq,
 		AuditTip: got["tip"],
 		Digest:   got["sha256"],
+	}
+	if lines[0] == checkpointVersionOrg && !canonicalID(parsed.OrgID) {
+		return ErrInvalid
 	}
 	if err := parsed.canonical(); err != nil {
 		return err
@@ -343,6 +370,7 @@ func (c *Checkpoint) UnmarshalText(text []byte) error {
 
 type snapshotView struct {
 	id              string
+	orgID           string
 	seq             uint64
 	tip             string
 	header          fileHeader
@@ -364,43 +392,23 @@ func readSnapshot(path string, passphrase []byte) (snapshotView, error) {
 	}
 	kek := deriveKEK(passphrase, header.KDF)
 	defer wipe(kek)
-	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAAD(header.ID))
+	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAADFor(header.Version, header.ID, header.OrgID))
 	if err != nil {
 		return snapshotView{}, ErrUnauthenticated
 	}
 	defer wipe(dek)
-	plain, err := openAEAD(dek, header.DataNonce, header.Data, dataAAD(header.ID, header.AuditHead, header.AuditSeq))
+	doc, _, err := openDocument(dek, header, events)
 	if err != nil {
-		return snapshotView{}, ErrCorrupt
+		return snapshotView{}, err
 	}
-	defer wipe(plain)
-	var doc document
 	defer func() { wipeCredentials(doc.Credentials) }()
-	if err := unmarshalStrict(plain, &doc); err != nil {
-		return snapshotView{}, ErrCorrupt
-	}
-	if err := checkBase(doc.AuditBase, events); err != nil {
-		return snapshotView{}, err
-	}
-	doc.Detection, err = sealedDetection(plain, events, doc.Detection)
-	if err != nil {
-		return snapshotView{}, err
-	}
-	if matchDetection(indexFromAudit(events).state(), doc.Detection) != nil {
-		return snapshotView{}, ErrCorrupt
-	}
-	if err := matchHealth(events, doc.Credentials); err != nil {
-		return snapshotView{}, err
-	}
-	if err := validateDocument(doc); err != nil {
-		return snapshotView{}, err
-	}
 	tip := events[len(events)-1]
 	if tip.Seq == 0 || tip.VaultID != header.ID || !canonicalHexN(tip.Hash, 64) {
 		return snapshotView{}, ErrAudit
 	}
 	return snapshotView{
 		id:              header.ID,
+		orgID:           header.OrgID,
 		seq:             tip.Seq,
 		tip:             tip.Hash,
 		header:          header,

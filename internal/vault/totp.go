@@ -235,6 +235,10 @@ func (s *Session) prepareExactTOTP(agentID string, bound agentCapGrant) ([]byte,
 		partial.Result = resultFailed
 		return nil, partial, ErrTOTPFailed
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		partial.Result = resultDeniedAuthority
+		return nil, partial, ErrDeniedAuthority
+	}
 	if !now.Before(g.ExpiresAt) {
 		partial.Result = resultDeniedExpired
 		return nil, partial, ErrDeniedExpired
@@ -337,6 +341,8 @@ func (s *Session) releaseTOTPWithCheck(partial auditEvent, seed []byte, boundGen
 			code = resultDeniedAgent
 		case errors.Is(err, ErrDeniedRevoked):
 			code = resultDeniedRevoked
+		case errors.Is(err, ErrDeniedAuthority):
+			code = resultDeniedAuthority
 		case errors.Is(err, ErrDeniedExpired):
 			code = resultDeniedExpired
 		case errors.Is(err, ErrDeniedCredential):
@@ -383,6 +389,9 @@ func (s *Session) totpStillBound(partial auditEvent, seed []byte, gen uint64, re
 	now, err := s.evaluationTime()
 	if err != nil {
 		return time.Time{}, ErrTOTPFailed
+	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		return time.Time{}, ErrDeniedAuthority
 	}
 	if !now.Before(g.ExpiresAt) {
 		return time.Time{}, ErrDeniedExpired

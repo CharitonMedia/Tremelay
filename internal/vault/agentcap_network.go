@@ -72,6 +72,9 @@ func (s *Session) capGrantSupported(g grantRecord) bool {
 		return dbGrantShape(g) && ok && c.Type == CredTypeDatabase
 	}
 	if op == OpBrowserFormLogin {
+		if s.org != nil {
+			return false
+		}
 		c, ok := s.credByID(g.CredentialID)
 		_, _, _, uerr := canonicalBrowserHTTPSURL(g.Resource)
 		return browserGrantShape(g) && uerr == nil && ok && c.Type == CredTypePassword
@@ -211,6 +214,10 @@ func (s *Session) judgeExactNetwork(agentID string, bound agentCapGrant) (auditE
 	if err != nil || !now.Before(g.ExpiresAt) {
 		ev.Result = resultDeniedExpired
 		return ev, ErrDeniedExpired
+	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		ev.Result = resultDeniedAuthority
+		return ev, ErrDeniedAuthority
 	}
 	c, ok := s.credByID(g.CredentialID)
 	if !ok || c.Gen != bound.credGen || c.Lifecycle.State != StateActive {

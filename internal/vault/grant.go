@@ -54,6 +54,8 @@ type Agent struct {
 	ID        string
 	Label     string
 	CreatedAt time.Time
+	OSUID     uint32
+	OSGID     uint32
 	Token     []byte
 }
 
@@ -119,6 +121,18 @@ type Grant struct {
 	// forbidden on every other operation. See ADR 0040.
 	TemplateID  string
 	TemplateRev uint64
+	Authority   *GrantAuthority
+}
+
+// GrantAuthority records organizational issuance provenance for a grant (ADR 0041).
+type GrantAuthority struct {
+	IssuerID          string     `json:"issuer_id"`
+	IssuerGen         uint64     `json:"issuer_gen"`
+	IssuerRole        string     `json:"issuer_role"`
+	DelegationID      string     `json:"delegation_id,omitempty"`
+	DelegationGen     uint64     `json:"delegation_gen,omitempty"`
+	RetainedByOwnerID string     `json:"retained_by_owner_id,omitempty"`
+	RetainedAt        *time.Time `json:"retained_at,omitempty"`
 }
 
 // Capability is the agent-visible description of one grant.
@@ -169,6 +183,10 @@ type agentRecord struct {
 	// never the generation of the one it replaced. An agent sealed before
 	// the generation existed reads as generation 1 when it holds a digest.
 	TokenGen uint64 `json:"token_gen,omitempty"`
+	// OSUID and OSGID are optional Linux OS identity bindings used only in
+	// format_version=2 organizational vaults (ADR 0041).
+	OSUID uint32 `json:"os_uid,omitempty"`
+	OSGID uint32 `json:"os_gid,omitempty"`
 }
 
 // tokenGen is the stored generation with the pre-generation shape normalized.
@@ -180,26 +198,27 @@ func (a agentRecord) tokenGen() uint64 {
 }
 
 type grantRecord struct {
-	ID              string     `json:"id"`
-	AgentID         string     `json:"agent_id"`
-	CredentialID    string     `json:"credential_id,omitempty"`
-	CredentialClass string     `json:"credential_class,omitempty"`
-	Operations      []string   `json:"operations"`
-	Resource        string     `json:"resource"`
-	CreatedAt       time.Time  `json:"created_at"`
-	ExpiresAt       time.Time  `json:"expires_at"`
-	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
-	KeyID           string     `json:"key_id,omitempty"`
-	SSHUsername     string     `json:"ssh_username,omitempty"`
-	SSHHostKey      []byte     `json:"ssh_host_key,omitempty"`
-	HTTPMethods     []string   `json:"http_methods,omitempty"`
-	HTTPInject      string     `json:"http_inject,omitempty"`
-	HTTPInjectName  string     `json:"http_inject_name,omitempty"`
-	DBStatementID   string     `json:"db_statement_id,omitempty"`
-	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
-	DBBindingDigest string     `json:"db_binding_digest,omitempty"`
-	TemplateID      string     `json:"template_id,omitempty"`
-	TemplateRev     uint64     `json:"template_rev,omitempty"`
+	ID              string          `json:"id"`
+	AgentID         string          `json:"agent_id"`
+	CredentialID    string          `json:"credential_id,omitempty"`
+	CredentialClass string          `json:"credential_class,omitempty"`
+	Operations      []string        `json:"operations"`
+	Resource        string          `json:"resource"`
+	CreatedAt       time.Time       `json:"created_at"`
+	ExpiresAt       time.Time       `json:"expires_at"`
+	RevokedAt       *time.Time      `json:"revoked_at,omitempty"`
+	KeyID           string          `json:"key_id,omitempty"`
+	SSHUsername     string          `json:"ssh_username,omitempty"`
+	SSHHostKey      []byte          `json:"ssh_host_key,omitempty"`
+	HTTPMethods     []string        `json:"http_methods,omitempty"`
+	HTTPInject      string          `json:"http_inject,omitempty"`
+	HTTPInjectName  string          `json:"http_inject_name,omitempty"`
+	DBStatementID   string          `json:"db_statement_id,omitempty"`
+	DBStatementRev  uint64          `json:"db_statement_rev,omitempty"`
+	DBBindingDigest string          `json:"db_binding_digest,omitempty"`
+	TemplateID      string          `json:"template_id,omitempty"`
+	TemplateRev     uint64          `json:"template_rev,omitempty"`
+	Authority       *grantAuthority `json:"authority,omitempty"`
 }
 
 // capabilityView is the slice of the vault an agent principal can call.
@@ -442,6 +461,9 @@ func (s *Session) CreateAgent(label string) (Agent, error) {
 		return Agent{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Agent{}, ErrDenied
+	}
 	if err := validateLabel(label); err != nil {
 		return Agent{}, s.denyAction(actionAgentCreate, err)
 	}
@@ -777,6 +799,13 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		return Grant{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Grant{}, ErrDenied
+	}
+	return s.issueGrantLocked(spec, nil)
+}
+
+func (s *Session) issueGrantLocked(spec GrantSpec, auth *grantAuthority) (Grant, error) {
 	now := time.Now().UTC()
 	agentID := ""
 	if safeID(spec.AgentID) != "" && s.agentExists(spec.AgentID) {
@@ -934,6 +963,7 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		DBStatementID:   dbStmtID,
 		DBStatementRev:  dbStmtRev,
 		DBBindingDigest: dbBindDigest,
+		Authority:       cloneGrantAuthority(auth),
 		TemplateID:      spec.TemplateID,
 		TemplateRev:     templateRev,
 	}
@@ -964,6 +994,13 @@ func (s *Session) RevokeGrant(id string) error {
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrDenied
+	}
+	return s.revokeGrantLocked(id)
+}
+
+func (s *Session) revokeGrantLocked(id string) error {
 	if safeID(id) == "" {
 		return s.finish(auditEvent{Action: actionGrantRevoke, Result: resultDenied}, ErrInvalid)
 	}
@@ -1031,6 +1068,13 @@ func (s *Session) mintAgentToken(action, id string) (Agent, error) {
 		return Agent{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Agent{}, ErrDenied
+	}
+	return s.mintAgentTokenLocked(action, id)
+}
+
+func (s *Session) mintAgentTokenLocked(action, id string) (Agent, error) {
 	idx := s.agentIndex(id)
 	if idx < 0 {
 		return Agent{}, s.finish(auditEvent{Action: action, Result: resultDenied}, ErrAgentNotFound)
@@ -1069,6 +1113,13 @@ func (s *Session) RevokeAgentToken(id string) error {
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrDenied
+	}
+	return s.revokeAgentTokenLocked(id)
+}
+
+func (s *Session) revokeAgentTokenLocked(id string) error {
 	idx := s.agentIndex(id)
 	if idx < 0 {
 		return s.finish(auditEvent{Action: actionAgentTokenRevoke, Result: resultDenied}, ErrAgentNotFound)
@@ -1196,7 +1247,7 @@ func (s *Session) listCapabilities(agentID string) ([]Capability, error) {
 		}
 		return nil, ErrAgentNotFound
 	}
-	caps := capabilitiesFor(s.grants, agentID, now)
+	caps := capabilitiesForOrg(s.org, s.grants, agentID, now)
 	if err := s.finish(auditEvent{Action: actionCapList, Result: resultAllowed, AgentID: agentID}, nil); err != nil {
 		return nil, err
 	}
@@ -1272,7 +1323,7 @@ func (s *Session) judge(agentID, credentialID, operation, resource string) (audi
 	}
 	agentOK := s.agentExists(agentID)
 	credID, credType, credOK := s.lookupCred(credentialID)
-	result, grantID := decideAccess(s.grants, agentOK, agentID, credID, credType, credOK, operation, resource, now)
+	result, grantID := decideAccessOrg(s.org, s.grants, agentOK, agentID, credID, credType, credOK, operation, resource, now)
 	partial := auditEvent{Result: result, Operation: operation, GrantID: grantID}
 	if agentOK {
 		partial.AgentID = agentID
@@ -1288,7 +1339,7 @@ func (s *Session) judge(agentID, credentialID, operation, resource string) (audi
 }
 
 func (s *Session) writeAudit(partial auditEvent, creds []credential, agents []agentRecord, grants []grantRecord) error {
-	ev, err := nextAudit(s.audit, s.id, partial)
+	ev, err := s.nextAuditRow(s.audit, partial)
 	if err != nil {
 		return err
 	}
@@ -1372,6 +1423,10 @@ func (s *Session) auditCredType(g grantRecord) string {
 // Revocation wins over expiry when a full-scope grant carries both.
 // Mismatch class follows the closest grant: scope, then operation, then credential.
 func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, op, resource string, now time.Time) (result, grantID string) {
+	return decideAccessOrg(nil, grants, agentOK, agentID, credID, credType, credOK, op, resource, now)
+}
+
+func decideAccessOrg(org *orgCustodyState, grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, op, resource string, now time.Time) (result, grantID string) {
 	if !agentOK {
 		return resultDeniedAgent, ""
 	}
@@ -1390,7 +1445,7 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		}
 		return resultDeniedAgent, ""
 	}
-	var active, revoked, expired, scopeMismatch, opMismatch, credMismatch string
+	var active, revoked, deniedAuth, expired, scopeMismatch, opMismatch, credMismatch string
 	for _, g := range mine {
 		if !grantMatchesCred(g, credID, credType) {
 			credMismatch = preferID(credMismatch, g.ID)
@@ -1414,6 +1469,10 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 			revoked = preferID(revoked, g.ID)
 			continue
 		}
+		if org != nil && !grantAuthorityActive(org, g, now) {
+			deniedAuth = preferID(deniedAuth, g.ID)
+			continue
+		}
 		if !now.Before(g.ExpiresAt) {
 			expired = preferID(expired, g.ID)
 			continue
@@ -1425,6 +1484,9 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 	}
 	if revoked != "" {
 		return resultDeniedRevoked, revoked
+	}
+	if deniedAuth != "" {
+		return resultDeniedAuthority, deniedAuth
 	}
 	if expired != "" {
 		return resultDeniedExpired, expired
@@ -1469,18 +1531,26 @@ func preferID(current, id string) string {
 	return current
 }
 
-func capabilitiesFor(grants []grantRecord, agentID string, now time.Time) []Capability {
+func capabilitiesForOrg(org *orgCustodyState, grants []grantRecord, agentID string, now time.Time) []Capability {
 	var out []Capability
 	for _, g := range grants {
 		if g.AgentID != agentID {
 			continue
 		}
-		out = append(out, g.capability(now))
+		cap := g.capability(now)
+		if org != nil && cap.Status == GrantActive && !grantAuthorityActive(org, g, now) {
+			cap.Status = GrantRevoked
+		}
+		out = append(out, cap)
 	}
 	slices.SortFunc(out, func(a, b Capability) int {
 		return strings.Compare(a.GrantID, b.GrantID)
 	})
 	return out
+}
+
+func capabilitiesFor(grants []grantRecord, agentID string, now time.Time) []Capability {
+	return capabilitiesForOrg(nil, grants, agentID, now)
 }
 
 func (g grantRecord) capability(now time.Time) Capability {
@@ -1520,10 +1590,15 @@ func grantStatus(g grantRecord, now time.Time) string {
 }
 
 func (a agentRecord) public() Agent {
-	return Agent{ID: a.ID, Label: a.Label, CreatedAt: a.CreatedAt.UTC()}
+	return Agent{ID: a.ID, Label: a.Label, CreatedAt: a.CreatedAt.UTC(), OSUID: a.OSUID, OSGID: a.OSGID}
 }
 
 func (g grantRecord) public() Grant {
+	var auth *GrantAuthority
+	if g.Authority != nil {
+		cp := g.Authority.public()
+		auth = &cp
+	}
 	return Grant{
 		ID:              g.ID,
 		AgentID:         g.AgentID,
@@ -1543,6 +1618,7 @@ func (g grantRecord) public() Grant {
 		DBStatementID:   g.DBStatementID,
 		DBStatementRev:  g.DBStatementRev,
 		DBBindingDigest: g.DBBindingDigest,
+		Authority:       auth,
 		TemplateID:      g.TemplateID,
 		TemplateRev:     g.TemplateRev,
 	}
@@ -1562,6 +1638,8 @@ func denialError(result string) error {
 		return ErrDeniedExpired
 	case resultDeniedRevoked:
 		return ErrDeniedRevoked
+	case resultDeniedAuthority:
+		return ErrDeniedAuthority
 	case resultDeniedMissing:
 		return ErrDeniedMissing
 	case resultDeniedKey:
