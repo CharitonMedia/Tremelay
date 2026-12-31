@@ -272,8 +272,8 @@ mismatches fail closed, and grant/token authority is revalidated inside
 only a bounded receipt (`outcome`, `status_code`, `template_id`,
 `template_rev`, `submitted_at`) over TLV fields `35`–`38` / MCP after
 guaranteed browser teardown, orphan crash-recovery cleanup, and version-2
-`browser_login` audit + ADR 0034 witness finalization. Issue `#58` remains open
-for future constrained post-login operations. See
+`browser_login` audit + ADR 0034 witness finalization. Receipt-only login is
+separate from the independently granted ADR 0042 read operation. See
 [docs/browser-form-login.md](docs/browser-form-login.md).
 
 ## Multi-user organizations and local role-based custody
@@ -313,6 +313,10 @@ Both the POST and one exact same-origin GET require live reauthorization and
 the same sealed active transport; post-response connection IDs are corroborative,
 not authorization. The complete bounded HTTP 200 response must bind to a new
 top-level frame/loader before one fixed isolated-world projection. Only enrolled
-boolean/enum values and fixed metadata cross the agent boundary (4 KiB total).
+boolean/enum values and fixed metadata cross the agent boundary (4 KiB total),
+carried in capability TLV field 39 with a fixed JSON envelope. The existing
+versioned audit hash grammar records `browser_login` with operation
+`browser_read`, and separate `browser_workflow_create/update/delete` actions
+attribute atomic owner workflow mutations without storing projected values.
 Session cleanup, secret-free witnessed completion and final live authority check
 precede result handoff; no general browser session is exported.

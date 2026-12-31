@@ -151,8 +151,11 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 		agentBGID = 2103
 	)
 
-	chromeBin := ""
+	chromeBin := os.Getenv("TREMELAY_TEST_CHROME_BIN")
 	for _, cand := range []string{"/opt/google/chrome/chrome", "/usr/lib/chromium/chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"} {
+		if chromeBin != "" {
+			break
+		}
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 			chromeBin = cand
 			break

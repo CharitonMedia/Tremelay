@@ -159,9 +159,10 @@ must be explicitly revoked rather than attributed to an organizational owner.
 The read workflow is a second, separately granted operation, not an expansion
 of a login-only grant. It is supported only in a witnessed schema-v1 Linux
 isolated local broker. Desktop, remote MCP, organizational v2 custody and
-unsupported platforms reject it. Remove or revoke workflow state before
-migration; incompatible workflow/grant state must not be silently dropped or
-activated in v2.
+unsupported platforms reject it. Organizational migration refuses a vault with
+workflow definitions or any historical `browser_read` grant records, including
+revoked ones; revocation does not make those records migratable. Incompatible
+workflow/grant state is never silently dropped or activated in v2.
 
 Use a patched browser and the broker-only private directories above. This
 workflow conservatively requires an origin that permits **one TLS 1.3

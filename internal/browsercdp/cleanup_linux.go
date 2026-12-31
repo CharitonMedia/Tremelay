@@ -108,12 +108,29 @@ func readProcPGID(pid int) (int, bool) {
 }
 
 func procOwnedBy(pid int, uid uint32) bool {
-	fi, err := os.Stat("/proc/" + strconv.Itoa(pid))
+	// A nondumpable launcher may expose root-owned proc files. Read the
+	// actual kernel UID tuple, never infer identity from file ownership.
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return false
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uid
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(line[4:])
+		if len(fields) != 4 {
+			return false
+		}
+		for _, f := range fields {
+			v, err := strconv.ParseUint(f, 10, 32)
+			if err != nil || uint32(v) != uid {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func procCmdlineContains(pid int, profileDir string) bool {
