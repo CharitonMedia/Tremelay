@@ -121,7 +121,7 @@ func TestNetnsBlocksDirectExternalEgress(t *testing.T) {
 			Mode:       netnsModeProbe,
 			EgressSock: sock,
 			ProbeAddr:  target,
-		}, nil, nil, nil)
+		}, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("launchIsolatedNetns(%s) failed: %v", target, err)
 		}
@@ -570,7 +570,7 @@ func TestNetnsBridgePassesFD3AndFD4ToNestedChild(t *testing.T) {
 		TargetUID:  os.Geteuid(),
 		TargetGID:  os.Getegid(),
 		DiagStderr: true,
-	}, toChildR, fromChildW, diagBuf)
+	}, toChildR, fromChildW, diagBuf, nil)
 	toChildR.Close()
 	fromChildW.Close()
 	if err != nil {

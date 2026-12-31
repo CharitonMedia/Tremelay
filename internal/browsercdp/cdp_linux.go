@@ -47,15 +47,17 @@ type Runner struct {
 
 	// Overridable limits/seams used ONLY by tests; production leaves zero values
 	// which resolve to the locked ADR 0040 constants.
-	NavTimeout             time.Duration
-	SubmitTimeout          time.Duration
-	MaxSingleResponseBytes int64
-	MaxTotalProxyBytes     int64
-	MaxProxyTunnels        int
-	TestNSSDBDir           string                           // test-only prebuilt NSS DB dir holding disposable test CA
-	TestBeforeSubmitHook   func()                           // test-only hook fired after fill and before POST release
-	TestDiagf              func(format string, args ...any) // test-only fixed-step diagnostic logger (never logs secrets)
-	TestBeforeReadHook     func()                           // synthetic-only prewire continuity/revocation seam
+	NavTimeout                  time.Duration
+	SubmitTimeout               time.Duration
+	MaxSingleResponseBytes      int64
+	MaxTotalProxyBytes          int64
+	MaxProxyTunnels             int
+	TestNSSDBDir                string                           // test-only prebuilt NSS DB dir holding disposable test CA
+	TestBeforeSubmitHook        func()                           // test-only hook fired after fill and before POST release
+	TestDiagf                   func(format string, args ...any) // test-only fixed-step diagnostic logger (never logs secrets)
+	TestBeforeProjectionConfirm func(*cdpPipeClient, string)     // synthetic-only exact-document mutation seam
+	TestBeforeCleanupHook       func(string)                     // synthetic-only filesystem cleanup fault seam
+	TestBeforeReadHook          func()                           // synthetic-only prewire continuity/revocation seam
 }
 
 func (r *Runner) diagf(format string, args ...any) {
@@ -78,8 +80,12 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if err := verifyProfileRootCustody(cfg.ProfileRoot, uid, gid); err != nil {
 		return nil, fmt.Errorf("%w: profile_root", err)
 	}
-	enableSubreaper()
-	_ = RecoverOrphanedProfiles(cfg.ProfileRoot, uid, nil)
+	if err := enableSubreaper(); err != nil {
+		return nil, errCleanupIncomplete
+	}
+	if err := RecoverOrphanedProfiles(cfg.ProfileRoot, uid, nil); err != nil {
+		return nil, errCleanupIncomplete
+	}
 	return &Runner{
 		cfg:        cfg,
 		brokerUID:  uid,
@@ -188,7 +194,9 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUnsupported
 	}
 	// Sweep any orphaned profiles left by an earlier unexpected crash.
-	_ = r.CleanupOrphans()
+	if err := r.CleanupOrphans(); err != nil {
+		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
+	}
 
 	var randID [6]byte
 	if _, err := rand.Read(randID[:]); err != nil {
@@ -207,7 +215,8 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 	var pgid int
 	var pid int
 	var startTime uint64
-	var killTree func()
+	var killTree func() error
+	meta := runMeta{ProfileDir: profileDir, OwnerUID: r.brokerUID, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	var origin string
 	if req.ApprovedPort == "443" {
 		origin = "https://" + req.ApprovedHost
@@ -234,17 +243,43 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 				runErr = vault.ErrBrowserUpstream
 			}
 		}
-		if killTree != nil {
-			killTree()
+		cleanupOK := true
+		if killTree != nil && killTree() != nil {
+			cleanupOK = false
 		}
 		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Wait()
+			// A failed sweep may leave a live command. Do not block result
+			// handoff indefinitely while waiting for it.
+			waited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(waited) }()
+			select {
+			case <-waited:
+			case <-time.After(2 * time.Second):
+				cleanupOK = false
+			}
 		}
 		if proxy != nil {
 			proxy.close()
 		}
-		_ = os.RemoveAll(profileDir)
-		_ = os.Remove(metaPath)
+		if r.TestBeforeCleanupHook != nil {
+			r.TestBeforeCleanupHook(profileDir)
+		}
+		if cleanupOK {
+			if err := os.RemoveAll(profileDir); err != nil {
+				cleanupOK = false
+			}
+		}
+		if cleanupOK {
+			if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+				cleanupOK = false
+			}
+		}
+		if !cleanupOK {
+			// Preserve manifest/profile for scoped recovery; withhold all
+			// output even when the upstream network effect already happened.
+			result = vault.BrowserRunResult{AuditCode: "upstream_error"}
+			runErr = vault.ErrBrowserUpstream
+		}
 		r.mu.Lock()
 		delete(r.activeDirs, profileDir)
 		r.mu.Unlock()
@@ -290,11 +325,13 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 	}
 
 	// Persist pre-spawn manifest so an abrupt SIGKILL still cleans up profileDir.
-	_ = writeRunMeta(metaPath, runMeta{
-		ProfileDir: profileDir,
-		OwnerUID:   r.brokerUID,
-		CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-	})
+	if err := writeRunMeta(metaPath, meta); err != nil {
+		toChildR.Close()
+		toChildW.Close()
+		fromChildR.Close()
+		fromChildW.Close()
+		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
+	}
 
 	chromeArgs := buildChromiumArgs(profileDir)
 	chromeEnv := buildChromiumEnv(profileDir)
@@ -315,7 +352,22 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 	}
 
 	var ready netnsReadyMsg
-	cmd, ready, err = launchIsolatedNetns(spec, toChildR, fromChildW, diagStderr)
+	cmd, ready, err = launchIsolatedNetns(spec, toChildR, fromChildW, diagStderr, func(started *exec.Cmd) error {
+		pid = started.Process.Pid
+		pgid = pid
+		startTime, _ = readProcStartTime(pid)
+		meta.PID, meta.PGID, meta.StartTime = pid, pgid, startTime
+		// Install exact-process cleanup before any post-start failure.
+		killTree = sync.OnceValue(func() error {
+			err := sweepProcessTree(meta, metaPath)
+			_ = started.Process.Kill()
+			return err
+		})
+		if startTime == 0 || writeRunMeta(metaPath, meta) != nil {
+			return errCleanupIncomplete
+		}
+		return nil
+	})
 	toChildR.Close()
 	fromChildW.Close()
 	if err != nil {
@@ -324,27 +376,8 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 		r.diagf("launchIsolatedNetns err=%v stderr=%q", err, diagStderr.String())
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUnsupported
 	}
-	pid = cmd.Process.Pid
-	pgid = pid
-	if st, ok := readProcStartTime(pid); ok {
-		startTime = st
-	}
-	_ = writeRunMeta(metaPath, runMeta{
-		ProfileDir: profileDir,
-		OwnerUID:   r.brokerUID,
-		PID:        pid,
-		PGID:       pgid,
-		StartTime:  startTime,
-		CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-	})
-
 	pipeClient = newCDPPipeClient(fromChildR, toChildW)
 	// Cancel pipe and kill browser immediately if ctx expires or vault locks.
-	killTree = sync.OnceFunc(func() {
-		killProcessTreeAndSweep(pid, pgid, startTime, profileDir, r.brokerUID)
-		// The retained exec.Cmd owns this bridge even if /proc lookup failed.
-		_ = cmd.Process.Kill()
-	})
 	stopKill := context.AfterFunc(ctx, func() {
 		pipeClient.close()
 		killTree()
@@ -590,35 +623,37 @@ func (r *Runner) driveCDP(
 	)
 
 	var (
-		stMu               sync.Mutex
-		curPhase           = phaseNavigate
-		topFrameID         string
-		boundLoaderID      string
-		navReqCount        int
-		submitReqCount     int
-		submitReleased     bool
-		submitStatus       int
-		submitNetworkID    string
-		navSecState        string
-		navTLSProtocol     string
-		navConnID          int64
-		readConnID         int64
-		readFrameLoader    string
-		readResponseLoader string
-		readSecure         bool
-		readReleased       bool
-		readReqCount       int
-		readNetworkID      string
-		readStatus         int
-		readCompleted      = make(chan int, 1)
-		readLoaded         = make(chan struct{}, 1)
-		reqBytes           = map[string]int64{}
-		abortErr           error
-		abortAuditCode     string
-		loadFiredCh        = make(chan struct{}, 1)
-		submitRespCh       = make(chan int, 1)
-		submitLoadCh       = make(chan struct{}, 1)
-		abortCh            = make(chan struct{}, 1)
+		stMu                 sync.Mutex
+		curPhase             = phaseNavigate
+		topFrameID           string
+		boundLoaderID        string
+		navReqCount          int
+		submitReqCount       int
+		submitReleased       bool
+		submitStatus         int
+		submitNetworkID      string
+		submitFrameLoader    string
+		submitResponseLoader string
+		navSecState          string
+		navTLSProtocol       string
+		navConnID            int64
+		readConnID           int64
+		readFrameLoader      string
+		readResponseLoader   string
+		readSecure           bool
+		readReleased         bool
+		readReqCount         int
+		readNetworkID        string
+		readStatus           int
+		readCompleted        = make(chan int, 1)
+		readLoaded           = make(chan struct{}, 1)
+		reqBytes             = map[string]int64{}
+		abortErr             error
+		abortAuditCode       string
+		loadFiredCh          = make(chan struct{}, 1)
+		submitRespCh         = make(chan int, 1)
+		submitLoadCh         = make(chan struct{}, 1)
+		abortCh              = make(chan struct{}, 1)
 	)
 	proxyOrigin := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	proxyHostPort := fmt.Sprintf("127.0.0.1:%d", proxyPort)
@@ -764,10 +799,14 @@ func (r *Runner) driveCDP(
 							stMu.Unlock()
 							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
 							continue
-						} else if curPhase == phaseSubmitting && p.Frame.URL != tpl.ActionURL {
-							stMu.Unlock()
-							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
-							continue
+						} else if curPhase == phaseSubmitting {
+							if p.Frame.URL != tpl.ActionURL || p.Frame.ID != topFrameID || p.Frame.LoaderID == "" || p.Frame.LoaderID == boundLoaderID ||
+								(submitFrameLoader != "" && submitFrameLoader != p.Frame.LoaderID) {
+								stMu.Unlock()
+								triggerAbort("denied_origin", vault.ErrDeniedOrigin)
+								continue
+							}
+							submitFrameLoader = p.Frame.LoaderID
 						}
 						if curPhase == phaseRead {
 							if p.Frame.URL != readURL || p.Frame.ID != topFrameID || p.Frame.LoaderID == "" ||
@@ -823,6 +862,9 @@ func (r *Runner) driveCDP(
 							navSecState = p.Response.SecurityState
 							navTLSProtocol = p.Response.SecurityDetails.Protocol
 							navConnID = p.Response.ConnectionID
+						}
+						if curPhase == phaseSubmitting && p.Type == "Document" && p.Response.URL == tpl.ActionURL && p.RequestID == submitNetworkID {
+							submitResponseLoader = p.LoaderID
 						}
 						if curPhase == phaseRead && p.Type == "Document" && p.Response.URL == readURL && p.RequestID == readNetworkID {
 							readConnID = p.Response.ConnectionID
@@ -1458,6 +1500,8 @@ func (r *Runner) driveCDP(
 	stMu.Lock()
 	curPhase = phaseDone
 	released := submitReleased
+	postLoader := submitFrameLoader
+	postResponseLoader := submitResponseLoader
 	if status == 0 {
 		status = submitStatus
 	}
@@ -1474,11 +1518,11 @@ func (r *Runner) driveCDP(
 		}
 	}
 	if outcome == vault.BrowserOutcomeSubmitted && tpl.SuccessElementID != "" {
-		if status == http.StatusNoContent {
+		if status == http.StatusNoContent || postLoader == "" || postLoader == curLoader || postLoader != postResponseLoader || !workflowFrameMatches(subCtx, cdp, sid, curTopFrame, postLoader, tpl.ActionURL) {
 			outcome = vault.BrowserOutcomeRejected
 		} else {
 			okMarker, err := verifySuccessElement(subCtx, cdp, sid, curTopFrame, tpl.SuccessElementID)
-			if err != nil || !okMarker {
+			if err != nil || !okMarker || !workflowFrameMatches(subCtx, cdp, sid, curTopFrame, postLoader, tpl.ActionURL) {
 				outcome = vault.BrowserOutcomeRejected
 			}
 		}
@@ -1540,7 +1584,7 @@ func (r *Runner) driveCDP(
 				return vault.BrowserRunResult{AuditCode: auditCodeFromErr(err)}, err
 			}
 		}
-		fields, err := extractWorkflowFields(readCtx, cdp, sid, readNav.FrameID, readNav.LoaderID, *req.Workflow)
+		fields, err := extractWorkflowFields(readCtx, cdp, sid, readNav.FrameID, readNav.LoaderID, *req.Workflow, r.TestBeforeProjectionConfirm)
 		if err != nil {
 			return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 		}

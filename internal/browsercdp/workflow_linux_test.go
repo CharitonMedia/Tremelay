@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -457,6 +459,157 @@ func TestWorkflowReadTimeoutAndCancellationRealChromium(t *testing.T) {
 			res, err := runner.RunRead(ctx, vault.BrowserRunRequest{Template: tpl, Workflow: &wf, ApprovedHost: host, ApprovedPort: "443", PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t), DialContext: dialServer(srv)}, func() error { return nil })
 			if err == nil || len(res.ReadFields) != 0 || posts.Load() != 1 || reads.Load() != 1 {
 				t.Fatalf("incomplete read not denied exactly once: post=%d read=%d err=%v", posts.Load(), reads.Load(), err)
+			}
+			assertProfileRootEmpty(t, prof)
+		})
+	}
+}
+
+func TestWorkflowCleanupFailureWithholdsResultAndPreservesRecovery(t *testing.T) {
+	bin := findPatchedChromium(t)
+	const host = "login.trusted.example"
+	pki := buildTestPKI(t, host)
+	var posts, reads atomic.Int32
+	srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/signin":
+			_, _ = io.WriteString(w, standardLoginHTML("/session", "POST", ""))
+		case "/session":
+			posts.Add(1)
+			_, _ = io.WriteString(w, `<div id="ok-banner">Welcome</div>`)
+		case "/result":
+			reads.Add(1)
+			_, _ = io.WriteString(w, `<div id="state">ready</div><div id="flag">true</div>`)
+		}
+	}))
+	runner, prof := newRealRunner(t, bin, pki.nssDBDir)
+	var blocked, runDir string
+	t.Cleanup(func() {
+		if blocked != "" {
+			_ = os.Chmod(blocked, 0700)
+		}
+	})
+	runner.TestBeforeCleanupHook = func(profile string) {
+		runDir = profile
+		blocked = filepath.Join(profile, "cleanup-denied")
+		if err := os.Mkdir(blocked, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(blocked, "fixture"), []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blocked, 0500); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tpl, wf := baseTemplate(host), workflowFixture(host)
+	invoke := func() (vault.BrowserRunResult, error) {
+		return runner.RunRead(context.Background(), vault.BrowserRunRequest{Template: tpl, Workflow: &wf, ApprovedHost: host, ApprovedPort: "443", PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t), DialContext: dialServer(srv)}, func() error { return nil })
+	}
+	res, err := invoke()
+	if err == nil || len(res.ReadFields) != 0 || posts.Load() != 1 || reads.Load() != 1 {
+		t.Fatal("cleanup failure released result or unexpected network effects")
+	}
+	if _, err := os.Stat(runDir + ".meta"); err != nil {
+		t.Fatal("failed cleanup lost recovery manifest")
+	}
+	runner.TestBeforeCleanupHook = nil
+	res, err = invoke()
+	if err == nil || len(res.ReadFields) != 0 || posts.Load() != 1 || reads.Load() != 1 {
+		t.Fatal("blocked orphan recovery admitted another workflow")
+	}
+	if _, err := os.Stat(runDir + ".meta"); err != nil {
+		t.Fatal("failed orphan recovery lost manifest")
+	}
+	if err := os.Chmod(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	res, err = invoke()
+	if err != nil || res.ReadFields["state"] != "ready" || posts.Load() != 2 || reads.Load() != 2 {
+		t.Fatalf("workflow failed after recoverable fault cleared: %v", err)
+	}
+	assertProfileRootEmpty(t, prof)
+}
+
+func TestWorkflowStaleLoginMarkerAndProjectionIdentityRealChromium(t *testing.T) {
+	bin := findPatchedChromium(t)
+	const host = "login.trusted.example"
+	pki := buildTestPKI(t, host)
+	for _, tc := range []string{"stale_login_page_success_marker", "mismatched_loader", "mutated_and_restored_during_projection", "document_replaced_during_projection"} {
+		t.Run(tc, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				switch r.URL.Path {
+				case "/signin":
+					_, _ = io.WriteString(w, standardLoginHTML("/session", "POST", `<div id="ok-banner">stale marker</div>`))
+				case "/session":
+					posts.Add(1)
+					if tc == "stale_login_page_success_marker" {
+						_, _ = io.WriteString(w, "<div>No current marker</div>")
+					} else {
+						_, _ = io.WriteString(w, `<div id="ok-banner">Welcome</div>`)
+					}
+				case "/result":
+					reads.Add(1)
+					_, _ = io.WriteString(w, `<html><body><div id="state">ready</div><div id="flag">true</div></body></html>`)
+				}
+			}))
+			runner, prof := newRealRunner(t, bin, pki.nssDBDir)
+			tpl, wf := baseTemplate(host), workflowFixture(host)
+			var hookCalled atomic.Bool
+			if tc != "stale_login_page_success_marker" {
+				runner.TestBeforeProjectionConfirm = func(cdp *cdpPipeClient, sid string) {
+					hookCalled.Store(true)
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					if tc == "mismatched_loader" {
+						var tree struct {
+							FrameTree struct {
+								Frame struct {
+									ID       string
+									LoaderID string
+								}
+							}
+						}
+						if err := cdp.call(ctx, sid, "Page.getFrameTree", nil, &tree); err != nil || tree.FrameTree.Frame.LoaderID == "" {
+							t.Error("missing real fixture loader")
+							return
+						}
+						if _, err := extractWorkflowFields(ctx, cdp, sid, tree.FrameTree.Frame.ID, tree.FrameTree.Frame.LoaderID+"-mismatch", wf, nil); err == nil {
+							t.Error("mismatched loader accepted")
+						}
+						return
+					}
+					expr := `document.getElementById("state").textContent="pending";document.getElementById("state").textContent="ready";true`
+					if tc == "document_replaced_during_projection" {
+						expr = `document.open();document.write('<div id="state">ready</div><div id="flag">true</div>');document.close();true`
+					}
+					if err := cdp.call(ctx, sid, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true}, nil); err != nil {
+						t.Errorf("fixture mutation failed: %v", err)
+					}
+				}
+			}
+			res, err := runner.RunRead(context.Background(), vault.BrowserRunRequest{Template: tpl, Workflow: &wf, ApprovedHost: host, ApprovedPort: "443", PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t), DialContext: dialServer(srv)}, func() error { return nil })
+			if posts.Load() != 1 {
+				t.Fatal("unexpected POST count")
+			}
+			if tc == "stale_login_page_success_marker" {
+				if err == nil || len(res.ReadFields) != 0 || reads.Load() != 0 {
+					t.Fatal("stale login marker authorized read")
+				}
+			} else {
+				if !hookCalled.Load() || reads.Load() != 1 {
+					t.Fatal("fixture did not reach projection check")
+				}
+				if tc == "mismatched_loader" {
+					if err != nil || res.ReadFields["state"] != "ready" {
+						t.Fatalf("actual loader failed: %v", err)
+					}
+				} else if err == nil || len(res.ReadFields) != 0 {
+					t.Fatal("changed document released projection")
+				}
 			}
 			assertProfileRootEmpty(t, prof)
 		})

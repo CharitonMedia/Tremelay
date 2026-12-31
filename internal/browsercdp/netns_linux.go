@@ -453,7 +453,7 @@ func bringLoopbackUp(ifIndex int) error {
 
 // launchIsolatedNetns spawns the current executable in a fresh Linux
 // CLONE_NEWUSER|CLONE_NEWNET namespace to isolate Chromium's OS network stack.
-func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStderr *limitedBuffer) (*exec.Cmd, netnsReadyMsg, error) {
+func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStderr *limitedBuffer, onStarted func(*exec.Cmd) error) (*exec.Cmd, netnsReadyMsg, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, netnsReadyMsg{}, err
@@ -524,28 +524,43 @@ func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStder
 		dummyR.Close()
 		dummyW.Close()
 	}
+	// The broker records the exact launcher identity before the bridge
+	// receives its spec and can spawn Chromium.
+	failStarted := func(msg netnsReadyMsg, err error) (*exec.Cmd, netnsReadyMsg, error) {
+		if onStarted != nil {
+			return cmd, msg, err
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return nil, msg, err
+	}
+	if onStarted != nil {
+		if err := onStarted(cmd); err != nil {
+			specW.Close()
+			readyR.Close()
+			return failStarted(netnsReadyMsg{}, err)
+		}
+	}
 
-	_, _ = specW.Write(rawSpec)
+	if _, err := specW.Write(rawSpec); err != nil {
+		specW.Close()
+		readyR.Close()
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
+	}
 	specW.Close()
 
 	_ = readyR.SetReadDeadline(time.Now().Add(8 * time.Second))
 	rawReady, rerr := bufio.NewReader(io.LimitReader(readyR, 16*1024)).ReadBytes('\n')
 	readyR.Close()
 	if (rerr != nil && !errors.Is(rerr, io.EOF)) || len(bytes.TrimSpace(rawReady)) == 0 {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, netnsReadyMsg{}, ErrNetnsRequired
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
 	}
 	var msg netnsReadyMsg
 	if err := json.Unmarshal(bytes.TrimSpace(rawReady), &msg); err != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, netnsReadyMsg{}, ErrNetnsRequired
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
 	}
 	if msg.Error != "" {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, msg, fmt.Errorf("%w: %s", ErrNetnsRequired, msg.Error)
+		return failStarted(msg, fmt.Errorf("%w: %s", ErrNetnsRequired, msg.Error))
 	}
 	return cmd, msg, nil
 }

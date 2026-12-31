@@ -31,7 +31,7 @@ func workflowFrameMatches(ctx context.Context, cdp *cdpPipeClient, sid, frameID,
 
 // extractWorkflowFields returns only pre-enrolled typed constants. No raw DOM
 // strings, HTML, cookies, storage, console data, or credential bytes cross CDP.
-func extractWorkflowFields(ctx context.Context, cdp *cdpPipeClient, sid, frameID, loaderID string, workflow vault.BrowserWorkflow) (map[string]any, error) {
+func extractWorkflowFields(ctx context.Context, cdp *cdpPipeClient, sid, frameID, loaderID string, workflow vault.BrowserWorkflow, beforeConfirm func(*cdpPipeClient, string)) (map[string]any, error) {
 	if !workflowFrameMatches(ctx, cdp, sid, frameID, loaderID, workflow.ResultURL) {
 		return nil, errors.New("workflow document mismatch")
 	}
@@ -54,7 +54,8 @@ func extractWorkflowFields(ctx context.Context, cdp *cdpPipeClient, sid, frameID
 			doc.baseURI === cfg.url && doc.readyState === "complete" &&
 			doc.querySelectorAll("iframe,frame,object,embed,portal,base").length === 0;
 		if (!exactDoc()) return fail();
-		const observer = new MutationObserver(() => {});
+		let mutated=false, keepObserver=false;
+		const observer = new MutationObserver(() => {mutated=true;});
 		observer.observe(doc,{subtree:true,childList:true,attributes:true,characterData:true});
 		try {
 			const unique = (id) => Array.from(doc.querySelectorAll("[id]")).filter(e=>e.id===id);
@@ -98,14 +99,24 @@ func extractWorkflowFields(ctx context.Context, cdp *cdpPipeClient, sid, frameID
 				} else return fail();
 				pinned.push([field,el,text]);
 			}
-			if (!exactDoc() || observer.takeRecords().length!==0) return fail();
-			for (const [field,el,text] of pinned) {
-				const matches=unique(field.element_id);
-				if (matches.length!==1 || matches[0]!==el || !visible(el) || el.textContent!==text) return fail();
-			}
-			if (!exactDoc() || observer.takeRecords().length!==0) return fail();
+			// Persistent guard spans the CDP result and final document check.
+			// The isolated world is not reachable from page JavaScript.
+			const stable = () => {
+				if (!exactDoc() || mutated || observer.takeRecords().length!==0) return false;
+				for (const [field,el,text] of pinned) {
+					const matches=unique(field.element_id);
+					if (matches.length!==1 || matches[0]!==el || !visible(el) || el.textContent!==text) return false;
+				}
+				return exactDoc() && !mutated && observer.takeRecords().length===0;
+			};
+			if (!stable()) return fail();
+			globalThis.__tremelayReadConfirm=()=>{
+				try {return stable();}
+				finally {observer.disconnect();delete globalThis.__tremelayReadConfirm;}
+			};
+			keepObserver=true;
 			return JSON.stringify(result);
-		} finally { observer.disconnect(); }
+		} finally { if (!keepObserver) observer.disconnect(); }
 	})()`, string(config))
 	var projected struct {
 		Result struct {
@@ -118,6 +129,18 @@ func extractWorkflowFields(ctx context.Context, cdp *cdpPipeClient, sid, frameID
 	}, &projected); err != nil || projected.ExceptionDetails != nil || len(projected.Result.Value) == 0 || len(projected.Result.Value) > 4096 ||
 		!workflowFrameMatches(ctx, cdp, sid, frameID, loaderID, workflow.ResultURL) {
 		return nil, errors.New("workflow projection refused")
+	}
+	if beforeConfirm != nil {
+		beforeConfirm(cdp, sid)
+	}
+	var confirmed struct {
+		Result struct {
+			Value bool `json:"value"`
+		} `json:"result"`
+		ExceptionDetails any `json:"exceptionDetails"`
+	}
+	if err := cdp.call(ctx, sid, "Runtime.evaluate", map[string]any{"contextId": world.ExecutionContextID, "expression": "typeof globalThis.__tremelayReadConfirm === 'function' && globalThis.__tremelayReadConfirm()", "returnByValue": true}, &confirmed); err != nil || confirmed.ExceptionDetails != nil || !confirmed.Result.Value || !workflowFrameMatches(ctx, cdp, sid, frameID, loaderID, workflow.ResultURL) {
+		return nil, errors.New("workflow projection changed")
 	}
 	return decodeWorkflowProjection(projected.Result.Value, workflow.Fields)
 }

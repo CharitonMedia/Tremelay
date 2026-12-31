@@ -216,7 +216,12 @@ browser session handles, raw page content, headers or credentials.
 The whole operation shares one 30-second lifetime, 10-second navigation/submit
 stage limits, a 1 MiB individual response ceiling and 4 MiB total tunnel budget.
 It never implicitly retries a POST or GET. Browser and profile are destroyed
-before witnessed completion and final live-authority handoff; all later
+before witnessed completion and final live-authority handoff. An incomplete
+process sweep or profile/manifest removal withholds the entire result and
+blocks new invocations until scoped orphan recovery succeeds. The broker
+retains failed-run metadata and pinned process identities rather than
+discarding recovery evidence. Do not manually erase a failed manifest or
+profile to bypass the custody check. All later
 unauthorized steps and results are withheld. Already-sent external acts cannot
 be recalled. Remove only `--enable-browser-read` to disable the read operation
 while retaining explicitly enabled receipt-only login. Revoke read grants and
