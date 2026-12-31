@@ -55,6 +55,7 @@ type Runner struct {
 	TestNSSDBDir           string                           // test-only prebuilt NSS DB dir holding disposable test CA
 	TestBeforeSubmitHook   func()                           // test-only hook fired after fill and before POST release
 	TestDiagf              func(format string, args ...any) // test-only fixed-step diagnostic logger (never logs secrets)
+	TestBeforeReadHook     func()                           // synthetic-only prewire continuity/revocation seam
 }
 
 func (r *Runner) diagf(format string, args ...any) {
@@ -150,7 +151,31 @@ func (r *Runner) createProfile(profileDir string) error {
 }
 
 // RunLogin executes the 6-stage lockstep browser login defined in ADR 0040.
-func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (result vault.BrowserRunResult, runErr error) {
+func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (vault.BrowserRunResult, error) {
+	if req.Workflow != nil {
+		return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
+	}
+	return r.runBrowser(ctx, req, revalidate)
+}
+
+// RunRead executes login and one constrained read in the same isolated browser.
+func (r *Runner) RunRead(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (vault.BrowserRunResult, error) {
+	if req.Workflow == nil || req.Workflow.ResultURL == "" ||
+		req.Workflow.TemplateID != req.Template.ID || req.Workflow.TemplateRev != req.Template.Revision ||
+		len(req.Workflow.Fields) < 1 || len(req.Workflow.Fields) > 8 {
+		return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
+	}
+	readTarget, err := url.Parse(req.Workflow.ResultURL)
+	loginTarget, loginErr := url.Parse(req.Template.LoginURL)
+	if err != nil || loginErr != nil || readTarget.Scheme != "https" ||
+		readTarget.User != nil || readTarget.Fragment != "" || readTarget.RawQuery != "" ||
+		canonicalURLOrigin(readTarget) != canonicalURLOrigin(loginTarget) {
+		return vault.BrowserRunResult{}, vault.ErrDeniedDestination
+	}
+	return r.runBrowser(ctx, req, revalidate)
+}
+
+func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (result vault.BrowserRunResult, runErr error) {
 	if r == nil {
 		return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
 	}
@@ -234,14 +259,19 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 
 	// Start independent broker-owned AF_UNIX egress CONNECT proxy outside netns.
 	egressSock := filepath.Join(profileDir, "e.sock")
-	proxy, err = startEgressProxy(
+	tunnelCap := r.maxProxyTunnels()
+	if req.Workflow != nil {
+		tunnelCap = 1
+	}
+	proxy, err = startEgressProxyMode(
 		egressSock,
 		req.ApprovedHost,
 		req.ApprovedPort,
 		req.PinnedIP,
-		r.maxProxyTunnels(),
+		tunnelCap,
 		r.maxTotalProxy(),
 		req.DialContext,
+		req.Workflow != nil,
 	)
 	if err != nil {
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
@@ -380,6 +410,10 @@ func (r *Runner) driveCDP(
 	diagStderr *limitedBuffer,
 ) (vault.BrowserRunResult, error) {
 	tpl := req.Template
+	readURL := ""
+	if req.Workflow != nil {
+		readURL = req.Workflow.ResultURL
+	}
 	// 1. Verify Browser.getVersion meets security baseline (>= min_chromium_major >= 158).
 	var verResp struct {
 		Product string `json:"product"`
@@ -551,27 +585,40 @@ func (r *Runner) driveCDP(
 		phaseNavigate phase = iota
 		phaseCredLock
 		phaseSubmitting
+		phaseRead
 		phaseDone
 	)
 
 	var (
-		stMu            sync.Mutex
-		curPhase        = phaseNavigate
-		topFrameID      string
-		boundLoaderID   string
-		navReqCount     int
-		submitReqCount  int
-		submitReleased  bool
-		submitStatus    int
-		submitNetworkID string
-		navSecState     string
-		reqBytes        = map[string]int64{}
-		abortErr        error
-		abortAuditCode  string
-		loadFiredCh     = make(chan struct{}, 1)
-		submitRespCh    = make(chan int, 1)
-		submitLoadCh    = make(chan struct{}, 1)
-		abortCh         = make(chan struct{}, 1)
+		stMu               sync.Mutex
+		curPhase           = phaseNavigate
+		topFrameID         string
+		boundLoaderID      string
+		navReqCount        int
+		submitReqCount     int
+		submitReleased     bool
+		submitStatus       int
+		submitNetworkID    string
+		navSecState        string
+		navTLSProtocol     string
+		navConnID          int64
+		readConnID         int64
+		readFrameLoader    string
+		readResponseLoader string
+		readSecure         bool
+		readReleased       bool
+		readReqCount       int
+		readNetworkID      string
+		readStatus         int
+		readCompleted      = make(chan int, 1)
+		readLoaded         = make(chan struct{}, 1)
+		reqBytes           = map[string]int64{}
+		abortErr           error
+		abortAuditCode     string
+		loadFiredCh        = make(chan struct{}, 1)
+		submitRespCh       = make(chan int, 1)
+		submitLoadCh       = make(chan struct{}, 1)
+		abortCh            = make(chan struct{}, 1)
 	)
 	proxyOrigin := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	proxyHostPort := fmt.Sprintf("127.0.0.1:%d", proxyPort)
@@ -690,7 +737,8 @@ func (r *Runner) driveCDP(
 						ph := curPhase
 						tf := topFrameID
 						stMu.Unlock()
-						if ph == phaseCredLock || (ph == phaseNavigate && tf != "" && p.FrameID == tf && p.URL != tpl.LoginURL) {
+						if ph == phaseCredLock || (ph == phaseNavigate && tf != "" && p.FrameID == tf && p.URL != tpl.LoginURL) ||
+							(ph == phaseRead && (p.FrameID != tf || p.URL != readURL)) {
 							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
 						}
 					}
@@ -721,6 +769,15 @@ func (r *Runner) driveCDP(
 							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
 							continue
 						}
+						if curPhase == phaseRead {
+							if p.Frame.URL != readURL || p.Frame.ID != topFrameID || p.Frame.LoaderID == "" ||
+								(readFrameLoader != "" && p.Frame.LoaderID != readFrameLoader) {
+								stMu.Unlock()
+								triggerAbort("denied_origin", vault.ErrDeniedOrigin)
+								continue
+							}
+							readFrameLoader = p.Frame.LoaderID
+						}
 						stMu.Unlock()
 					}
 				case "Page.loadEventFired":
@@ -737,22 +794,43 @@ func (r *Runner) driveCDP(
 						case submitLoadCh <- struct{}{}:
 						default:
 						}
+					} else if ph == phaseRead {
+						select {
+						case readLoaded <- struct{}{}:
+						default:
+						}
 					}
 				case "Network.responseReceived":
 					var p struct {
 						RequestID string `json:"requestId"`
+						LoaderID  string `json:"loaderId"`
 						Type      string `json:"type"`
 						Response  struct {
-							URL           string `json:"url"`
-							SecurityState string `json:"securityState"`
+							URL               string `json:"url"`
+							SecurityState     string `json:"securityState"`
+							ConnectionID      int64  `json:"connectionId"`
+							Status            int    `json:"status"`
+							FromDiskCache     bool   `json:"fromDiskCache"`
+							FromServiceWorker bool   `json:"fromServiceWorker"`
+							SecurityDetails   struct {
+								Protocol string `json:"protocol"`
+							} `json:"securityDetails"`
 						} `json:"response"`
 					}
 					if json.Unmarshal(ev.Params, &p) == nil {
-						if p.Type == "Document" && p.Response.URL == tpl.LoginURL {
-							stMu.Lock()
+						stMu.Lock()
+						if curPhase == phaseNavigate && p.Type == "Document" && p.Response.URL == tpl.LoginURL {
 							navSecState = p.Response.SecurityState
-							stMu.Unlock()
+							navTLSProtocol = p.Response.SecurityDetails.Protocol
+							navConnID = p.Response.ConnectionID
 						}
+						if curPhase == phaseRead && p.Type == "Document" && p.Response.URL == readURL && p.RequestID == readNetworkID {
+							readConnID = p.Response.ConnectionID
+							readResponseLoader = p.LoaderID
+							readSecure = p.Response.SecurityState == "secure" && p.Response.SecurityDetails.Protocol == "TLS 1.3" &&
+								p.Response.Status == http.StatusOK && !p.Response.FromDiskCache && !p.Response.FromServiceWorker
+						}
+						stMu.Unlock()
 					}
 				case "Network.dataReceived":
 					// Enforce individual 1 MiB decrypted HTTP response limit (Correction #5).
@@ -791,6 +869,12 @@ func (r *Runner) driveCDP(
 							default:
 							}
 						}
+						if readNetworkID != "" && p.RequestID == readNetworkID {
+							select {
+							case readCompleted <- readStatus:
+							default:
+							}
+						}
 						stMu.Unlock()
 						if badNoContent {
 							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
@@ -805,6 +889,7 @@ func (r *Runner) driveCDP(
 					if json.Unmarshal(ev.Params, &p) == nil {
 						stMu.Lock()
 						isSubmit := submitNetworkID != "" && p.RequestID == submitNetworkID
+						isRead := readNetworkID != "" && p.RequestID == readNetworkID
 						// HTTP 204 is bodyless; Chromium aborts the document
 						// navigation rather than loading a replacement page.
 						// Only the already-authorized matching POST may use
@@ -820,7 +905,7 @@ func (r *Runner) driveCDP(
 						stMu.Unlock()
 						if p.Type == "Document" && (strings.Contains(p.ErrorText, "ERR_CERT_") || strings.Contains(p.ErrorText, "ERR_SSL_")) {
 							triggerAbort("denied_destination", vault.ErrDeniedDestination)
-						} else if isSubmit && !noContent {
+						} else if (isSubmit && !noContent) || isRead {
 							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
 						}
 					}
@@ -928,6 +1013,14 @@ func (r *Runner) driveCDP(
 								}
 								submitNetworkID = p.NetworkID
 								submitStatus = p.ResponseStatusCode
+							}
+							if ph == phaseRead && p.ResourceType == "Document" && p.Request.Method == http.MethodGet && p.Request.URL == readURL {
+								if !readReleased || p.NetworkID == "" || p.NetworkID != readNetworkID || p.ResponseStatusCode != http.StatusOK {
+									stMu.Unlock()
+									failReq("BlockedByClient", "upstream_error", vault.ErrBrowserUpstream)
+									return
+								}
+								readStatus = p.ResponseStatusCode
 							}
 							stMu.Unlock()
 							_ = cdp.call(evCtx, fetchSID, "Fetch.continueResponse", map[string]any{"requestId": p.RequestID}, nil)
@@ -1042,6 +1135,11 @@ func (r *Runner) driveCDP(
 							}
 							stMu.Unlock()
 
+							if readURL != "" && !proxy.workflowBound() {
+								r.diagf("workflow POST gate sealed=%t active=%t tunnels=%d denied=%d", proxy.workflowSealed.Load(), proxy.workflowActive.Load(), proxy.tunnels.Load(), proxy.denied.Load())
+								failReq("BlockedByClient", "denied_destination", vault.ErrDeniedDestination)
+								return
+							}
 							// Test seam to induce mid-flight revocation right before POST release.
 							if r.TestBeforeSubmitHook != nil {
 								r.TestBeforeSubmitHook()
@@ -1054,12 +1152,53 @@ func (r *Runner) driveCDP(
 									return
 								}
 							}
+							if readURL != "" && !proxy.workflowBound() {
+								failReq("BlockedByClient", "denied_destination", vault.ErrDeniedDestination)
+								return
+							}
 							stMu.Lock()
 							submitReleased = true
 							stMu.Unlock()
 							_ = cdp.call(evCtx, fetchSID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
 							return
 
+						case phaseRead:
+							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
+								(p.ResourceType == "Other" || p.ResourceType == "Image") {
+								stMu.Unlock()
+								_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{"requestId": p.RequestID, "errorReason": "BlockedByClient"}, nil)
+								return
+							}
+							readReqCount++
+							allowed := p.FrameID == tf && p.ResourceType == "Document" && p.Request.Method == http.MethodGet && p.Request.URL == readURL && readReqCount == 1 && p.NetworkID != ""
+							if allowed {
+								readNetworkID = p.NetworkID
+							}
+							stMu.Unlock()
+							if !allowed || !proxy.workflowBound() {
+								failReq("BlockedByClient", "denied_destination", vault.ErrDeniedDestination)
+								return
+							}
+							if r.TestBeforeReadHook != nil {
+								r.TestBeforeReadHook()
+							}
+							if revalidate != nil {
+								if err := revalidate(); err != nil {
+									failReq("BlockedByClient", auditCodeFromErr(err), err)
+									return
+								}
+							}
+							if !proxy.workflowBound() {
+								failReq("BlockedByClient", "denied_destination", vault.ErrDeniedDestination)
+								return
+							}
+							stMu.Lock()
+							readReleased = true
+							stMu.Unlock()
+							if err := cdp.call(evCtx, fetchSID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil); err != nil {
+								triggerAbort("upstream_error", vault.ErrBrowserUpstream)
+							}
+							return
 						default:
 							// Block late browser-initiated /favicon.ico during teardown without aborting.
 							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
@@ -1133,6 +1272,8 @@ func (r *Runner) driveCDP(
 	// Verify TLS security state & optional SPKI certificate pin BEFORE CREDENTIAL_LOCK (Correction #5).
 	stMu.Lock()
 	secState := navSecState
+	protocol := navTLSProtocol
+	connID := navConnID
 	curTopFrame := topFrameID
 	curLoader := boundLoaderID
 	stMu.Unlock()
@@ -1147,6 +1288,12 @@ func (r *Runner) driveCDP(
 		}
 	}
 
+	if readURL != "" {
+		if protocol != "TLS 1.3" || connID == 0 || !proxy.sealWorkflowTunnel() {
+			r.diagf("workflow seal refused: protocol=%q conn=%d tunnels=%d", protocol, connID, proxy.tunnels.Load())
+			return vault.BrowserRunResult{AuditCode: "denied_destination"}, vault.ErrDeniedDestination
+		}
+	}
 	// Stage 4: Enter CREDENTIAL_LOCK (blocks ALL subresources/third-party requests).
 	// Stop and wipe pre-credential startup stderr buffer before credential stage.
 	diagStderr.StopAndWipe()
@@ -1338,6 +1485,77 @@ func (r *Runner) driveCDP(
 	}
 	if code, aerr := getAbort(); aerr != nil {
 		return vault.BrowserRunResult{AuditCode: code}, aerr
+	}
+	if readURL != "" {
+		if outcome != vault.BrowserOutcomeSubmitted || !proxy.workflowBound() {
+			return vault.BrowserRunResult{AuditCode: "denied_destination"}, vault.ErrDeniedDestination
+		}
+		stMu.Lock()
+		curPhase = phaseRead
+		stMu.Unlock()
+		readCtx, readCancel := context.WithTimeout(ctx, r.navTimeout())
+		defer readCancel()
+		var readNav struct {
+			FrameID   string `json:"frameId"`
+			LoaderID  string `json:"loaderId"`
+			ErrorText string `json:"errorText"`
+		}
+		if err := cdp.call(readCtx, sid, "Page.navigate", map[string]any{"url": readURL}, &readNav); err != nil || readNav.ErrorText != "" ||
+			readNav.FrameID != curTopFrame || readNav.LoaderID == "" || readNav.LoaderID == curLoader {
+			return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
+		}
+		select {
+		case status := <-readCompleted:
+			if status != http.StatusOK {
+				return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
+			}
+		case <-abortCh:
+			code, err := getAbort()
+			return vault.BrowserRunResult{AuditCode: code}, err
+		case <-readCtx.Done():
+			return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
+		}
+		select {
+		case <-readLoaded:
+		case <-abortCh:
+			code, err := getAbort()
+			return vault.BrowserRunResult{AuditCode: code}, err
+		case <-readCtx.Done():
+			return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
+		}
+		stMu.Lock()
+		validRead := readReleased && readReqCount == 1 && readSecure && readConnID == connID &&
+			readFrameLoader == readNav.LoaderID && readResponseLoader == readNav.LoaderID
+		stMu.Unlock()
+		// Connection IDs are post-wire corroboration only; pre-wire authority
+		// already required the sealed, sole accepted TLS1.3 CONNECT tunnel.
+		if !validRead || !proxy.workflowBound() {
+			return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
+		}
+		if code, aerr := getAbort(); aerr != nil {
+			return vault.BrowserRunResult{AuditCode: code}, aerr
+		}
+		if revalidate != nil {
+			if err := revalidate(); err != nil {
+				return vault.BrowserRunResult{AuditCode: auditCodeFromErr(err)}, err
+			}
+		}
+		fields, err := extractWorkflowFields(readCtx, cdp, sid, readNav.FrameID, readNav.LoaderID, *req.Workflow)
+		if err != nil {
+			return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
+		}
+		if revalidate != nil {
+			if err := revalidate(); err != nil {
+				return vault.BrowserRunResult{AuditCode: auditCodeFromErr(err)}, err
+			}
+		}
+		if code, aerr := getAbort(); aerr != nil {
+			return vault.BrowserRunResult{AuditCode: code}, aerr
+		}
+		stMu.Lock()
+		curPhase = phaseDone
+		stMu.Unlock()
+		return vault.BrowserRunResult{Outcome: vault.BrowserOutcomeSubmitted, StatusCode: http.StatusOK, ReadFields: fields}, nil
 	}
 	return vault.BrowserRunResult{
 		Outcome:    outcome,

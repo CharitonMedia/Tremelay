@@ -296,3 +296,23 @@ Audit version 7 attributes human and agent principals, organization ID, and
 delegation provenance atomically while keeping audit versions 1–6 frozen and
 retired ADR 0015 (M9a) state rejected. Non-Linux platforms fail closed with no
 silent fallback. See [docs/multi-user-organizations.md](docs/multi-user-organizations.md).
+
+
+## Constrained browser read workflow
+
+[ADR 0042](docs/adr/0042-browser-read-workflow.md) adds the separately opted-in
+`browser_read` operation solely to witnessed schema-v1 Linux isolated local
+brokers. The grant pins the credential generation, workflow revision and login
+template revision. It reuses the existing browser semaphore, process/IPC
+custody, network namespace, public-IP pinning and cleanup machinery; receipt-only
+login remains distinct. A read invocation admits exactly one authenticated
+CONNECT and verifies the initial TLS 1.3 connection and optional SPKI pin
+before the credential-bearing POST. The proxy refuses every replacement tunnel,
+PSK/early-data offer and new clear handshake after the connection is sealed.
+Both the POST and one exact same-origin GET require live reauthorization and
+the same sealed active transport; post-response connection IDs are corroborative,
+not authorization. The complete bounded HTTP 200 response must bind to a new
+top-level frame/loader before one fixed isolated-world projection. Only enrolled
+boolean/enum values and fixed metadata cross the agent boundary (4 KiB total).
+Session cleanup, secret-free witnessed completion and final live authority check
+precede result handoff; no general browser session is exported.
