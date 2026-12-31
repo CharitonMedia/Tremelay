@@ -785,9 +785,15 @@ func (r *Runner) driveCDP(
 						if p.ResponseErrorReason != "" {
 							if strings.Contains(p.ResponseErrorReason, "Cert") || strings.Contains(p.ResponseErrorReason, "SSL") {
 								failReq(p.ResponseErrorReason, "denied_destination", vault.ErrDeniedDestination)
-							} else {
-								failReq(p.ResponseErrorReason, "upstream_error", vault.ErrBrowserUpstream)
+								return
 							}
+							// Chrome's Fetch domain collapses ERR_CERT_* into generic "Failed";
+							// fail the paused request without overriding Network.loadingFailed /
+							// Page.navigate's exact ERR_CERT_* -> denied_destination classification.
+							_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+								"requestId":   p.RequestID,
+								"errorReason": p.ResponseErrorReason,
+							}, nil)
 							return
 						}
 						// Response stage?
@@ -1084,23 +1090,28 @@ func (r *Runner) driveCDP(
 	// Fill optional non-secret username first (with focus lock).
 	if tpl.Username != "" {
 		if err := focusPinnedElement(ctx, cdp, sid, worldID, "userEl"); err != nil {
+			r.diagf("cdp step=focus_user err=%v", err)
 			return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 		}
 		if err := cdp.call(ctx, sid, "Input.insertText", map[string]any{"text": tpl.Username}, nil); err != nil {
+			r.diagf("cdp step=insert_user err=%v", err)
 			return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 		}
 		if err := checkPostFillIntegrity(ctx, cdp, sid, worldID, "userEl", len(tpl.Username)); err != nil {
+			r.diagf("cdp step=postfill_user err=%v", err)
 			return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 		}
 	}
 
 	// Focus bound password input with atomic focus-lock + MutationObserver check.
 	if err := focusPinnedElement(ctx, cdp, sid, worldID, "passEl"); err != nil {
+		r.diagf("cdp step=focus_pass err=%v", err)
 		return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 	}
 
 	// Inject password via Input.insertText using a wipeable buffer (never Runtime.evaluate).
 	if err := cdp.callInsertSecret(ctx, sid, req.Password); err != nil {
+		r.diagf("cdp step=insert_pass err=%v", err)
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 	}
 
@@ -1108,6 +1119,7 @@ func (r *Runner) driveCDP(
 	// Verifies zero focus escapes, activeElement still passEl, MutationObserver clean,
 	// passEl.value.length > 0 (length only, never reading value), and zero other inputs modified.
 	if err := checkPostFillIntegrity(ctx, cdp, sid, worldID, "passEl", 1); err != nil {
+		r.diagf("cdp step=postfill_pass err=%v", err)
 		return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 	}
 
@@ -1142,6 +1154,7 @@ func (r *Runner) driveCDP(
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(subEval.Result.Value), &subRes); err != nil || !subRes.OK {
+		r.diagf("cdp step=submit reason=%q err=%v", subRes.Reason, err)
 		return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 	}
 
@@ -1240,7 +1253,8 @@ func focusPinnedElement(ctx context.Context, cdp *cdpPipeClient, sid string, wor
 	expr := fmt.Sprintf(`(() => {
 		const st = globalThis.__tremelayPin;
 		if (!st || st.dirty || !st.%s || !st.%s.isConnected) throw new Error("stale");
-		st.expectFocus = st.%s;
+		st.expectFocus = null;
+		st.focusTarget = st.%s;
 		st.focusEscaped = false;
 		st.expectLenTarget = st.%s;
 		st.otherLengths = st.snapshotOtherLengths(st.%s);
@@ -1264,8 +1278,12 @@ func focusPinnedElement(ctx context.Context, cdp *cdpPipeClient, sid string, wor
 	}
 	chkExpr := fmt.Sprintf(`(() => {
 		const st = globalThis.__tremelayPin;
-		return Boolean(st && !st.dirty && !st.focusEscaped && document.activeElement === st.%s && st.%s.form === st.form);
-	})()`, slot, slot)
+		if (!st || st.dirty || st.focusEscaped || document.activeElement !== st.%s || st.%s.form !== st.form) {
+			return false;
+		}
+		st.expectFocus = st.%s;
+		return true;
+	})()`, slot, slot, slot)
 	if err := cdp.call(ctx, sid, "Runtime.evaluate", map[string]any{
 		"contextId":     worldID,
 		"expression":    chkExpr,
@@ -1449,6 +1467,7 @@ func buildValidateAndPinJS(tpl vault.BrowserLoginTemplate) string {
 			form, userEl, passEl, submitEl,
 			dirty: false,
 			expectFocus: null,
+			focusTarget: null,
 			focusEscaped: false,
 			otherLengths: null,
 			visibleAndTopmost,
@@ -1468,14 +1487,22 @@ func buildValidateAndPinJS(tpl vault.BrowserLoginTemplate) string {
 			if (records && records.length > 0) st.dirty = true;
 		});
 		obs.observe(document, {childList: true, subtree: true, attributes: true});
-		const onFocusChange = (ev) => {
+		const onFocusIn = (ev) => {
+			if (st.focusTarget && ev.target !== st.focusTarget) {
+				st.focusEscaped = true;
+			}
 			if (st.expectFocus && document.activeElement !== st.expectFocus) {
 				st.focusEscaped = true;
 			}
 		};
-		document.addEventListener('focusin', onFocusChange, true);
-		document.addEventListener('focusout', onFocusChange, true);
-		document.addEventListener('blur', onFocusChange, true);
+		const onFocusLeave = () => {
+			if (st.expectFocus && document.activeElement !== st.expectFocus) {
+				st.focusEscaped = true;
+			}
+		};
+		document.addEventListener('focusin', onFocusIn, true);
+		document.addEventListener('focusout', onFocusLeave, true);
+		document.addEventListener('blur', onFocusLeave, true);
 		st.obs = obs;
 		globalThis.__tremelayPin = st;
 		return JSON.stringify({ok: true, has_username: Boolean(userEl)});
@@ -1509,6 +1536,7 @@ func buildPreSubmitAndSubmitJS(tpl vault.BrowserLoginTemplate) string {
 		if (target !== '' && target !== '_self') return fail("target_changed");
 		if (!st.visibleAndTopmost(submitEl)) return fail("submit_overlay");
 		st.expectFocus = null;
+		st.focusTarget = null;
 		HTMLFormElement.prototype.requestSubmit.call(form, submitEl);
 		return JSON.stringify({ok: true});
 	})()`, string(cfgJSON))
