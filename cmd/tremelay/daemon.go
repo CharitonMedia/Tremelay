@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--enable-browser-login-prototype --browser-config /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--enable-browser-login-prototype --browser-config /absolute/path] [--start-locked]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -117,6 +117,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
 	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
 	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
+	startLocked := fs.Bool("start-locked", false, "start organizational isolated broker locked until an enrolled owner unlocks it")
 	enableBrowser := fs.Bool("enable-browser-login-prototype", false, "enable experimental Linux isolated browser_form_login prototype")
 	browserCfg := fs.String("browser-config", "", "absolute path to isolated browser login config")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
@@ -130,7 +131,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	}
 	switch *mode {
 	case daemonModeDesktop:
-		if *isolatedCfg != "" {
+		if *isolatedCfg != "" || *startLocked {
 			fmt.Fprintln(stderr, daemonUsage)
 			return 2
 		}
@@ -159,7 +160,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stop()
 	witnessPath := resolveWitness(*witness, getenv)
 	if *mode == daemonModeIsolated {
-		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, *browserCfg, getenv, stdin, stdout, stderr)
+		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, *browserCfg, *startLocked, getenv, stdin, stdout, stderr)
 	}
 	return serveDaemonWithOptions(ctx, *path, witnessPath, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }
@@ -329,8 +330,9 @@ type daemon struct {
 	// supervisor or script does not read it as an ordinary lock.
 	fault atomic.Bool
 
-	mu   sync.Mutex
-	live int
+	mu        sync.Mutex
+	live      int
+	humanLive int
 }
 
 // accept serves until shutdown. An endpoint that stays dead locks the daemon:
@@ -398,7 +400,7 @@ func (d *daemon) enter() bool {
 		return false
 	}
 	d.live++
-	if d.live == 1 {
+	if d.live+d.humanLive == 1 {
 		d.timer.Stop()
 	}
 	return true
@@ -408,7 +410,28 @@ func (d *daemon) leave() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.live--
-	if d.live == 0 {
+	if d.live+d.humanLive == 0 {
+		d.timer.Reset(d.idle)
+	}
+}
+
+// The organizational human socket already has its own bounded admission pool.
+// Account for its active requests separately so saturated agents cannot block
+// owner revocation or locking, without losing shared idle-timer accounting.
+func (d *daemon) enterHuman() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.humanLive++
+	if d.live+d.humanLive == 1 {
+		d.timer.Stop()
+	}
+}
+
+func (d *daemon) leaveHuman() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.humanLive--
+	if d.live+d.humanLive == 0 {
 		d.timer.Reset(d.idle)
 	}
 }

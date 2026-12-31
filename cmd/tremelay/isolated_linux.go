@@ -730,7 +730,7 @@ func loadBrowserConfig(path string, brokerUID uint32, vaultPath string, isoCfg i
 	return bcfg, nil
 }
 
-func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath, browserConfigPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath, browserConfigPath string, startLocked bool, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -763,6 +763,23 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 		if err := checkVaultCustody(witnessPath, brokerUID); err != nil {
 			return fail(err.Error())
 		}
+	}
+	rawCfg, err := loadIsolatedConfigRaw(configPath, brokerUID)
+	if err != nil {
+		return fail(err.Error())
+	}
+	cfgVer, err := peekIsolatedConfigVersion(rawCfg)
+	if err != nil {
+		return fail(err.Error())
+	}
+	if cfgVer == isolatedConfigV2Version {
+		if browserConfigPath != "" {
+			return fail(vault.ErrBrowserUnsupported.Error())
+		}
+		return serveIsolatedOrgDaemon(ctx, vaultPath, witnessPath, idle, lifetime, resolvedAlert, rawCfg, startLocked, brokerUID, brokerGID, brokerGroups, getenv, stdin, stdout, stderr)
+	}
+	if startLocked {
+		return fail(errIsolatedConfig.Error())
 	}
 	cfg, err := loadIsolatedConfig(configPath, brokerUID, brokerGID, brokerGroups)
 	if err != nil {
@@ -803,6 +820,10 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 			return fail(vault.ErrWitness.Error())
 		}
 		return fail("vault unlock failed")
+	}
+	if _, _, isOrg := session.OrgInfo(); isOrg {
+		session.Lock()
+		return fail(errIsolatedConfig.Error())
 	}
 	for _, binding := range cfg.Agents {
 		ok, err := session.HasAgent(binding.AgentID)

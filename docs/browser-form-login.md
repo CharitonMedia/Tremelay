@@ -147,3 +147,9 @@ it supplies **only the opaque handle** and receives **only a bounded receipt**:
 3. Remove `/etc/tremelay/browser.json` and `/run/tremelay/browser-profiles`.
    All other Tremelay capabilities, vaults, and rollback witnesses continue
    unchanged.
+
+
+Organizational custody (ADR 0041, isolated config v2) deliberately does not
+enable this prototype. The v1 browser configuration, encrypted template
+metadata and grant history are preserved by migration, but active browser grants
+must be explicitly revoked rather than attributed to an organizational owner.

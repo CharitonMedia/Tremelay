@@ -401,13 +401,17 @@ func validateBrokerGrant(g grantRecord) error {
 // grant supplies the denial class, scored origin, then path, then method, with
 // the lowest grant id breaking ties.
 func decideBroker(grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, origin, method, path string, now time.Time) (result, grantID string) {
+	return decideBrokerOrg(nil, grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
+}
+
+func decideBrokerOrg(org *orgCustodyState, grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, origin, method, path string, now time.Time) (result, grantID string) {
 	if !agentOK {
 		return resultDeniedAgent, ""
 	}
 	if !credOK {
 		return resultDeniedCredential, ""
 	}
-	var active, revoked, expired string
+	var active, revoked, deniedAuth, expired string
 	bestScore, bestID, bestClass := -1, "", ""
 	mine := 0
 	for i := range grants {
@@ -451,6 +455,8 @@ func decideBroker(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		switch {
 		case g.RevokedAt != nil:
 			revoked = preferID(revoked, g.ID)
+		case org != nil && !grantAuthorityActive(org, g, now):
+			deniedAuth = preferID(deniedAuth, g.ID)
 		case !now.Before(g.ExpiresAt):
 			expired = preferID(expired, g.ID)
 		default:
@@ -462,6 +468,8 @@ func decideBroker(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		return resultAllowed, active
 	case revoked != "":
 		return resultDeniedRevoked, revoked
+	case deniedAuth != "":
+		return resultDeniedAuthority, deniedAuth
 	case expired != "":
 		return resultDeniedExpired, expired
 	case bestID != "":
@@ -481,7 +489,7 @@ func (s *Session) judgeBroker(agentID, credentialID, origin, method, path string
 	}
 	agentOK := s.agentExists(agentID)
 	credID, credType, credOK := s.lookupCred(credentialID)
-	result, grantID := decideBroker(s.grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
+	result, grantID := decideBrokerOrg(s.org, s.grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
 	partial := auditEvent{Result: result, Operation: OpHTTPBroker, GrantID: grantID}
 	if agentOK {
 		partial.AgentID = agentID

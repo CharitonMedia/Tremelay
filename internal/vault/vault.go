@@ -40,9 +40,10 @@ import (
 )
 
 const (
-	formatVersion  = 1
-	rootPassphrase = "passphrase"
-	algoArgon2id   = "argon2id"
+	formatVersion    = 1
+	formatVersionOrg = 2
+	rootPassphrase   = "passphrase"
+	algoArgon2id     = "argon2id"
 
 	keyLen   = 32
 	saltLen  = 16
@@ -179,6 +180,14 @@ var (
 	ErrConflict = errors.New("credential changed during evaluation")
 	// ErrDenied is a fixed authorization denial. The text is not caller input.
 	ErrDenied = errors.New("denied")
+	// ErrDeniedRole means an authenticated organizational member lacks the required role.
+	ErrDeniedRole = errors.New("denied_role")
+	// ErrDeniedDelegation means a grant_manager action exceeds or lacks active owner delegation.
+	ErrDeniedDelegation = errors.New("denied_delegation")
+	// ErrDeniedAuthority means a grant's issuing member or backing delegation is no longer active.
+	ErrDeniedAuthority = errors.New("denied_authority")
+	// ErrDeniedMember means the human OS principal is unenrolled or removed.
+	ErrDeniedMember = errors.New("denied_member")
 	// ErrStale means this unlocked session lost a race with a newer commit.
 	// It will not apply cached authority or return a signature. Reopen to continue.
 	ErrStale = errors.New("vault session is stale")
@@ -258,6 +267,7 @@ type kdfParams struct {
 type fileHeader struct {
 	Version         int
 	ID              string
+	OrgID           string
 	Root            string
 	KDF             kdfParams
 	WrapNonce       []byte
@@ -293,6 +303,9 @@ type document struct {
 	// WitnessRequired marks a hardened vault bound to an independent rollback
 	// witness (ADR 0034). Legacy unlock and unwitnessed restore fail closed.
 	WitnessRequired bool `json:"witness_required,omitempty"`
+	// OrgCustody is absent on format_version=1 single-user vaults and required
+	// on format_version=2 organizational vaults (ADR 0041).
+	OrgCustody *orgCustodyState `json:"org_custody,omitempty"`
 	// BrowserTemplates stores human-enrolled versioned login form templates
 	// (ADR 0040). Older binaries fail closed on unknown fields.
 	BrowserTemplates []BrowserLoginTemplate `json:"browser_templates,omitempty"`
@@ -438,6 +451,14 @@ type Session struct {
 	// creds and zeroes the superseded secrets, so a plan cloned before it
 	// shares zeroed buffers and must not be committed.
 	reloads uint64
+	// org holds the authenticated organizational custody state for format_version=2
+	// vaults (nil for single-user format_version=1 vaults).
+	org *orgCustodyState
+	// currentActor carries per-call human attribution inside Session.mu during
+	// organizational control-plane operations; cleared across callbacks.
+	currentActor *activeHumanActor
+	// orgMigrateFault is a test-only seam for crash injection during org migration.
+	orgMigrateFault func(step string) error
 }
 
 // Create makes a new vault at path and returns it unlocked.
@@ -525,7 +546,7 @@ var wipedSecret func([]byte)
 // Session.reloadLocked performs with the DEK it already holds. A rejected document
 // is wiped here, so no caller receives decoded credential bytes to leak.
 func openDocument(dek []byte, header fileHeader, events []auditEvent) (document, *detectionIndex, error) {
-	plain, err := openAEAD(dek, header.DataNonce, header.Data, dataAAD(header.ID, header.AuditHead, header.AuditSeq))
+	plain, err := openAEAD(dek, header.DataNonce, header.Data, dataAADFor(header.Version, header.ID, header.OrgID, header.AuditHead, header.AuditSeq))
 	if err != nil {
 		return document{}, nil, ErrCorrupt
 	}
@@ -549,7 +570,7 @@ func openDocument(dek []byte, header fileHeader, events []auditEvent) (document,
 	if err != nil {
 		return document{}, nil, err
 	}
-	if err := validateDocument(doc); err != nil {
+	if err := validateDocumentForHeader(doc, header, events); err != nil {
 		return document{}, nil, err
 	}
 	// Before the mirror and health checks, which read the same rows: a chain
@@ -583,6 +604,10 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 			db.Close()
 		}
 	}()
+	if header.Version == formatVersionOrg {
+		// Organizational vaults require rollback witness verification (ADR 0041).
+		return nil, ErrWitness
+	}
 	deny := func(cause error) error {
 		if aerr := appendDenial(db, header.ID); aerr != nil {
 			logLine(logger, "vault_unlock result=denied")
@@ -624,26 +649,26 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 	}
 	registerCredentialSecrets(red, doc.Credentials, false)
 	s := &Session{
-		path:            path,
-		file:            fileIdentity(path),
-		id:              header.ID,
-		dek:             dek,
-		header:          header,
+		path:             path,
+		file:             fileIdentity(path),
+		id:               header.ID,
+		dek:              dek,
+		header:           header,
 		creds:            doc.Credentials,
 		agents:           doc.Agents,
 		grants:           doc.Grants,
 		browserTemplates: doc.BrowserTemplates,
 		audit:            events,
-		base:            doc.AuditBase,
-		detection:       doc.Detection,
-		denials:         idx,
-		notices:         noticeIndex(events),
-		suspensions:     suspensionFromAudit(events),
-		redactor:        red,
-		logger:          logger,
-		db:              db,
-		hpolicy:         doc.HealthPolicy,
-		dekReloadPubKey: append([]byte(nil), doc.DEKReloadPubKey...),
+		base:             doc.AuditBase,
+		detection:        doc.Detection,
+		denials:          idx,
+		notices:          noticeIndex(events),
+		suspensions:      suspensionFromAudit(events),
+		redactor:         red,
+		logger:           logger,
+		db:               db,
+		hpolicy:          doc.HealthPolicy,
+		dekReloadPubKey:  append([]byte(nil), doc.DEKReloadPubKey...),
 	}
 	if err := s.persistEvent(actionUnlock, "", "", resultAllowed); err != nil {
 		s.Lock()
@@ -728,6 +753,13 @@ func (s *Session) Put(label, typ string, secret []byte, opt PutOptions) (Credent
 		return Credential{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Credential{}, ErrDenied
+	}
+	return s.putLocked(label, typ, secret, opt)
+}
+
+func (s *Session) putLocked(label, typ string, secret []byte, opt PutOptions) (Credential, error) {
 	if err := validateLabel(label); err != nil {
 		return s.denyPut(err)
 	}
@@ -796,6 +828,13 @@ func (s *Session) Get(id string) (Credential, error) {
 		return Credential{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Credential{}, ErrDenied
+	}
+	return s.getLocked(id)
+}
+
+func (s *Session) getLocked(id string) (Credential, error) {
 	for i := range s.creds {
 		c := &s.creds[i]
 		if c.ID != id {
@@ -824,6 +863,9 @@ func (s *Session) List() ([]Credential, error) {
 		return nil, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return nil, ErrDenied
+	}
 	if err := s.persistEvent(actionList, "", "", resultAllowed); err != nil {
 		return nil, err
 	}
@@ -1030,8 +1072,9 @@ func (s *Session) reloadLocked() error {
 	if err != nil {
 		return fail(err)
 	}
-	if header.ID != s.id {
-		// A different vault at this handle is not a newer commit of this one.
+	if header.ID != s.id || header.Version != s.header.Version || header.OrgID != s.header.OrgID {
+		// A different vault, format migration, or org mismatch at this handle
+		// is not a compatible continuation for this resident session.
 		return fail(ErrCorrupt)
 	}
 	if !containsEvent(events, s.header.AuditSeq, s.header.AuditHead) {
@@ -1056,7 +1099,7 @@ func (s *Session) reloadLocked() error {
 		s.cancelAllActiveDB()
 		s.defunct = true
 		close(s.rekeyCh())
-		if aerr := appendDenial(s.db, s.id); aerr != nil {
+		if aerr := appendDenialOrg(s.db, s.id, s.header.OrgID); aerr != nil {
 			return ErrAudit
 		}
 		s.logf("vault_unlock result=denied")
@@ -1082,6 +1125,7 @@ func (s *Session) reloadLocked() error {
 	s.reconcileOAuthCacheLocked()
 	s.agents = doc.Agents
 	s.grants = doc.Grants
+	s.org = cloneOrgCustody(doc.OrgCustody)
 	s.browserTemplates = doc.BrowserTemplates
 	s.reconcileActiveDBLocked()
 	s.audit = events
@@ -1193,10 +1237,13 @@ func (s *Session) duringCallback(fn func()) {
 		fn()
 		return
 	}
+	savedActor := s.currentActor
+	s.currentActor = nil
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		s.locked.Store(true)
+		s.currentActor = savedActor
 	}()
 	fn()
 }
@@ -1263,7 +1310,12 @@ func (s *Session) failConflict(action string, err error) error {
 }
 
 func (s *Session) persistEvent(action, credID, credType, result string) error {
-	ev, err := nextEvent(s.audit, action, s.id, credID, credType, result)
+	ev, err := s.nextAuditRow(s.audit, auditEvent{
+		Action:   action,
+		CredID:   credID,
+		CredType: credType,
+		Result:   result,
+	})
 	if err != nil {
 		return err
 	}
@@ -1321,10 +1373,18 @@ func (s *Session) commitTemplates(ev auditEvent, templates []BrowserLoginTemplat
 }
 
 func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
-	return s.commitBatchWrapTemplates(events, creds, agents, grants, s.browserTemplates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+	return s.commitBatchOrgInner(events, creds, agents, grants, s.org, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+}
+
+func (s *Session) commitBatchOrgInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, orgNext *orgCustodyState, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
+	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, orgNext, s.browserTemplates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
 }
 
 func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, templates []BrowserLoginTemplate, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
+	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, s.org, templates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+}
+
+func (s *Session) commitBatchOrgTemplatesInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, orgNext *orgCustodyState, templates []BrowserLoginTemplate, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
 	if s == nil || s.db == nil || len(s.dek) != keyLen {
 		return ErrUnauthenticated
 	}
@@ -1378,10 +1438,20 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 		return err
 	}
 	tip := events[len(events)-1]
+	targetVer := formatVersion
+	targetOrgID := ""
+	targetWitnessVer := witnessFormatVersion
+	witnessReq := s.witnessRequired
+	if orgNext != nil {
+		targetVer = formatVersionOrg
+		targetOrgID = orgNext.OrgID
+		targetWitnessVer = witnessFormatVersionOrg
+		witnessReq = true
+	}
 	plain, err := json.Marshal(document{
-		Credentials: creds, Agents: agents, Grants: grants, BrowserTemplates: templates,
-		Detection: det, HealthPolicy: pol,
-		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase, WitnessRequired: s.witnessRequired,
+		Credentials: creds, Agents: agents, Grants: grants, BrowserTemplates: templates, Detection: det, HealthPolicy: pol,
+		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase, WitnessRequired: witnessReq,
+		OrgCustody: orgNext,
 	})
 	if err != nil {
 		return ErrIO
@@ -1391,7 +1461,7 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 	if rot != nil {
 		dekSeal = rot.newDEK
 	}
-	nonce, ct, err := seal(dekSeal, plain, dataAAD(s.id, tip.Hash, tip.Seq))
+	nonce, ct, err := seal(dekSeal, plain, dataAADFor(targetVer, s.id, targetOrgID, tip.Hash, tip.Seq))
 	if err != nil {
 		return err
 	}
@@ -1401,8 +1471,9 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 	}
 	h.DEKReloadPubKey = nil
 	h.DEKHandoffNonce, h.DEKHandoff = nil, nil
-	h.Version = formatVersion
+	h.Version = targetVer
 	h.ID = s.id
+	h.OrgID = targetOrgID
 	h.Root = rootPassphrase
 	h.DataNonce = nonce
 	h.Data = ct
@@ -1430,8 +1501,9 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 		}
 		if fresh {
 			prepared := witnessState{
-				Version:   witnessFormatVersion,
+				Version:   targetWitnessVer,
 				VaultID:   s.id,
+				OrgID:     targetOrgID,
 				Committed: witnessHead{},
 				Pending: &witnessPending{
 					Prev: witnessHead{},
@@ -1471,8 +1543,9 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 			}
 			prevWitness = w
 			prepared := witnessState{
-				Version:   witnessFormatVersion,
+				Version:   targetWitnessVer,
 				VaultID:   s.id,
+				OrgID:     targetOrgID,
 				Committed: w.Committed,
 				Pending: &witnessPending{
 					Prev: w.Committed,
@@ -1496,26 +1569,19 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 					_ = writeWitnessAtomic(s.witness, prevWitness, "recover")
 				case cur.AuditSeq == tip.Seq && cur.AuditHead == tip.Hash:
 					_ = writeWitnessAtomic(s.witness, witnessState{
-						Version:   witnessFormatVersion,
+						Version:   targetWitnessVer,
 						VaultID:   s.id,
+						OrgID:     targetOrgID,
 						Committed: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
 					}, "finalize")
 				}
 			}
 		}
 		if errors.Is(err, ErrCorrupt) {
-			// The vault row no longer matches what this session can account
-			// for. The cache must not approve, restore, or sign from its old
-			// view. A commit that merely lost the compare-and-swap to another
-			// writer is ErrStale instead: nothing of this call was written,
-			// and the next entry point adopts that writer's commit.
 			s.defunct = true
 		}
 		if errors.Is(err, ErrIO) {
 			s.logf("vault_write result=error")
-			// SQLite refuses to write a file that is no longer at its path.
-			// Reads of the old file still succeed, so this is where a
-			// rename over the vault first shows.
 			if s.fileReplaced() {
 				s.defunct = true
 				return ErrCorrupt
@@ -1529,8 +1595,9 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 			return ErrWitness
 		}
 		finalized := witnessState{
-			Version:   witnessFormatVersion,
+			Version:   targetWitnessVer,
 			VaultID:   s.id,
+			OrgID:     targetOrgID,
 			Committed: witnessHead{Seq: tip.Seq, Hash: tip.Hash},
 		}
 		if err := writeWitnessAtomic(s.witness, finalized, "finalize"); err != nil {
@@ -1544,6 +1611,8 @@ func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credenti
 		}
 	}
 	s.header = h
+	s.witnessRequired = witnessReq
+	s.org = cloneOrgCustody(orgNext)
 	if rot != nil {
 		wipe(s.dek)
 		s.dek = append([]byte(nil), rot.newDEK...)
@@ -1634,10 +1703,26 @@ func dekAAD(vaultID string) []byte {
 	return []byte("tremelay/v1/dek\x00" + vaultID)
 }
 
+func dekAADFor(version int, vaultID, orgID string) []byte {
+	if version == formatVersionOrg {
+		return []byte("tremelay/v2/dek\x00" + vaultID + "\x00" + orgID)
+	}
+	return dekAAD(vaultID)
+}
+
 func dataAAD(vaultID, auditHead string, auditSeq uint64) []byte {
 	var seq [8]byte
 	binary.BigEndian.PutUint64(seq[:], auditSeq)
 	return append([]byte("tremelay/v1/data\x00"+vaultID+"\x00"+auditHead+"\x00"), seq[:]...)
+}
+
+func dataAADFor(version int, vaultID, orgID, auditHead string, auditSeq uint64) []byte {
+	if version == formatVersionOrg {
+		var seq [8]byte
+		binary.BigEndian.PutUint64(seq[:], auditSeq)
+		return append([]byte("tremelay/v2/data\x00"+vaultID+"\x00"+orgID+"\x00"+auditHead+"\x00"), seq[:]...)
+	}
+	return dataAAD(vaultID, auditHead, auditSeq)
 }
 
 // seal encrypts with AES-256-GCM.
@@ -1814,7 +1899,19 @@ func validateStored(creds []credential) error {
 }
 
 func validateHeader(h fileHeader) error {
-	if h.Version != formatVersion || h.Root != rootPassphrase || safeID(h.ID) == "" {
+	if h.Root != rootPassphrase || safeID(h.ID) == "" {
+		return ErrCorrupt
+	}
+	switch h.Version {
+	case formatVersion:
+		if h.OrgID != "" {
+			return ErrCorrupt
+		}
+	case formatVersionOrg:
+		if !canonicalID(h.OrgID) {
+			return ErrCorrupt
+		}
+	default:
 		return ErrCorrupt
 	}
 	if h.KDF.Algorithm != algoArgon2id {

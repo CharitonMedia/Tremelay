@@ -427,13 +427,17 @@ func (s *Session) screenOAuthCred(partial auditEvent) (auditEvent, error) {
 }
 
 func decideOAuthBroker(grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, origin, method, path string, now time.Time) (result, grantID string) {
+	return decideOAuthBrokerOrg(nil, grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
+}
+
+func decideOAuthBrokerOrg(org *orgCustodyState, grants []grantRecord, agentOK bool, agentID, credID, credType string, credOK bool, origin, method, path string, now time.Time) (result, grantID string) {
 	if !agentOK {
 		return resultDeniedAgent, ""
 	}
 	if !credOK || credType != CredTypeOAuth {
 		return resultDeniedCredential, ""
 	}
-	var active, revoked, expired string
+	var active, revoked, deniedAuth, expired string
 	bestScore, bestID, bestClass := -1, "", ""
 	mine := 0
 	for i := range grants {
@@ -477,6 +481,8 @@ func decideOAuthBroker(grants []grantRecord, agentOK bool, agentID, credID, cred
 		switch {
 		case g.RevokedAt != nil:
 			revoked = preferID(revoked, g.ID)
+		case org != nil && !grantAuthorityActive(org, g, now):
+			deniedAuth = preferID(deniedAuth, g.ID)
 		case !now.Before(g.ExpiresAt):
 			expired = preferID(expired, g.ID)
 		default:
@@ -488,6 +494,8 @@ func decideOAuthBroker(grants []grantRecord, agentOK bool, agentID, credID, cred
 		return resultAllowed, active
 	case revoked != "":
 		return resultDeniedRevoked, revoked
+	case deniedAuth != "":
+		return resultDeniedAuthority, deniedAuth
 	case expired != "":
 		return resultDeniedExpired, expired
 	case bestID != "":
@@ -505,7 +513,7 @@ func (s *Session) judgeOAuthBroker(agentID, credentialID, origin, method, path s
 	}
 	agentOK := s.agentExists(agentID)
 	credID, credType, credOK := s.lookupCred(credentialID)
-	result, grantID := decideOAuthBroker(s.grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
+	result, grantID := decideOAuthBrokerOrg(s.org, s.grants, agentOK, agentID, credID, credType, credOK, origin, method, path, now)
 	partial := auditEvent{Result: result, Operation: OpOAuthBroker, GrantID: grantID}
 	if agentOK {
 		partial.AgentID = agentID
@@ -901,10 +909,17 @@ func (s *Session) recheckOAuthGrant(agentID string, partial auditEvent, call bro
 			return err
 		}
 		if ok {
-			if now, err := s.evaluationTime(); err == nil && !now.Before(g.ExpiresAt) {
-				partial.Result = resultDeniedExpired
-				_, err := s.failExchange(partial, call.method, ErrDeniedExpired)
-				return err
+			if now, err := s.evaluationTime(); err == nil {
+				if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+					partial.Result = resultDeniedAuthority
+					_, err := s.failExchange(partial, call.method, ErrDeniedAuthority)
+					return err
+				}
+				if !now.Before(g.ExpiresAt) {
+					partial.Result = resultDeniedExpired
+					_, err := s.failExchange(partial, call.method, ErrDeniedExpired)
+					return err
+				}
 			}
 		}
 		_, err := s.failExchange(auditEvent{Result: resultDenied}, call.method, ErrDenied)
@@ -919,6 +934,8 @@ func (s *Session) failOAuthBrokerErr(partial auditEvent, method string, cause er
 		partial.Result = resultDeniedCredential
 	case errors.Is(cause, ErrDeniedRevoked):
 		partial.Result = resultDeniedRevoked
+	case errors.Is(cause, ErrDeniedAuthority):
+		partial.Result = resultDeniedAuthority
 	case errors.Is(cause, ErrDeniedExpired):
 		partial.Result = resultDeniedExpired
 	case errors.Is(cause, ErrDeniedAgent):

@@ -255,6 +255,8 @@ func (s *Session) releaseAttestationWithCheck(partial auditEvent, priv ed25519.P
 			code = resultDeniedAgent
 		case errors.Is(err, ErrDeniedRevoked):
 			code = resultDeniedRevoked
+		case errors.Is(err, ErrDeniedAuthority):
+			code = resultDeniedAuthority
 		case errors.Is(err, ErrDeniedExpired):
 			code = resultDeniedExpired
 		case errors.Is(err, ErrDeniedKey):
@@ -305,6 +307,9 @@ func (s *Session) attestStillBound(partial auditEvent, priv ed25519.PrivateKey, 
 	now, err := s.evaluationTime()
 	if err != nil || !now.Before(g.ExpiresAt) {
 		return ErrDeniedExpired
+	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		return ErrDeniedAuthority
 	}
 	c, ok := s.credByID(partial.CredID)
 	if !ok || c.Type != CredTypeEd25519 || c.Lifecycle.State != StateActive {

@@ -275,3 +275,24 @@ guaranteed browser teardown, orphan crash-recovery cleanup, and version-2
 `browser_login` audit + ADR 0034 witness finalization. Issue `#58` remains open
 for future constrained post-login operations. See
 [docs/browser-form-login.md](docs/browser-form-login.md).
+
+## Multi-user organizations and local role-based custody
+
+[ADR 0041](docs/adr/0041-multi-user-organizations.md) adds opt-in Linux-only
+organizational multi-user custody built on one isolated broker process, one
+dedicated non-admin broker OS account, one `format_version = 2` encrypted
+vault (`dekAADv2`/`dataAADv2` binding `vault_id` and `org_id`), and one
+mandatory `version = 2` rollback witness per organization. Existing single-user
+`format_version = 1` vaults, desktop mode, and ADR 0033 `isolated.json` v1
+deployments remain unchanged; single-user vaults become organizational only via
+explicit owner-authenticated `tremelay org migrate`. Enrolled non-admin human
+OS users authenticate over per-human `2750` setgid Unix sockets using mutual
+kernel `SO_PEERCRED` verification (`TREMELAY-HUMAN/1`, zero caller-supplied
+identity parameters), and every request re-verifies live membership, roles
+(`owner`, `credential_manager`, `grant_manager` with owner-bounded delegations,
+and read-only `auditor`), and grant provenance (`grant.authority`) under
+`Session.mu -> witnessLock -> vaultWriteMu -> SQLite BEGIN IMMEDIATE`.
+Audit version 7 attributes human and agent principals, organization ID, and
+delegation provenance atomically while keeping audit versions 1–6 frozen and
+retired ADR 0015 (M9a) state rejected. Non-Linux platforms fail closed with no
+silent fallback. See [docs/multi-user-organizations.md](docs/multi-user-organizations.md).
