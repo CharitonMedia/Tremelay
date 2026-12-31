@@ -630,6 +630,51 @@ func TestBrowserLoginBlocksThirdPartyEgressPopupsDownloadsAndServiceWorkers(t *t
 	}
 }
 
+func TestBrowserLoginBodyless204(t *testing.T) {
+	bin := findPatchedChromium(t)
+	const host = "login.trusted.example"
+	pki := buildTestPKI(t, host)
+	for _, tc := range []struct {
+		name   string
+		status []int
+		marker string
+		want   string
+	}{
+		{"enrolled_204", []int{204}, "", vault.BrowserOutcomeSubmitted},
+		{"unapproved_204", []int{200}, "", vault.BrowserOutcomeRejected},
+		{"requires_new_document_marker", []int{204}, "ok-banner", vault.BrowserOutcomeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/signin":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = io.WriteString(w, standardLoginHTML("/session", "POST", `<div id="ok-banner">Not a post-login document</div>`))
+				case "/session":
+					posts.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			runner, profRoot := newRealRunner(t, bin, pki.nssDBDir)
+			tpl := baseTemplate(host)
+			tpl.SuccessStatus = tc.status
+			tpl.SuccessElementID = tc.marker
+			res, err := runner.RunLogin(context.Background(), vault.BrowserRunRequest{
+				Template: tpl, ApprovedHost: host, ApprovedPort: "443",
+				PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t),
+				DialContext: dialServer(srv),
+			}, func() error { return nil })
+			if err != nil || res.StatusCode != http.StatusNoContent || res.Outcome != tc.want || posts.Load() != 1 {
+				t.Fatalf("unexpected 204 receipt: err=%v result=%+v posts=%d", err, res, posts.Load())
+			}
+			assertProfileRootEmpty(t, profRoot)
+		})
+	}
+}
+
 func TestBrowserLoginIndividualResponseSizeLimitAndTimeout(t *testing.T) {
 	bin := findPatchedChromium(t)
 	const host = "login.trusted.example"

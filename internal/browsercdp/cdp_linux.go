@@ -783,13 +783,18 @@ func (r *Runner) driveCDP(
 					}
 					if json.Unmarshal(ev.Params, &p) == nil {
 						stMu.Lock()
-						if submitNetworkID != "" && p.RequestID == submitNetworkID {
+						isSubmit := submitNetworkID != "" && p.RequestID == submitNetworkID
+						badNoContent := isSubmit && submitStatus == http.StatusNoContent && reqBytes[p.RequestID] != 0
+						if isSubmit && !badNoContent {
 							select {
 							case submitRespCh <- submitStatus:
 							default:
 							}
 						}
 						stMu.Unlock()
+						if badNoContent {
+							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
+						}
 					}
 				case "Network.loadingFailed":
 					var p struct {
@@ -800,10 +805,22 @@ func (r *Runner) driveCDP(
 					if json.Unmarshal(ev.Params, &p) == nil {
 						stMu.Lock()
 						isSubmit := submitNetworkID != "" && p.RequestID == submitNetworkID
+						// HTTP 204 is bodyless; Chromium aborts the document
+						// navigation rather than loading a replacement page.
+						// Only the already-authorized matching POST may use
+						// this exact terminal event, with no body data.
+						noContent := isSubmit && submitReleased && submitStatus == http.StatusNoContent &&
+							p.Type == "Document" && p.ErrorText == "net::ERR_ABORTED" && reqBytes[p.RequestID] == 0
+						if noContent {
+							select {
+							case submitRespCh <- submitStatus:
+							default:
+							}
+						}
 						stMu.Unlock()
 						if p.Type == "Document" && (strings.Contains(p.ErrorText, "ERR_CERT_") || strings.Contains(p.ErrorText, "ERR_SSL_")) {
 							triggerAbort("denied_destination", vault.ErrDeniedDestination)
-						} else if isSubmit {
+						} else if isSubmit && !noContent {
 							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
 						}
 					}
@@ -894,7 +911,8 @@ func (r *Runner) driveCDP(
 							// 2. Individual Content-Length cap (1 MiB, Correction #5).
 							for _, h := range p.ResponseHeaders {
 								if strings.EqualFold(h.Name, "Content-Length") {
-									if cl, err := strconv.ParseInt(strings.TrimSpace(h.Value), 10, 64); err == nil && cl > maxRespBytes {
+									if cl, err := strconv.ParseInt(strings.TrimSpace(h.Value), 10, 64); err == nil &&
+										(cl > maxRespBytes || (p.ResponseStatusCode == http.StatusNoContent && cl > 0)) {
 										failReq("BlockedByClient", "upstream_error", vault.ErrBrowserUpstream)
 										return
 									}
@@ -1273,8 +1291,9 @@ func (r *Runner) driveCDP(
 		return vault.BrowserRunResult{AuditCode: "upstream_error"}, vault.ErrBrowserUpstream
 	}
 
-	// Wait briefly for post-submit load event if success_element_id must be checked.
-	if tpl.SuccessElementID != "" {
+	// A 204 has no replacement document, so a required success marker
+	// cannot be satisfied by the original login page.
+	if tpl.SuccessElementID != "" && status != http.StatusNoContent {
 		select {
 		case <-submitLoadCh:
 		case <-abortCh:
@@ -1308,9 +1327,13 @@ func (r *Runner) driveCDP(
 		}
 	}
 	if outcome == vault.BrowserOutcomeSubmitted && tpl.SuccessElementID != "" {
-		okMarker, err := verifySuccessElement(subCtx, cdp, sid, curTopFrame, tpl.SuccessElementID)
-		if err != nil || !okMarker {
+		if status == http.StatusNoContent {
 			outcome = vault.BrowserOutcomeRejected
+		} else {
+			okMarker, err := verifySuccessElement(subCtx, cdp, sid, curTopFrame, tpl.SuccessElementID)
+			if err != nil || !okMarker {
+				outcome = vault.BrowserOutcomeRejected
+			}
 		}
 	}
 	if code, aerr := getAbort(); aerr != nil {
