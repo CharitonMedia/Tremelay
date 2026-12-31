@@ -225,6 +225,11 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 	}
 
 	defer func() {
+		// Close network custody before any monitor/pipe teardown; detach
+		// must never resume a paused Chromium request onto a live tunnel.
+		if proxy != nil {
+			proxy.close()
+		}
 		// Guaranteed teardown on both success and every failure path (BR-08, Correction #4).
 		if pipeClient != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), DefaultCloseGrace)
@@ -257,9 +262,6 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 			case <-time.After(2 * time.Second):
 				cleanupOK = false
 			}
-		}
-		if proxy != nil {
-			proxy.close()
 		}
 		if r.TestBeforeCleanupHook != nil {
 			r.TestBeforeCleanupHook(profileDir)
@@ -376,9 +378,10 @@ func (r *Runner) runBrowser(ctx context.Context, req vault.BrowserRunRequest, re
 		r.diagf("launchIsolatedNetns err=%v stderr=%q", err, diagStderr.String())
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUnsupported
 	}
-	pipeClient = newCDPPipeClient(fromChildR, toChildW)
+	pipeClient = newCDPPipeClient(fromChildR, toChildW, proxy.close)
 	// Cancel pipe and kill browser immediately if ctx expires or vault locks.
 	stopKill := context.AfterFunc(ctx, func() {
+		proxy.close()
 		pipeClient.close()
 		killTree()
 	})
@@ -687,7 +690,9 @@ func (r *Runner) driveCDP(
 
 	// Background event handler processes CDP events asynchronously so Fetch
 	// pauses never deadlock synchronous CDP RPC calls.
-	evCtx, evCancel := context.WithCancel(ctx)
+	// The event monitor must outlive invocation cancellation until network
+	// custody has been closed by the invocation teardown.
+	evCtx, evCancel := context.WithCancel(context.Background())
 	defer evCancel()
 	var evWG sync.WaitGroup
 	evWG.Add(1)
@@ -1262,6 +1267,7 @@ func (r *Runner) driveCDP(
 		}
 	}()
 	defer func() {
+		proxy.close()
 		evCancel()
 		evWG.Wait()
 	}()
@@ -1993,28 +1999,36 @@ type cdpPipeClient struct {
 	w      *os.File
 	events chan cdpEvent
 
-	wMu      sync.Mutex
-	mu       sync.Mutex
-	nextID   atomic.Int64
-	pending  map[int64]chan cdpReply
-	closed   bool
-	overflow atomic.Bool // terminal: security-relevant event delivery was incomplete
-	done     chan struct{}
+	wMu         sync.Mutex
+	mu          sync.Mutex
+	nextID      atomic.Int64
+	pending     map[int64]chan cdpReply
+	closed      bool
+	overflow    atomic.Bool // terminal: security-relevant event delivery was incomplete
+	done        chan struct{}
+	beforeClose func() // closes independent egress before CDP transport custody is lost
 }
 
-func newCDPPipeClient(r, w *os.File) *cdpPipeClient {
+func newCDPPipeClient(r, w *os.File, beforeClose func()) *cdpPipeClient {
+	if beforeClose != nil {
+		beforeClose = sync.OnceFunc(beforeClose)
+	}
 	c := &cdpPipeClient{
-		r:       r,
-		w:       w,
-		events:  make(chan cdpEvent, 256),
-		pending: map[int64]chan cdpReply{},
-		done:    make(chan struct{}),
+		r:           r,
+		w:           w,
+		events:      make(chan cdpEvent, 256),
+		pending:     map[int64]chan cdpReply{},
+		done:        make(chan struct{}),
+		beforeClose: beforeClose,
 	}
 	go c.readLoop()
 	return c
 }
 
 func (c *cdpPipeClient) close() {
+	if c.beforeClose != nil {
+		c.beforeClose()
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

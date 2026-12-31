@@ -54,10 +54,11 @@ type egressProxy struct {
 	workflowSealed atomic.Bool
 	sealMu         sync.Mutex
 
-	mu     sync.Mutex
-	closed bool
-	conns  map[net.Conn]struct{}
-	wg     sync.WaitGroup
+	mu        sync.Mutex
+	closeOnce sync.Once
+	closed    bool
+	conns     map[net.Conn]struct{}
+	wg        sync.WaitGroup
 }
 
 func startEgressProxy(sockPath, approvedHost, approvedPort string, pinnedIP net.IP, maxTunnels int, maxTotalBytes int64, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) (*egressProxy, error) {
@@ -117,19 +118,17 @@ func startEgressProxyMode(sockPath, approvedHost, approvedPort string, pinnedIP 
 }
 
 func (p *egressProxy) close() {
-	p.mu.Lock()
-	if p.closed {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		_ = p.ln.Close()
+		for c := range p.conns {
+			_ = c.Close()
+		}
 		p.mu.Unlock()
-		return
-	}
-	p.closed = true
-	_ = p.ln.Close()
-	for c := range p.conns {
-		_ = c.Close()
-	}
-	p.mu.Unlock()
-	p.wg.Wait()
-	_ = os.Remove(p.sockPath)
+		p.wg.Wait()
+		_ = os.Remove(p.sockPath)
+	})
 }
 
 func (p *egressProxy) track(c net.Conn) bool {

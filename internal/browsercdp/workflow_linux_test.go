@@ -213,6 +213,7 @@ func TestWorkflowProjectionAndNavigationRealChromium(t *testing.T) {
 		{"login_204_without_marker", 204, 200, "", good, true, 1},
 		{"login_204_with_required_marker", 204, 200, "ok-banner", good, false, 0},
 		{"login_failed", 401, 200, "ok-banner", good, false, 0},
+		{"login_failed_late_browser_icon", 401, 200, "ok-banner", good, false, 0},
 		{"read_204_no_document", 200, 204, "ok-banner", "", false, 1},
 		{"read_redirect", 200, 302, "ok-banner", "", false, 1},
 		{"missing_field", 200, 200, "ok-banner", `<div id="state">ready</div>`, false, 1},
@@ -243,7 +244,11 @@ func TestWorkflowProjectionAndNavigationRealChromium(t *testing.T) {
 					http.SetCookie(w, &http.Cookie{Name: "sid", Value: "fixture", Secure: true, HttpOnly: true, Path: "/"})
 					w.WriteHeader(tc.loginStatus)
 					if tc.loginStatus != 204 {
-						_, _ = io.WriteString(w, `<html><div id="ok-banner">Welcome</div></html>`)
+						if tc.name == "login_failed_late_browser_icon" {
+							_, _ = io.WriteString(w, `<html><div id="ok-banner">Welcome</div><script>setTimeout(()=>{let l=document.createElement("link");l.rel="icon";l.href="/forbidden";document.head.append(l);},0)</script></html>`)
+						} else {
+							_, _ = io.WriteString(w, `<html><div id="ok-banner">Welcome</div></html>`)
+						}
 					}
 				case "/result":
 					reads.Add(1)
@@ -256,6 +261,7 @@ func TestWorkflowProjectionAndNavigationRealChromium(t *testing.T) {
 					}
 				default:
 					forbidden.Add(1)
+					t.Errorf("unexpected synthetic route %s %s", r.Method, r.URL.EscapedPath())
 					http.NotFound(w, r)
 				}
 			}))
