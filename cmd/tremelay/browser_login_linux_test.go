@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -392,17 +393,58 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 	}
 
 	// Verify agent-a can discover the browser_form_login capability via isolated MCP over SO_PEERCRED.
-	mcpIn := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`,
-	}, "\n") + "\n"
-	mcpOut, mcpErr, err := runAs(agentAUID, agentAGID, []string{
+	// Use interactive pipes so stdin EOF does not cancel the session before tools/call responds.
+	mcpCmd := exec.CommandContext(ctx, binPath, "mcp", "--daemon", "--token-file", tokAPath)
+	mcpCmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"LC_ALL=C.UTF-8",
 		"TREMELAY_DAEMON_SOCKET=" + filepath.Join(agADir, "daemon.sock"),
 		"TREMELAY_BROKER_UID=" + strconv.Itoa(brokerUID),
-	}, mcpIn, "mcp", "--daemon", "--token-file", tokAPath)
-	if err != nil || !strings.Contains(mcpOut, vault.OpBrowserFormLogin) || !strings.Contains(mcpOut, tplMeta.ID) {
-		t.Fatalf("agent-a isolated MCP discovery failed: err=%v out=%q stderr=%q", err, mcpOut, mcpErr)
+	}
+	mcpCmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: uint32(agentAUID), Gid: uint32(agentAGID)},
+	}
+	var mcpErrBuf bytes.Buffer
+	mcpCmd.Stderr = &mcpErrBuf
+	mcpInPipe, err := mcpCmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpOutPipe, err := mcpCmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mcpCmd.Start(); err != nil {
+		t.Fatalf("start agent-a mcp: %v", err)
+	}
+	mcpScan := bufio.NewScanner(mcpOutPipe)
+	mcpScan.Buffer(make([]byte, 0, 64*1024), 256*1024)
+	if _, err := fmt.Fprintln(mcpInPipe, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`); err != nil {
+		t.Fatalf("write mcp initialize: %v", err)
+	}
+	if !mcpScan.Scan() {
+		_ = mcpInPipe.Close()
+		_ = mcpCmd.Wait()
+		t.Fatalf("no initialize response: err=%v stderr=%q", mcpScan.Err(), mcpErrBuf.String())
+	}
+	initResp := mcpScan.Text()
+	if _, err := fmt.Fprintln(mcpInPipe, `{"jsonrpc":"2.0","method":"notifications/initialized"}`); err != nil {
+		t.Fatalf("write mcp initialized: %v", err)
+	}
+	if _, err := fmt.Fprintln(mcpInPipe, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`); err != nil {
+		t.Fatalf("write mcp list_capabilities: %v", err)
+	}
+	if !mcpScan.Scan() {
+		_ = mcpInPipe.Close()
+		_ = mcpCmd.Wait()
+		t.Fatalf("no list_capabilities response: init=%q err=%v stderr=%q", initResp, mcpScan.Err(), mcpErrBuf.String())
+	}
+	mcpOut := initResp + "\n" + mcpScan.Text()
+	_ = mcpInPipe.Close()
+	_ = mcpCmd.Wait()
+	mcpErr := mcpErrBuf.String()
+	if !strings.Contains(mcpOut, vault.OpBrowserFormLogin) || !strings.Contains(mcpOut, tplMeta.ID) {
+		t.Fatalf("agent-a isolated MCP discovery failed: out=%q stderr=%q", mcpOut, mcpErr)
 	}
 	if strings.Contains(mcpOut, "sent_iso_pw_") || strings.Contains(mcpErr, "sent_iso_pw_") {
 		t.Fatalf("secret leaked in MCP discovery output!")
