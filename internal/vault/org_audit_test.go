@@ -143,3 +143,63 @@ func TestOrgAuditVerifyAndArchive(t *testing.T) {
 		t.Fatalf("VerifyAuditWithWitness with archive: %v", err)
 	}
 }
+
+func TestOrgRejectActionAuditsWireValidationFailures(t *testing.T) {
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+	cmRec, err := owner.EnrollMember(OrgMemberSpec{Label: "bob-cm", OSUID: 3002, OSGID: 3002, Roles: []string{RoleCredentialManager}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	audRec, err := owner.EnrollMember(OrgMemberSpec{Label: "dave-aud", OSUID: 3004, OSGID: 3004, Roles: []string{RoleAuditor}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := env.human(cmRec.OSUID)
+	aud := env.human(audRec.OSUID)
+
+	// 1. Authorized owner sending malformed credential_get -> ErrInvalid + v7 denied row attributed to owner.
+	if err := owner.RejectAction("credential_get", ErrInvalid); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("owner RejectAction(credential_get) = %v, want ErrInvalid", err)
+	}
+	// 2. Unauthorized credential_manager sending malformed credential_get -> ErrDeniedRole + denied_role row (NOT masked as ErrInvalid).
+	if err := cm.RejectAction("credential_get", ErrInvalid); !errors.Is(err, ErrDeniedRole) {
+		t.Fatalf("cm RejectAction(credential_get) = %v, want ErrDeniedRole", err)
+	}
+	// 3. Authorized credential_manager sending malformed credential_put -> ErrInvalid + denied row attributed to cm.
+	if err := cm.RejectAction("credential_put", ErrInvalid); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("cm RejectAction(credential_put) = %v, want ErrInvalid", err)
+	}
+	// 4. Removed member sending malformed credential_replace -> ErrDeniedMember + denied_member row.
+	if err := owner.RemoveMember(cmRec.HumanID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.RejectAction("credential_replace", ErrInvalid); !errors.Is(err, ErrDeniedMember) {
+		t.Fatalf("removed cm RejectAction(credential_replace) = %v, want ErrDeniedMember", err)
+	}
+
+	rows, err := aud.AuditHistory(AuditFilter{Limit: 50})
+	if err != nil {
+		t.Fatalf("aud AuditHistory: %v", err)
+	}
+	var sawOwnerGetDenied, sawCMGetRoleDenied, sawCMPutDenied, sawRemovedReplaceDenied bool
+	for _, r := range rows {
+		switch {
+		case r.Action == actionGet && r.ActorID == env.owner.HumanID && r.ActorRole == RoleOwner && r.Result == resultDenied && r.TargetID == "":
+			sawOwnerGetDenied = true
+		case r.Action == actionGet && r.ActorID == cmRec.HumanID && r.ActorRole == RoleCredentialManager && r.Result == resultDeniedRole:
+			sawCMGetRoleDenied = true
+		case r.Action == actionPut && r.ActorID == cmRec.HumanID && r.ActorRole == RoleCredentialManager && r.Result == resultDenied:
+			sawCMPutDenied = true
+		case r.Action == actionReplace && r.ActorID == cmRec.HumanID && r.Result == resultDeniedMember:
+			sawRemovedReplaceDenied = true
+		}
+	}
+	if !sawOwnerGetDenied || !sawCMGetRoleDenied || !sawCMPutDenied || !sawRemovedReplaceDenied {
+		t.Fatalf("missing wire-rejection audit rows: ownerGet=%v cmGetRole=%v cmPut=%v removedReplace=%v",
+			sawOwnerGetDenied, sawCMGetRoleDenied, sawCMPutDenied, sawRemovedReplaceDenied)
+	}
+	if v, err := aud.VerifyAuditInSession(); err != nil || !v.Verified {
+		t.Fatalf("VerifyAuditInSession: %+v, %v", v, err)
+	}
+}

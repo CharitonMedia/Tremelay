@@ -310,3 +310,38 @@ func TestOrgMalformedAndAmbiguousMembershipFailsClosed(t *testing.T) {
 		})
 	})
 }
+
+func TestOrgVerifyAgentOSBinding(t *testing.T) {
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+
+	bound, err := owner.CreateAgent("bound-agent", 2010, 2010)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Wipe(bound.Token)
+	unbound, err := owner.CreateAgent("unbound-agent", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Wipe(unbound.Token)
+
+	if ok, err := env.s.VerifyOrgAgentBinding(bound.ID, 2010, 2010); err != nil || !ok {
+		t.Fatalf("matching binding = %v, %v; want true, nil", ok, err)
+	}
+	if ok, err := env.s.VerifyOrgAgentBinding(bound.ID, 2011, 2010); err != nil || ok {
+		t.Fatalf("mismatched UID binding = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := env.s.VerifyOrgAgentBinding(bound.ID, 2010, 2011); err != nil || ok {
+		t.Fatalf("mismatched GID binding = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := env.s.VerifyOrgAgentBinding(unbound.ID, 2011, 2011); err != nil || !ok {
+		t.Fatalf("unbound agent = %v, %v; want true, nil", ok, err)
+	}
+	if ok, err := env.s.VerifyOrgAgentBinding(randHex(t, 16), 2010, 2010); err != nil || ok {
+		t.Fatalf("unknown agent = %v, %v; want false, nil", ok, err)
+	}
+	if _, err := env.s.VerifyOrgAgentBinding(bound.ID, 0, 2010); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("root UID = %v, want ErrInvalid", err)
+	}
+}

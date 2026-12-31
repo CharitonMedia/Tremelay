@@ -529,6 +529,18 @@ func (b *orgBrokerServer) installSession(s *vault.Session) bool {
 	return true
 }
 
+func validateOrgAgentBindings(s *vault.Session, agents []isolatedOrgAgentBinding) error {
+	for _, a := range agents {
+		if a.AgentID != "" {
+			ok, err := s.VerifyOrgAgentBinding(a.AgentID, a.UID, a.GID)
+			if err != nil || !ok {
+				return errIsolatedAgentUnknown
+			}
+		}
+	}
+	return nil
+}
+
 func serveIsolatedOrgDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand string, rawCfg []byte, startLocked bool, brokerUID, brokerGID uint32, brokerGroups []uint32, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
@@ -575,14 +587,9 @@ func serveIsolatedOrgDaemon(ctx context.Context, vaultPath, witnessPath string, 
 			initialSession.Lock()
 			return fail(errIsolatedConfig.Error())
 		}
-		for _, a := range cfg.Agents {
-			if a.AgentID != "" {
-				has, err := initialSession.HasAgent(a.AgentID)
-				if err != nil || !has {
-					initialSession.Lock()
-					return fail(errIsolatedAgentUnknown.Error())
-				}
-			}
+		if err := validateOrgAgentBindings(initialSession, cfg.Agents); err != nil {
+			initialSession.Lock()
+			return fail(err.Error())
 		}
 	}
 
@@ -753,6 +760,10 @@ func (b *orgBrokerServer) handleIsolatedOrgAgent(conn net.Conn, binding isolated
 		}
 		expectedAgentID = resolved
 	}
+	if ok, err := s.VerifyOrgAgentBinding(expectedAgentID, binding.UID, binding.GID); err != nil || !ok {
+		_, _ = io.WriteString(conn, daemonErr)
+		return
+	}
 	b.d.handleIsolatedAgent(conn, isolatedAgentBinding{
 		AgentID: expectedAgentID,
 		UID:     binding.UID,
@@ -804,32 +815,39 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 
 	var data any
 	var shouldLock bool
+	var dispatched bool
 	switch req.Action {
 	case "org_lock":
+		dispatched = true
 		err = human.AuthorizeLock()
 		if err == nil {
 			shouldLock = true
 			data = map[string]string{"status": "locking"}
 		}
 	case "org_status":
+		dispatched = true
 		data, err = human.Status()
 	case "org_member_enroll":
 		var p wireEnrollMemberParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			data, err = human.EnrollMember(vault.OrgMemberSpec{
 				Label: p.Label, OSUID: p.OSUID, OSGID: p.OSGID, Roles: p.Roles,
 			})
 		}
 	case "org_member_list":
+		dispatched = true
 		data, err = human.ListMembers()
 	case "org_member_role_set":
 		var p wireSetMemberRolesParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			data, err = human.SetMemberRoles(p.MemberID, p.Roles, p.OwnerGrantsPolicy)
 		}
 	case "org_member_remove":
 		var p wireRemoveMemberParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			err = human.RemoveMember(p.MemberID, p.OwnerGrantsPolicy)
 		}
 	case "org_delegation_create":
@@ -839,6 +857,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			if perr != nil {
 				err = vault.ErrInvalid
 			} else {
+				dispatched = true
 				data, err = human.CreateDelegation(vault.OrgDelegationSpec{
 					MemberID:          p.MemberID,
 					CredentialIDs:     p.CredentialIDs,
@@ -856,11 +875,13 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			err = decodeStrictJSON(req.Params, &p)
 		}
 		if err == nil {
+			dispatched = true
 			data, err = human.ListDelegations(p.MemberID)
 		}
 	case "org_delegation_revoke":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			err = human.RevokeDelegation(p.ID)
 		}
 	case "credential_put":
@@ -877,6 +898,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 				if e1 != nil || e2 != nil || e3 != nil {
 					err = vault.ErrInvalid
 				} else {
+					dispatched = true
 					data, err = human.PutCredential(p.Label, p.Type, sec, vault.PutOptions{
 						ExpiresAt:     exp,
 						ReviewDueAt:   rev,
@@ -888,10 +910,12 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			}
 		}
 	case "credential_list":
+		dispatched = true
 		data, err = human.ListCredentials()
 	case "credential_get":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			var cred vault.Credential
 			cred, err = human.GetCredential(p.ID)
 			if err == nil {
@@ -916,6 +940,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 				if lerr != nil {
 					err = lerr
 				} else {
+					dispatched = true
 					data, err = human.ReplaceCredential(p.ID, sec, opt)
 				}
 			}
@@ -927,15 +952,18 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			if lerr != nil {
 				err = lerr
 			} else {
+				dispatched = true
 				data, err = human.SetCredentialLifecycle(p.ID, opt)
 			}
 		}
 	case "health_get":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			data, err = human.Health(p.ID)
 		}
 	case "health_list":
+		dispatched = true
 		var hs []vault.Health
 		var pol vault.HealthPolicy
 		hs, pol, err = human.ListHealth()
@@ -948,11 +976,13 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			err = decodeStrictJSON(req.Params, &p)
 		}
 		if err == nil {
+			dispatched = true
 			err = human.RefreshHealth(p.ID)
 		}
 	case "health_policy":
 		var p wireHealthPolicyParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			err = human.SetHealthPolicy(vault.HealthPolicy{
 				MinPasswordLength: p.MinPasswordLength,
 				PatternRun:        p.PatternRunLimit,
@@ -964,6 +994,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 	case "agent_create":
 		var p wireCreateAgentParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			var ag vault.Agent
 			ag, err = human.CreateAgent(p.Label, p.OSUID, p.OSGID)
 			if err == nil {
@@ -975,10 +1006,12 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			}
 		}
 	case "org_agent_list":
+		dispatched = true
 		data, err = human.ListAgents()
 	case "agent_token_issue":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			var ag vault.Agent
 			ag, err = human.IssueAgentToken(p.ID)
 			if err == nil {
@@ -989,6 +1022,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 	case "agent_token_rotate":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			var ag vault.Agent
 			ag, err = human.RotateAgentToken(p.ID)
 			if err == nil {
@@ -999,6 +1033,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 	case "agent_token_revoke":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			err = human.RevokeAgentToken(p.ID)
 		}
 	case "grant_create":
@@ -1013,6 +1048,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 					hostKey, err = hex.DecodeString(p.SSHHostKeyHex)
 				}
 				if err == nil {
+					dispatched = true
 					data, err = human.IssueGrant(vault.GrantSpec{
 						AgentID:         p.AgentID,
 						CredentialID:    p.CredentialID,
@@ -1035,11 +1071,13 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 			err = decodeStrictJSON(req.Params, &p)
 		}
 		if err == nil {
+			dispatched = true
 			data, err = human.ListGrants(p.AgentID)
 		}
 	case "grant_revoke":
 		var p wireIDParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			err = human.RevokeGrant(p.ID)
 		}
 	case "org_audit_list":
@@ -1056,6 +1094,7 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 				until, err = time.Parse(time.RFC3339, p.Until)
 			}
 			if err == nil {
+				dispatched = true
 				data, err = human.AuditHistory(vault.AuditFilter{
 					ActorID:      p.ActorID,
 					CredentialID: p.CredentialID,
@@ -1072,18 +1111,22 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 	case "org_audit_get":
 		var p wireAuditGetParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			data, err = human.AuditBySeq(p.Seq, p.Hash)
 		}
 	case "org_audit_verify":
+		dispatched = true
 		data, err = human.VerifyAuditInSession()
 	case "audit_archive":
 		var p wireArchiveParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			data, err = human.ArchiveAudit(p.OutPath, p.Keep)
 		}
 	case "org_backup":
 		var p wireBackupParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
 			var cp vault.Checkpoint
 			cp, err = human.Backup(p.OutputPath)
 			if err == nil {
@@ -1100,8 +1143,11 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 	}
 
 	if err != nil {
+		if !dispatched {
+			err = human.RejectAction(req.Action, err)
+		}
 		b.d.checkTerminal(err)
-		if errors.Is(err, vault.ErrDeniedRole) || errors.Is(err, vault.ErrDeniedMember) || errors.Is(err, vault.ErrDeniedDelegation) || errors.Is(err, vault.ErrDenied) {
+		if errors.Is(err, vault.ErrDeniedRole) || errors.Is(err, vault.ErrDeniedMember) || errors.Is(err, vault.ErrDeniedDelegation) || errors.Is(err, vault.ErrDenied) || errors.Is(err, vault.ErrInvalid) || errors.Is(err, errOrgFrameInvalid) {
 			b.pacer.pace(b.d.ctx, peerUID)
 		}
 		return encodeHumanResp(false, err.Error(), nil), false
@@ -1144,6 +1190,10 @@ func (b *orgBrokerServer) handleHumanUnlock(peerUID uint32, rawParams json.RawMe
 	if !ok || orgID != b.cfg.OrgID || vaultID != b.cfg.VaultID {
 		s.Lock()
 		return encodeHumanResp(false, errIsolatedConfig.Error(), nil)
+	}
+	if err := validateOrgAgentBindings(s, b.cfg.Agents); err != nil {
+		s.Lock()
+		return encodeHumanResp(false, err.Error(), nil)
 	}
 	if !b.installSession(s) {
 		s.Lock()

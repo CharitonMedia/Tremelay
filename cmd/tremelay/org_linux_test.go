@@ -322,17 +322,6 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		t.Fatalf("parse grant create %q: %v", grantOut, err)
 	}
 
-	// Auditor reads audit & verifies chain; CM & GM cannot read audit.
-	auditOut := runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "list", "--limit", "50")
-	if !strings.Contains(auditOut, orgA.orgID) || !strings.Contains(auditOut, delegObj.ID) {
-		t.Fatalf("auditor audit list missing org/delegation attribution: %s", auditOut)
-	}
-	runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "verify")
-	if _, _, err := runAsStdout(cmA, cmA, humanEnv(orgA, cmA), tremelayBin, "org", "audit", "list"); err == nil {
-		t.Fatal("credential_manager read audit list")
-	}
-
-	// OR-02 & OR-03 & OR-04: Real OS probes for custody, memory isolation, cross-org isolation, and agent denial!
 	runOrgProbeOK := func(uid uint32, probe string, extra map[string]string) {
 		env := append([]string{}, os.Environ()...)
 		env = append(env, "TREMELAY_TEST_ORG_PROBE="+probe)
@@ -344,6 +333,55 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 			t.Fatalf("org probe %q (uid=%d) failed: %v\n%s", probe, uid, err, out)
 		}
 	}
+
+	// OR-06 / AGENTS.md invariant 4: Recognized credential actions rejected during wire
+	// parameter validation MUST still be audited with peer attribution and zero secret leakage.
+	runOrgProbeOK(ownerA, "wire_validation_denials", map[string]string{
+		"PROBE_HUMAN_SOCK": orgA.humanSocks[ownerA],
+		"PROBE_BROKER_UID": formatUint32(brokerA),
+		"PROBE_CRED_ID":    credObj.ID,
+		"PROBE_ROLE":       vault.RoleOwner,
+	})
+	runOrgProbeOK(cmA, "wire_validation_denials", map[string]string{
+		"PROBE_HUMAN_SOCK": orgA.humanSocks[cmA],
+		"PROBE_BROKER_UID": formatUint32(brokerA),
+		"PROBE_CRED_ID":    credObj.ID,
+		"PROBE_ROLE":       vault.RoleCredentialManager,
+	})
+
+	// Auditor reads audit & verifies chain; CM & GM cannot read audit.
+	auditOut := runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "list", "--limit", "50")
+	if !strings.Contains(auditOut, orgA.orgID) || !strings.Contains(auditOut, delegObj.ID) {
+		t.Fatalf("auditor audit list missing org/delegation attribution: %s", auditOut)
+	}
+	if strings.Contains(auditOut, "wire-secret-sentinel") {
+		t.Fatalf("wire-validation rejection leaked secret sentinel into audit: %s", auditOut)
+	}
+	var auditRows []vault.AuditRecord
+	if err := json.Unmarshal([]byte(auditOut), &auditRows); err != nil {
+		t.Fatalf("unmarshal audit list: %v", err)
+	}
+	var ownerWireGetDenied, cmWireGetRoleDenied, cmWirePutDenied int
+	for _, r := range auditRows {
+		switch {
+		case r.Action == "credential_get" && r.ActorID == orgA.ownerID && r.ActorRole == vault.RoleOwner && r.Result == "denied":
+			ownerWireGetDenied++
+		case r.Action == "credential_get" && r.ActorRole == vault.RoleCredentialManager && r.Result == "denied_role":
+			cmWireGetRoleDenied++
+		case r.Action == "credential_put" && r.ActorRole == vault.RoleCredentialManager && r.Result == "denied":
+			cmWirePutDenied++
+		}
+	}
+	if ownerWireGetDenied < 2 || cmWireGetRoleDenied < 3 || cmWirePutDenied < 1 {
+		t.Fatalf("missing audited wire-validation denials: ownerGet=%d (want>=2) cmGetRole=%d (want>=3) cmPut=%d (want>=1)",
+			ownerWireGetDenied, cmWireGetRoleDenied, cmWirePutDenied)
+	}
+	runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "verify")
+	if _, _, err := runAsStdout(cmA, cmA, humanEnv(orgA, cmA), tremelayBin, "org", "audit", "list"); err == nil {
+		t.Fatal("credential_manager read audit list")
+	}
+
+	// OR-02 & OR-03 & OR-04: Real OS probes for custody, memory isolation, cross-org isolation, and agent denial!
 	custodyEnv := map[string]string{
 		"PROBE_VAULT":      orgA.vaultPath,
 		"PROBE_WITNESS":    orgA.witnessPath,
@@ -463,6 +501,49 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 	if _, _, err := runAsStdout(gmA, gmA, humanEnv(orgA, gmA), tremelayBin, "org", "grant", "list"); err == nil {
 		t.Fatal("removed GM succeeded after broker restart")
 	}
+
+	// ADR 0041 §6.1 regression: Explicit agent_id in isolated.json v2 whose stored
+	// OS binding mismatches the socket UID MUST be rejected both at startup (!startLocked)
+	// and on --start-locked owner unlock.
+	runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "lock")
+	_ = cmdA2.Wait()
+	badCfg := isolatedConfigV2{
+		Version:       2,
+		OrgID:         orgA.orgID,
+		VaultID:       orgA.vaultID,
+		ControlSocket: orgA.ctrlSock,
+		Humans:        []isolatedHumanBinding{{UID: ownerA, GID: ownerA, Socket: orgA.humanSocks[ownerA]}},
+		// ag1ID is bound to agentA1 in vault, NOT agentA2!
+		Agents: []isolatedOrgAgentBinding{{AgentID: ag1ID, UID: agentA2, GID: agentA2, Socket: orgA.agentSocks[agentA2]}},
+	}
+	badCfgBytes, err := json.Marshal(badCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCfgPath := filepath.Join(filepath.Dir(orgA.cfgPath), "isolated-mismatch.json")
+	writeFileOwned(t, badCfgPath, badCfgBytes, brokerA, brokerA, 0o400)
+	// Case A: unlocked startup refuses mismatched explicit agent_id.
+	if out, err := runAsWithPipePass(brokerA, brokerA, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath)}, orgA.pass,
+		tremelayBin, "daemon", "--vault", orgA.vaultPath, "--witness", orgA.witnessPath, "--mode", "isolated", "--isolated-config", badCfgPath, "--idle-timeout", "5m"); err == nil {
+		t.Fatalf("daemon started with mismatched explicit agent_id OS binding: %s", out)
+	} else if !strings.Contains(out, errIsolatedAgentUnknown.Error()) {
+		t.Fatalf("daemon failed for unexpected reason: %v\n%s", err, out)
+	}
+	// Case B: --start-locked refuses owner unlock when explicit agent_id OS binding mismatches.
+	badOrgA := *orgA
+	badOrgA.cfgPath = badCfgPath
+	cmdBad, _ := startOrgBroker(&badOrgA, true)
+	t.Cleanup(func() {
+		if cmdBad.Process != nil {
+			_ = cmdBad.Process.Signal(syscall.SIGTERM)
+			_ = cmdBad.Wait()
+		}
+	})
+	if out, err := runAsWithPipePass(ownerA, ownerA, humanEnv(&badOrgA, ownerA), orgA.pass, tremelayBin, "org", "unlock"); err == nil {
+		t.Fatalf("--start-locked unlock accepted mismatched explicit agent_id OS binding: %s", out)
+	} else if !strings.Contains(out, errIsolatedAgentUnknown.Error()) {
+		t.Fatalf("--start-locked unlock failed for unexpected reason: %v\n%s", err, out)
+	}
 	_ = ag2ID
 	_ = tokFile2
 }
@@ -493,6 +574,32 @@ func runOrgProbe(t *testing.T, probe string) {
 		if err := syscall.PtraceAttach(pidNum); err == nil {
 			_ = syscall.PtraceDetach(pidNum)
 			t.Fatal("unprivileged user ptrace-attached to broker")
+		}
+	case "wire_validation_denials":
+		buid, _ := parseUint32Flag(os.Getenv("PROBE_BROKER_UID"))
+		client, err := dialHumanControlSocket(os.Getenv("PROBE_HUMAN_SOCK"), buid)
+		if err != nil {
+			t.Fatalf("dial human socket: %v", err)
+		}
+		defer client.Close()
+		// Wrong type for id + unknown field on credential_get.
+		if _, err := client.Call("credential_get", map[string]any{"id": 12345}); err == nil {
+			t.Fatal("malformed credential_get (wrong id type) succeeded")
+		} else if os.Getenv("PROBE_ROLE") == vault.RoleCredentialManager && !strings.Contains(err.Error(), vault.ErrDeniedRole.Error()) {
+			t.Fatalf("cm malformed credential_get = %v, want %v", err, vault.ErrDeniedRole)
+		}
+		if _, err := client.Call("credential_get", map[string]any{"id": os.Getenv("PROBE_CRED_ID"), "extra": "unknown"}); err == nil {
+			t.Fatal("malformed credential_get (unknown field) succeeded")
+		} else if os.Getenv("PROBE_ROLE") == vault.RoleCredentialManager && !strings.Contains(err.Error(), vault.ErrDeniedRole.Error()) {
+			t.Fatalf("cm unknown-field credential_get = %v, want %v", err, vault.ErrDeniedRole)
+		}
+		if os.Getenv("PROBE_ROLE") == vault.RoleCredentialManager {
+			// Invalid base64 on credential_put with secret sentinel must be audited secret-free.
+			if _, err := client.Call("credential_put", map[string]any{
+				"label": "bad-put", "type": "api_key", "secret_b64": "!!!wire-secret-sentinel!!!",
+			}); err == nil {
+				t.Fatal("malformed credential_put (invalid base64) succeeded")
+			}
 		}
 	case "stale_human_session":
 		buid, _ := parseUint32Flag(os.Getenv("PROBE_BROKER_UID"))

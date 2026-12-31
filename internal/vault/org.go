@@ -351,6 +351,36 @@ func (s *Session) AgentIDForOSUID(osUID uint32) (string, bool, error) {
 	return "", false, nil
 }
 
+// VerifyOrgAgentBinding reports whether agentID names an active agent in this
+// session whose stored OS binding (when set) matches osUID and osGID (ADR 0041 §6.1).
+func (s *Session) VerifyOrgAgentBinding(agentID string, osUID, osGID uint32) (bool, error) {
+	if !validOrgOSID(osUID) || !validOrgOSID(osGID) {
+		return false, ErrInvalid
+	}
+	if err := s.begin(); err != nil {
+		return false, err
+	}
+	defer s.end()
+	if safeID(agentID) == "" {
+		return false, nil
+	}
+	idx := s.agentIndex(agentID)
+	if idx < 0 {
+		return false, nil
+	}
+	a := s.agents[idx]
+	if a.State != agentStateActive {
+		return false, nil
+	}
+	if a.OSUID != 0 && a.OSUID != osUID {
+		return false, nil
+	}
+	if a.OSGID != 0 && a.OSGID != osGID {
+		return false, nil
+	}
+	return true, nil
+}
+
 // InspectOrgHeader reads vault metadata read-only without unlocking or writing.
 func InspectOrgHeader(path string) (vaultID, orgID string, isOrg bool, err error) {
 	db, header, _, err := loadVaultForVerify(path)
@@ -1499,6 +1529,80 @@ func (s *Session) commitOrgDenialLocked(action, actorID, actorRole, targetID, cr
 	return s.commitBatchOrgInner([]auditEvent{ev}, s.creds, s.agents, s.grants, s.org, true, nil, nil, nil, nil, nil, false)
 }
 
+var orgWireActionPolicy = map[string]struct {
+	auditAction  string
+	allowedRoles []string
+}{
+	"org_lock":              {actionOrgLock, []string{RoleOwner}},
+	"org_status":            {actionOrgStatus, []string{RoleOwner, RoleAuditor}},
+	"org_member_enroll":     {actionOrgMemberEnroll, []string{RoleOwner}},
+	"org_member_list":       {actionOrgMemberList, []string{RoleOwner}},
+	"org_member_role_set":   {actionOrgMemberRoleSet, []string{RoleOwner}},
+	"org_member_remove":     {actionOrgMemberRemove, []string{RoleOwner}},
+	"org_delegation_create": {actionOrgDelegationCreate, []string{RoleOwner}},
+	"org_delegation_list":   {actionOrgDelegationList, []string{RoleOwner, RoleGrantManager}},
+	"org_delegation_revoke": {actionOrgDelegationRevoke, []string{RoleOwner}},
+	"credential_put":        {actionPut, []string{RoleOwner, RoleCredentialManager}},
+	"credential_list":       {actionList, []string{RoleOwner, RoleCredentialManager, RoleGrantManager}},
+	"credential_get":        {actionGet, []string{RoleOwner}},
+	"credential_replace":    {actionReplace, []string{RoleOwner, RoleCredentialManager}},
+	"credential_lifecycle":  {actionLifecycle, []string{RoleOwner, RoleCredentialManager}},
+	"health_get":            {actionHealthGet, []string{RoleOwner, RoleCredentialManager}},
+	"health_list":           {actionHealthList, []string{RoleOwner, RoleCredentialManager}},
+	"health_refresh":        {actionRefresh, []string{RoleOwner, RoleCredentialManager}},
+	"health_policy":         {actionHealthPolicy, []string{RoleOwner}},
+	"agent_create":          {actionAgentCreate, []string{RoleOwner}},
+	"org_agent_list":        {actionOrgAgentList, []string{RoleOwner, RoleGrantManager}},
+	"agent_token_issue":     {actionAgentTokenIssue, []string{RoleOwner}},
+	"agent_token_rotate":    {actionAgentTokenRotate, []string{RoleOwner}},
+	"agent_token_revoke":    {actionAgentTokenRevoke, []string{RoleOwner}},
+	"grant_create":          {actionGrantCreate, []string{RoleOwner, RoleGrantManager}},
+	"org_grant_list":        {actionOrgGrantList, []string{RoleOwner, RoleGrantManager}},
+	"grant_revoke":          {actionGrantRevoke, []string{RoleOwner, RoleGrantManager}},
+	"org_audit_list":        {actionOrgAuditList, []string{RoleOwner, RoleAuditor}},
+	"org_audit_get":         {actionOrgAuditGet, []string{RoleOwner, RoleAuditor}},
+	"org_audit_verify":      {actionOrgAuditVerify, []string{RoleOwner, RoleAuditor}},
+	"audit_archive":         {actionArchive, []string{RoleOwner}},
+	"org_backup":            {actionOrgBackup, []string{RoleOwner}},
+}
+
+// RejectAction records a fixed, secret-free, peer-attributed denial when a
+// recognized human control-plane action fails parameter validation before
+// reaching its handler (AGENTS.md invariant 4, OR-06). Authorization runs
+// first so an unauthorized role records denied_role rather than masking a
+// role violation as an input error.
+func (h *HumanPrincipal) RejectAction(wireAction string, cause error) error {
+	if cause == nil {
+		cause = ErrInvalid
+	}
+	policy, ok := orgWireActionPolicy[wireAction]
+	if !ok {
+		return cause
+	}
+	if h == nil || h.s == nil {
+		return ErrUnauthenticated
+	}
+	if err := h.s.begin(); err != nil {
+		return err
+	}
+	defer h.s.end()
+	actor, err := h.authorizeLocked(policy.auditAction, policy.allowedRoles...)
+	if err != nil {
+		return err
+	}
+	role := memberAuditRole(actor)
+	for _, r := range policy.allowedRoles {
+		if memberHasRole(actor, r) {
+			role = r
+			break
+		}
+	}
+	if aerr := h.s.commitOrgDenialLocked(policy.auditAction, actor.HumanID, role, "", "", "", resultDenied); aerr != nil {
+		return aerr
+	}
+	return cause
+}
+
 func (s *Session) orgStatusLocked() OrgStatus {
 	st := OrgStatus{
 		OrgID:           s.org.OrgID,
@@ -1707,6 +1811,7 @@ func (h *HumanPrincipal) SetMemberRoles(memberID string, roles []string, ownerGr
 	wasOwner := memberHasRole(target, RoleOwner)
 	willBeOwner := slices.Contains(normRoles, RoleOwner)
 	demotingOwner := wasOwner && !willBeOwner
+	promotingToOwner := !wasOwner && willBeOwner
 	if demotingOwner {
 		if h.s.org.activeOwnerCount() <= 1 {
 			return fail(memberID, ErrDenied)
@@ -1730,11 +1835,11 @@ func (h *HumanPrincipal) SetMemberRoles(memberID string, roles []string, ownerGr
 	}
 	nextOrg.Members[idx].Roles = normRoles
 	nextOrg.Members[idx].UpdatedAt = now
-	if roleRemoved || demotingOwner || willBeOwner {
+	if roleRemoved || demotingOwner || promotingToOwner {
 		nextOrg.Members[idx].Generation++
 	}
 	// Promoting to owner or removing grant_manager revokes active delegations on target.
-	if willBeOwner || (memberHasRole(target, RoleGrantManager) && !slices.Contains(normRoles, RoleGrantManager)) {
+	if promotingToOwner || (memberHasRole(target, RoleGrantManager) && !slices.Contains(normRoles, RoleGrantManager)) {
 		for i := range nextOrg.Delegations {
 			if nextOrg.Delegations[i].MemberID == memberID && nextOrg.Delegations[i].RevokedAt == nil {
 				rev := now
