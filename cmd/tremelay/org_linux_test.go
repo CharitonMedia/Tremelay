@@ -442,8 +442,8 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 	_ = cmdA.Wait()
 
 	restoreTarget := filepath.Join(orgA.stagingDir, "revived.db")
-	bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath)}
-	out, err := runAsWithPipePass(brokerA, brokerA, bEnv, orgA.pass, tremelayBin,
+	bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath), "TREMELAY_PASSPHRASE=" + orgA.pass}
+	out, err := runAs(brokerA, brokerA, bEnv, nil, tremelayBin,
 		"vault", "restore", "--input", staleBackup, "--path", restoreTarget, "--checkpoint-file", cpFile, "--witness", orgA.witnessPath)
 	if err == nil {
 		t.Fatalf("stale restore unexpectedly succeeded: %s", out)
