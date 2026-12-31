@@ -209,8 +209,8 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 		{cfgDir, 0, 0, 0o755},
 		{profRoot, brokerUID, brokerGID, 0o700},
 		{ctrlDir, brokerUID, brokerGID, 0o700},
-		{agADir, brokerUID, agentAGID, 0o2750},
-		{agBDir, brokerUID, agentBGID, 0o2750},
+		{agADir, brokerUID, agentAGID, os.ModeSetgid | 0o750},
+		{agBDir, brokerUID, agentBGID, os.ModeSetgid | 0o750},
 		{tokADir, agentAUID, agentAGID, 0o700},
 	} {
 		if err := os.Mkdir(d.p, 0o700); err != nil {
@@ -233,35 +233,38 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(orphanDir, "Cookies"), []byte("old-cookie"), 0o600)
 	_ = os.Chown(filepath.Join(orphanDir, "Cookies"), brokerUID, brokerGID)
 
-	runAs := func(uid, gid int, extraEnv []string, stdin string, args ...string) (string, error) {
+	runAs := func(uid, gid int, extraEnv []string, stdin string, args ...string) (string, string, error) {
 		c := exec.Command(binPath, args...)
 		c.Env = append([]string{"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8"}, extraEnv...)
 		c.Stdin = strings.NewReader(stdin)
+		var outBuf, errBuf bytes.Buffer
+		c.Stdout = &outBuf
+		c.Stderr = &errBuf
 		c.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
 		}
-		out, err := c.CombinedOutput()
-		return string(out), err
+		err := c.Run()
+		return outBuf.String(), errBuf.String(), err
 	}
 
 	vaultPath := filepath.Join(vaultDir, "vault.db")
 	pass := "isolated-browser-passphrase-0040"
 	passEnv := []string{"TREMELAY_PASSPHRASE=" + pass}
-	if out, err := runAs(brokerUID, brokerGID, passEnv, "", "vault", "create", "--path", vaultPath); err != nil {
-		t.Fatalf("vault create: %v: %s", err, out)
+	if out, errOut, err := runAs(brokerUID, brokerGID, passEnv, "", "vault", "create", "--path", vaultPath); err != nil {
+		t.Fatalf("vault create: %v: out=%q err=%q", err, out, errOut)
 	}
 	pwFile := filepath.Join(vaultDir, "pw")
 	_ = os.WriteFile(pwFile, []byte("sent_iso_pw_918273645564738291"), 0o600)
 	_ = os.Chown(pwFile, brokerUID, brokerGID)
-	credOut, err := runAs(brokerUID, brokerGID, passEnv, "", "credential", "put", "--path", vaultPath, "--label", "web", "--type", "password", "--secret-file", pwFile)
+	credOut, credErr, err := runAs(brokerUID, brokerGID, passEnv, "", "credential", "put", "--path", vaultPath, "--label", "web", "--type", "password", "--secret-file", pwFile)
 	if err != nil {
-		t.Fatalf("cred put: %v: %s", err, credOut)
+		t.Fatalf("cred put: %v: out=%q err=%q", err, credOut, credErr)
 	}
 	credID := strings.TrimSpace(credOut)
 	stageTok := filepath.Join(vaultDir, "ag-a.tok")
-	agAOut, err := runAs(brokerUID, brokerGID, passEnv, "", "agent", "create", "--path", vaultPath, "--label", "agent-a", "--token-file", stageTok)
+	agAOut, agAErr, err := runAs(brokerUID, brokerGID, passEnv, "", "agent", "create", "--path", vaultPath, "--label", "agent-a", "--token-file", stageTok)
 	if err != nil {
-		t.Fatalf("agent create A: %v: %s", err, agAOut)
+		t.Fatalf("agent create A: %v: out=%q err=%q", err, agAOut, agAErr)
 	}
 	agentAID := strings.Split(strings.TrimSpace(agAOut), "\n")[0]
 	tokBytes, _ := os.ReadFile(stageTok)
@@ -270,13 +273,13 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 	_ = os.WriteFile(tokAPath, tokBytes, 0o400)
 	_ = os.Chown(tokAPath, agentAUID, agentAGID)
 
-	agBOut, err := runAs(brokerUID, brokerGID, passEnv, "", "agent", "create", "--path", vaultPath, "--label", "agent-b")
+	agBOut, agBErr, err := runAs(brokerUID, brokerGID, passEnv, "", "agent", "create", "--path", vaultPath, "--label", "agent-b")
 	if err != nil {
-		t.Fatalf("agent create B: %v: %s", err, agBOut)
+		t.Fatalf("agent create B: %v: out=%q err=%q", err, agBOut, agBErr)
 	}
 	agentBID := strings.TrimSpace(agBOut)
 
-	tplOut, err := runAs(brokerUID, brokerGID, passEnv, "",
+	tplOut, tplErr, err := runAs(brokerUID, brokerGID, passEnv, "",
 		"browser", "template", "create",
 		"--path", vaultPath, "--label", "portal",
 		"--login-url", "https://login.trusted.example/signin",
@@ -284,18 +287,22 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 		"--form-id", "login-form", "--password-field-id", "pass", "--submit-id", "submit-btn",
 	)
 	if err != nil {
-		t.Fatalf("template create: %v: %s", err, tplOut)
+		t.Fatalf("template create: %v: out=%q err=%q", err, tplOut, tplErr)
 	}
-	var tplMeta struct{ ID string }
-	_ = json.Unmarshal([]byte(tplOut), &tplMeta)
+	var tplMeta struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(tplOut), &tplMeta); err != nil || tplMeta.ID == "" {
+		t.Fatalf("decode template create output %q: %v", tplOut, err)
+	}
 
 	exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	if out, err := runAs(brokerUID, brokerGID, passEnv, "",
+	if out, errOut, err := runAs(brokerUID, brokerGID, passEnv, "",
 		"grant", "create", "--path", vaultPath, "--agent", agentAID,
 		"--credential", credID, "--operation", vault.OpBrowserFormLogin,
 		"--resource", "https://login.trusted.example/signin", "--template", tplMeta.ID, "--expires", exp,
 	); err != nil {
-		t.Fatalf("grant create: %v: %s", err, out)
+		t.Fatalf("grant create: %v: out=%q err=%q", err, out, errOut)
 	}
 
 	isoCfgPath := filepath.Join(cfgDir, "isolated.json")
@@ -390,20 +397,20 @@ func TestBrowserLoginRealOSIsolationAndAgentProbeRefusal(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`,
 	}, "\n") + "\n"
-	mcpOut, err := runAs(agentAUID, agentAGID, []string{
+	mcpOut, mcpErr, err := runAs(agentAUID, agentAGID, []string{
 		"TREMELAY_DAEMON_SOCKET=" + filepath.Join(agADir, "daemon.sock"),
 		"TREMELAY_BROKER_UID=" + strconv.Itoa(brokerUID),
 	}, mcpIn, "mcp", "--daemon", "--token-file", tokAPath)
 	if err != nil || !strings.Contains(mcpOut, vault.OpBrowserFormLogin) || !strings.Contains(mcpOut, tplMeta.ID) {
-		t.Fatalf("agent-a isolated MCP discovery failed: err=%v out=%q", err, mcpOut)
+		t.Fatalf("agent-a isolated MCP discovery failed: err=%v out=%q stderr=%q", err, mcpOut, mcpErr)
 	}
-	if strings.Contains(mcpOut, "sent_iso_pw_") {
+	if strings.Contains(mcpOut, "sent_iso_pw_") || strings.Contains(mcpErr, "sent_iso_pw_") {
 		t.Fatalf("secret leaked in MCP discovery output!")
 	}
 
 	// Lock via broker-only control.sock and verify clean shutdown.
-	if out, err := runAs(brokerUID, brokerGID, []string{"TREMELAY_DAEMON_SOCKET=" + ctrlSock}, "", "lock"); err != nil {
-		t.Fatalf("broker control lock failed: %v: %s", err, out)
+	if out, errOut, err := runAs(brokerUID, brokerGID, []string{"TREMELAY_DAEMON_SOCKET=" + ctrlSock}, "", "lock"); err != nil {
+		t.Fatalf("broker control lock failed: %v: out=%q err=%q", err, out, errOut)
 	}
 	_ = dCmd.Wait()
 }
