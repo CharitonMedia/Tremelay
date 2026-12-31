@@ -778,11 +778,11 @@ func (r *Runner) driveCDP(
 					go func() {
 						failReq := func(reason, auditCode string, cause error) {
 							r.diagf("cdp fetch_fail reason=%s audit=%s method=%s res=%s", reason, auditCode, p.Request.Method, p.ResourceType)
+							triggerAbort(auditCode, cause)
 							_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
 								"requestId":   p.RequestID,
 								"errorReason": reason,
 							}, nil)
-							triggerAbort(auditCode, cause)
 						}
 						// Response-stage error (e.g., TLS cert failure)?
 						if p.ResponseErrorReason != "" {
