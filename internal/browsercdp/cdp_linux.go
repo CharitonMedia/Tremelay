@@ -605,6 +605,9 @@ func (r *Runner) driveCDP(
 					}
 				case "Browser.downloadWillBegin", "Page.downloadWillBegin":
 					triggerAbort("denied_malformed", vault.ErrDeniedMalformed)
+				case "Page.windowOpen":
+					r.diagf("cdp event=windowOpen")
+					triggerAbort("denied_malformed", vault.ErrDeniedMalformed)
 				case "Page.javascriptDialogOpening":
 					go func() {
 						_ = cdp.call(evCtx, sid, "Page.handleJavaScriptDialog", map[string]any{"accept": false}, nil)
@@ -783,17 +786,16 @@ func (r *Runner) driveCDP(
 						}
 						// Response-stage error (e.g., TLS cert failure)?
 						if p.ResponseErrorReason != "" {
-							if strings.Contains(p.ResponseErrorReason, "Cert") || strings.Contains(p.ResponseErrorReason, "SSL") {
+							stMu.Lock()
+							ph := curPhase
+							stMu.Unlock()
+							isTLS := strings.Contains(p.ResponseErrorReason, "Cert") || strings.Contains(p.ResponseErrorReason, "SSL") ||
+								(p.ResponseErrorReason == "Failed" && p.ResourceType == "Document" && ph == phaseNavigate && proxy.tunnels.Load() > 0)
+							if isTLS {
 								failReq(p.ResponseErrorReason, "denied_destination", vault.ErrDeniedDestination)
 								return
 							}
-							// Chrome's Fetch domain collapses ERR_CERT_* into generic "Failed";
-							// fail the paused request without overriding Network.loadingFailed /
-							// Page.navigate's exact ERR_CERT_* -> denied_destination classification.
-							_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
-								"requestId":   p.RequestID,
-								"errorReason": p.ResponseErrorReason,
-							}, nil)
+							failReq(p.ResponseErrorReason, "upstream_error", vault.ErrBrowserUpstream)
 							return
 						}
 						// Response stage?
@@ -953,6 +955,16 @@ func (r *Runner) driveCDP(
 							return
 
 						default:
+							// Block late browser-initiated /favicon.ico during teardown without aborting.
+							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
+								(p.ResourceType == "Other" || p.ResourceType == "Image") {
+								stMu.Unlock()
+								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+									"requestId":   p.RequestID,
+									"errorReason": "BlockedByClient",
+								}, nil)
+								return
+							}
 							stMu.Unlock()
 							failReq("BlockedByClient", "denied_origin", vault.ErrDeniedOrigin)
 							return
@@ -1123,7 +1135,10 @@ func (r *Runner) driveCDP(
 		return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 	}
 
-	// Pre-submit revalidation & reference-bound requestSubmit.
+	// Pre-submit abort, revalidation & reference-bound requestSubmit.
+	if code, aerr := getAbort(); aerr != nil {
+		return vault.BrowserRunResult{AuditCode: code}, aerr
+	}
 	stMu.Lock()
 	if boundLoaderID != curLoader {
 		stMu.Unlock()
