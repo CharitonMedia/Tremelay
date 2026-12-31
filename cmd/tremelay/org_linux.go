@@ -483,6 +483,97 @@ func (p *humanDenialPacer) pace(ctx context.Context, uid uint32) {
 	}
 }
 
+// Reserve a full per-UID allotment inside the existing 32-slot human
+// ceiling. Roles come from the live vault, never from connection frames.
+const humanOwnerReserve = maxHumanPerUIDConns
+
+type orgHumanSlot struct {
+	uid      uint32
+	sequence uint64
+	busy     bool
+}
+
+type orgHumanAdmission struct {
+	mu       sync.Mutex
+	sequence uint64
+	slots    map[net.Conn]orgHumanSlot
+}
+
+func newOrgHumanAdmission() *orgHumanAdmission {
+	return &orgHumanAdmission{slots: make(map[net.Conn]orgHumanSlot)}
+}
+
+func (a *orgHumanAdmission) acquire(conn net.Conn, uid uint32, owners map[uint32]bool, locked bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	perUID, nonOwners := 0, 0
+	for _, slot := range a.slots {
+		if slot.uid == uid {
+			perUID++
+		}
+		if !owners[slot.uid] {
+			nonOwners++
+		}
+	}
+	if perUID >= maxHumanPerUIDConns {
+		return false
+	}
+	if !locked && !owners[uid] && nonOwners >= maxHumanGlobalConns-humanOwnerReserve {
+		return false
+	}
+	if len(a.slots) >= maxHumanGlobalConns {
+		if !locked && (!owners[uid] || nonOwners <= maxHumanGlobalConns-humanOwnerReserve) {
+			return false
+		}
+		// A formerly privileged but demoted/removed UID may occupy a slot
+		// that is now reserved for owners. Reclaim one without trusting a
+		// stale admission decision. Before unlock roles are encrypted: a
+		// new kernel-verified peer may replace only the oldest idle socket,
+		// enabling an owner to submit the passphrase despite idle peers.
+		var victim net.Conn
+		var oldest uint64
+		var victimBusy bool
+		for c, slot := range a.slots {
+			if locked {
+				if slot.busy {
+					continue
+				}
+			} else if !owners[uid] || owners[slot.uid] {
+				continue
+			}
+			if victim == nil || (victimBusy && !slot.busy) || (victimBusy == slot.busy && slot.sequence < oldest) {
+				victim, oldest, victimBusy = c, slot.sequence, slot.busy
+			}
+		}
+		if victim == nil {
+			return false
+		}
+		_ = victim.Close()
+		delete(a.slots, victim)
+	}
+	a.sequence++
+	a.slots[conn] = orgHumanSlot{uid: uid, sequence: a.sequence}
+	return true
+}
+
+func (a *orgHumanAdmission) request(conn net.Conn, busy bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	slot, ok := a.slots[conn]
+	if !ok {
+		return false
+	}
+	slot.busy = busy
+	a.slots[conn] = slot
+	return true
+}
+
+func (a *orgHumanAdmission) release(conn net.Conn) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.slots, conn)
+}
+
 type orgBrokerServer struct {
 	vaultPath      string
 	witnessPath    string
@@ -627,7 +718,7 @@ func serveIsolatedOrgDaemon(ctx context.Context, vaultPath, witnessPath string, 
 	}()
 
 	controlSlots := newIsolatedAdmission(isolatedMaxControlConns, isolatedMaxControlConns)
-	humanSlots := newIsolatedAdmission(maxHumanGlobalConns, maxHumanPerUIDConns)
+	humanSlots := newOrgHumanAdmission()
 	agentSlots := newIsolatedAdmission(isolatedMaxGlobalConns, isolatedMaxPerAgentConns)
 
 	d.conns.Go(func() {
@@ -636,9 +727,7 @@ func serveIsolatedOrgDaemon(ctx context.Context, vaultPath, witnessPath string, 
 	for _, ep := range endpoints.humans {
 		ep := ep
 		d.conns.Go(func() {
-			d.acceptIsolated(ep.listener, humanSlots, ep.binding.UID, func(conn net.Conn) {
-				srv.handleIsolatedHuman(conn, ep.binding)
-			})
+			srv.acceptHuman(ep.listener, humanSlots, ep.binding)
 		})
 	}
 	for _, ep := range endpoints.agents {
@@ -698,7 +787,47 @@ func readHumanHello(conn net.Conn) error {
 	return nil
 }
 
-func (b *orgBrokerServer) handleIsolatedHuman(conn net.Conn, binding isolatedHumanBinding) {
+func (b *orgBrokerServer) acceptHuman(listener net.Listener, slots *orgHumanAdmission, binding isolatedHumanBinding) {
+	err := acceptLoop(b.d.ctx, listener, acceptRetryLimit, func(conn net.Conn) {
+		if binding.UID == 0 || binding.UID == b.brokerUID || !peerHasUID(conn, binding.UID) {
+			_ = conn.Close()
+			return
+		}
+		// Keep locked/unlocked classification consistent with admission. The
+		// per-request checks still re-resolve live authority after admission.
+		b.sessMu.RLock()
+		s := b.session
+		var owners map[uint32]bool
+		if s != nil {
+			var err error
+			owners, err = s.ActiveOrgOwnerUIDs()
+			if err != nil {
+				b.sessMu.RUnlock()
+				b.d.checkTerminal(err)
+				_ = conn.Close()
+				return
+			}
+		}
+		locked := s == nil
+		admitted := slots.acquire(conn, binding.UID, owners, locked)
+		b.sessMu.RUnlock()
+		if !admitted {
+			_ = conn.Close()
+			return
+		}
+		b.d.conns.Go(func() {
+			defer slots.release(conn)
+			b.handleIsolatedHuman(conn, binding, slots, locked)
+		})
+	})
+	if err != nil {
+		fmt.Fprintln(b.d.stderr, err.Error())
+		b.d.fault.Store(true)
+		b.d.requestLock()
+	}
+}
+
+func (b *orgBrokerServer) handleIsolatedHuman(conn net.Conn, binding isolatedHumanBinding, slots *orgHumanAdmission, lockedAtAdmission bool) {
 	defer conn.Close()
 	if binding.UID == 0 || binding.UID == b.brokerUID || !peerHasUID(conn, binding.UID) {
 		return
@@ -711,7 +840,10 @@ func (b *orgBrokerServer) handleIsolatedHuman(conn net.Conn, binding isolatedHum
 	if err := readHumanHello(conn); err != nil {
 		return
 	}
-	if conn.SetDeadline(time.Time{}) != nil {
+	// While the vault is encrypted, do not allow unknown principals to hold
+	// a connection indefinitely. One bounded request (including unlock)
+	// is permitted; the live owner role is verified by the unlock path.
+	if !lockedAtAdmission && conn.SetDeadline(time.Time{}) != nil {
 		return
 	}
 	for {
@@ -720,6 +852,10 @@ func (b *orgBrokerServer) handleIsolatedHuman(conn net.Conn, binding isolatedHum
 		}
 		rawReq, err := readHumanFrame(conn)
 		if err != nil {
+			return
+		}
+		if !slots.request(conn, true) {
+			vault.Wipe(rawReq)
 			return
 		}
 		respBytes, shouldLock := b.dispatchHumanRequest(binding.UID, rawReq)
@@ -735,7 +871,7 @@ func (b *orgBrokerServer) handleIsolatedHuman(conn net.Conn, binding isolatedHum
 			b.d.requestLock()
 			return
 		}
-		if werr != nil {
+		if werr != nil || lockedAtAdmission || !slots.request(conn, false) {
 			return
 		}
 	}

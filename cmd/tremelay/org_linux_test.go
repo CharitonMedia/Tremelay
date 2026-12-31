@@ -48,10 +48,10 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		t.Skip("requires root to spawn real distinct non-root OS identities")
 	}
 
-	// 9 distinct non-root Linux UID/GID pairs:
+	// 17 distinct non-root Linux UID/GID pairs (including eight saturation peers):
 	// Org A: brokerA, ownerA, cmA, gmA, audA, agentA1, agentA2
 	// Org B: brokerB, ownerB
-	ids := pickUnusedIDs(t, 9)
+	ids := pickUnusedIDs(t, 17)
 	brokerA, ownerA, cmA, gmA, audA, agentA1, agentA2, brokerB, ownerB := ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8]
 
 	baseDir, err := os.MkdirTemp("/tmp", "tr-org-")
@@ -167,7 +167,8 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		}
 	}
 
-	orgA := provisionOrg("org-a", brokerA, ownerA, []uint32{ownerA, cmA, gmA, audA}, []uint32{agentA1, agentA2})
+	extraHumans := ids[9:]
+	orgA := provisionOrg("org-a", brokerA, ownerA, append([]uint32{ownerA, cmA, gmA, audA}, extraHumans...), []uint32{agentA1, agentA2})
 	orgB := provisionOrg("org-b", brokerB, ownerB, []uint32{ownerB}, nil)
 
 	startOrgBroker := func(f *orgFixture, startLocked bool) (*exec.Cmd, *daemonOutput) {
@@ -237,13 +238,66 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Hold four real idle human sockets per configured OS identity. The
+	// children verify the sockets are alive before reporting readiness.
+	admissionDir := filepath.Join(baseDir, "admission")
+	mustMkdirOwned(t, admissionDir, 0, 0, 0o777)
+	fillHumanSockets := func(uids []uint32, label string) func() {
+		goFile := filepath.Join(admissionDir, label+".go")
+		var children []*exec.Cmd
+		var outputs []*bytes.Buffer
+		var readyFiles []string
+		for _, uid := range uids {
+			ready := filepath.Join(admissionDir, fmt.Sprintf("%s-%d.ready", label, uid))
+			cmd := exec.Command(probeBin, "-test.run=^TestOrgRealOSIdentitiesEndToEnd$")
+			cmd.Env = append(os.Environ(), "TREMELAY_TEST_ORG_PROBE=hold_human_sockets",
+				"PROBE_HUMAN_SOCK="+orgA.humanSocks[uid], "PROBE_BROKER_UID="+formatUint32(brokerA),
+				"PROBE_READY_FILE="+ready, "PROBE_GO_FILE="+goFile)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid}}
+			out := new(bytes.Buffer)
+			cmd.Stdout, cmd.Stderr = out, out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			children = append(children, cmd)
+			outputs = append(outputs, out)
+			readyFiles = append(readyFiles, ready)
+		}
+		t.Cleanup(func() {
+			for _, cmd := range children {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}
+		})
+		for _, ready := range readyFiles {
+			waitFileExists(t, ready, 15*time.Second)
+		}
+		return func() {
+			if err := os.WriteFile(goFile, []byte("go"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for i, cmd := range children {
+				if err := cmd.Wait(); err != nil {
+					t.Fatalf("saturation probe: %v: %s", err, outputs[i].String())
+				}
+			}
+		}
+	}
+
 	// OR-01: Non-owner cannot unlock Org A; owner unlocks Org A over peer-authenticated human socket!
 	if out, err := runAsWithPipePass(cmA, cmA, humanEnv(orgA, cmA), orgA.pass, tremelayBin, "org", "unlock"); err == nil {
 		t.Fatalf("unenrolled/non-owner unlocked Org A: %s", out)
 	}
+	// The start-locked broker cannot know roles yet. All 32 idle sockets
+	// are held by mapped, unenrolled UIDs; the real owner must still get a
+	// chance to authenticate and unlock with the owner's passphrase.
+	releaseLocked := fillHumanSockets(extraHumans, "locked")
 	if out, err := runAsWithPipePass(ownerA, ownerA, humanEnv(orgA, ownerA), orgA.pass, tremelayBin, "org", "unlock"); err != nil {
 		t.Fatalf("owner unlock Org A failed: %v\n%s", err, out)
 	}
+	releaseLocked()
 
 	// OR-01: Owner enrolls CM, GM, Auditor, and creates two agents via the human control plane.
 	enroll := func(uid uint32, label, role string) string {
@@ -258,6 +312,18 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 	_ = enroll(cmA, "bob-cm", vault.RoleCredentialManager)
 	gmID := enroll(gmA, "carol-gm", vault.RoleGrantManager)
 	_ = enroll(audA, "dave-aud", vault.RoleAuditor)
+
+	for _, uid := range extraHumans {
+		_ = enroll(uid, fmt.Sprintf("saturation-%d", uid), vault.RoleAuditor)
+	}
+	releaseHuman := fillHumanSockets(extraHumans[:7], "unlocked")
+	// 28 ordinary sockets are held; a further known auditor cannot occupy
+	// the reserve, but an owner can still make an authenticated request.
+	if _, _, err := runAsStdout(extraHumans[7], extraHumans[7], humanEnv(orgA, extraHumans[7]), tremelayBin, "org", "status"); err == nil {
+		t.Fatal("non-owner used owner reserve")
+	}
+	_ = runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "status")
+	releaseHuman()
 
 	ownerStageDir := filepath.Join(baseDir, "owner-a-stage")
 	mustMkdirOwned(t, ownerStageDir, ownerA, ownerA, 0o700)
@@ -567,6 +633,27 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 
 func runOrgProbe(t *testing.T, probe string) {
 	switch probe {
+	case "hold_human_sockets":
+		buid, _ := parseUint32Flag(os.Getenv("PROBE_BROKER_UID"))
+		for i := 0; i < maxHumanPerUIDConns; i++ {
+			client, err := dialHumanControlSocket(os.Getenv("PROBE_HUMAN_SOCK"), buid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.conn.Read(make([]byte, 1))
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				t.Fatalf("idle socket was not admitted: %v", err)
+			}
+			_ = client.conn.SetReadDeadline(time.Time{})
+		}
+		if err := os.WriteFile(os.Getenv("PROBE_READY_FILE"), []byte("ready"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitFileExists(t, os.Getenv("PROBE_GO_FILE"), 15*time.Second)
 	case "custody_and_cross_org":
 		for _, p := range []string{os.Getenv("PROBE_VAULT"), os.Getenv("PROBE_WITNESS"), os.Getenv("PROBE_CONFIG")} {
 			if _, err := os.ReadFile(p); err == nil {
@@ -902,5 +989,131 @@ func TestOrgRotationWireModesAndRoleAudit(t *testing.T) {
 	}
 	if _, err := owner.VerifyAuditInSession(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOrgHumanAdmissionReservesLiveOwners(t *testing.T) {
+	root := canonicalTestRoot(t)
+	vDir, wDir := filepath.Join(root, "vault"), filepath.Join(root, "witness")
+	if err := os.Mkdir(vDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.CreateWitnessDir(wDir); err != nil {
+		t.Fatal(err)
+	}
+	pass := []byte("org-admission-test-" + randHex(t, 14))
+	defer vault.Wipe(pass)
+	const ownerUID, secondUID = 3001, 3002
+	s, _, err := vault.CreateOrgWithWitness(filepath.Join(vDir, "org.db"), filepath.Join(wDir, "org.witness"), "test organization", ownerUID, ownerUID, "owner", pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Lock()
+	owner, err := s.HumanByOSUID(ownerUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := owner.EnrollMember(vault.OrgMemberSpec{Label: "second owner", OSUID: secondUID, OSGID: secondUID, Roles: []string{vault.RoleOwner}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners, err := s.ActiveOrgOwnerUIDs()
+	if err != nil || !owners[ownerUID] || !owners[secondUID] {
+		t.Fatalf("live owner lookup: %v %v", owners, err)
+	}
+	a := newOrgHumanAdmission()
+	acquire := func(uid uint32, want bool) net.Conn {
+		t.Helper()
+		c, p := net.Pipe()
+		t.Cleanup(func() { _ = c.Close(); _ = p.Close() })
+		if got := a.acquire(c, uid, owners, false); got != want {
+			t.Fatalf("UID %d admission = %v, want %v", uid, got, want)
+		}
+		return c
+	}
+	for i := 0; i < maxHumanGlobalConns-humanOwnerReserve; i++ {
+		acquire(uint32(4000+i/maxHumanPerUIDConns), true)
+	}
+	acquire(4000, false) // per UID ceiling
+	acquire(4999, false) // ordinary users cannot access reserve
+	for i := 0; i < humanOwnerReserve; i++ {
+		acquire(secondUID, true)
+	}
+	acquire(secondUID, false)
+	if len(a.slots) != maxHumanGlobalConns {
+		t.Fatal("global cap not saturated")
+	}
+	// Another owner never evicts ordinary peers when the reserved slots
+	// are occupied by current owners; reclaim is only for stale capacity.
+	acquire(ownerUID, false)
+
+	// Revoking a previously admitted owner's role must not leave a stale
+	// reserve claim. A current owner can reclaim capacity, but not the
+	// demoted UID. Removing/re-enrolling is likewise resolved live.
+	if _, err := owner.SetMemberRoles(second.HumanID, []string{vault.RoleAuditor}, vault.OwnerGrantsRevoke); err != nil {
+		t.Fatal(err)
+	}
+	owners, err = s.ActiveOrgOwnerUIDs()
+	if err != nil || owners[secondUID] || !owners[ownerUID] {
+		t.Fatalf("demoted UID retained owner priority: %v %v", owners, err)
+	}
+	acquire(4999, false)
+	for i := 0; i < humanOwnerReserve; i++ {
+		acquire(ownerUID, true)
+	}
+	if len(a.slots) != maxHumanGlobalConns {
+		t.Fatal("owner reclaimed without maintaining cap")
+	}
+	if err := owner.RemoveMember(second.HumanID, ""); err != nil {
+		t.Fatal(err)
+	}
+	owners, err = s.ActiveOrgOwnerUIDs()
+	if err != nil || owners[secondUID] {
+		t.Fatalf("removed UID retained owner priority: %v %v", owners, err)
+	}
+	acquire(secondUID, false)
+}
+
+func TestOrgLockedAdmissionReclaimsOnlyIdle(t *testing.T) {
+	a := newOrgHumanAdmission()
+	acquire := func(uid uint32, want bool) net.Conn {
+		t.Helper()
+		c, p := net.Pipe()
+		t.Cleanup(func() { _ = c.Close(); _ = p.Close() })
+		if got := a.acquire(c, uid, nil, true); got != want {
+			t.Fatalf("locked UID %d admission = %v, want %v", uid, got, want)
+		}
+		return c
+	}
+	var all []net.Conn
+	for i := 0; i < maxHumanGlobalConns; i++ {
+		all = append(all, acquire(uint32(4000+i/maxHumanPerUIDConns), true))
+	}
+	acquire(4000, false) // per-UID cap remains in force even before unlock
+	if !a.request(all[0], true) {
+		t.Fatal("could not mark active unlock request")
+	}
+	incoming := acquire(4999, true)
+	if _, ok := a.slots[all[0]]; !ok {
+		t.Fatal("evicted active unlock request")
+	}
+	if _, ok := a.slots[all[1]]; ok {
+		t.Fatal("did not reclaim oldest idle connection")
+	}
+	if a.request(all[1], true) {
+		t.Fatal("evicted socket still allowed a request")
+	}
+	a.release(all[1]) // stale handler exit must not decrement another slot
+	if len(a.slots) != maxHumanGlobalConns {
+		t.Fatal("global count changed after stale release")
+	}
+	for c := range a.slots {
+		if !a.request(c, true) {
+			t.Fatal("active slot lost")
+		}
+	}
+	acquire(4998, false) // full active pool is never evicted
+	if _, ok := a.slots[incoming]; !ok {
+		t.Fatal("incoming active slot was evicted")
 	}
 }

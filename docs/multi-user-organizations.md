@@ -29,6 +29,22 @@ independent broker processes, keys, vaults, witnesses, and socket trees.
 Non-owner members and agents **never** receive the vault passphrase, DEK, or
 read/write access to vault, witness, or broker configuration files.
 
+### Bounded admission
+
+Human connections remain capped at 32 globally and four per kernel-verified UID.
+Four slots are reserved from non-owner saturation while the vault is unlocked,
+using live verified owner membership rather than any caller-provided role. If a
+former owner's idle or active connection occupies capacity, new owner admission
+can close that connection; each operation still rechecks live membership and
+authority.
+
+Before an initially locked vault is unlocked, owner roles are encrypted and no
+peer is privileged based on the static socket map. Locked peers have one
+deadline-bounded request, and a new verified peer can reclaim the oldest idle
+connection at saturation (never an active unlock attempt). The passphrase and
+live owner membership must both verify; pacing and serialized unlock attempts
+remain in force.
+
 ## 2. Provisioning a new organization
 
 Run host provisioning as `root`:

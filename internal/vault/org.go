@@ -331,6 +331,26 @@ func (s *Session) OrgInfo() (orgID, vaultID string, isOrg bool) {
 	return s.org.OrgID, s.id, true
 }
 
+// ActiveOrgOwnerUIDs returns a live, witness-verified owner set for broker
+// admission only. It is not exposed through the human wire protocol and never
+// substitutes for authorization in the HumanPrincipal operations.
+func (s *Session) ActiveOrgOwnerUIDs() (map[uint32]bool, error) {
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
+	defer s.end()
+	if s.org == nil {
+		return nil, ErrDenied
+	}
+	owners := make(map[uint32]bool)
+	for _, member := range s.org.Members {
+		if memberHasRole(member, RoleOwner) {
+			owners[member.OSUID] = true
+		}
+	}
+	return owners, nil
+}
+
 // AgentIDForOSUID resolves an active agent bound to osUID in an organizational
 // vault. Returns ("", false, nil) if no active agent carries that OS UID.
 func (s *Session) AgentIDForOSUID(osUID uint32) (string, bool, error) {
