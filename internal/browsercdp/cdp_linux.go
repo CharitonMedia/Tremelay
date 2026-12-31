@@ -52,8 +52,8 @@ type Runner struct {
 	MaxSingleResponseBytes int64
 	MaxTotalProxyBytes     int64
 	MaxProxyTunnels        int
-	TestNSSDBDir           string // test-only prebuilt NSS DB dir holding disposable test CA
-	TestBeforeSubmitHook   func() // test-only hook fired after fill and before POST release
+	TestNSSDBDir           string                           // test-only prebuilt NSS DB dir holding disposable test CA
+	TestBeforeSubmitHook   func()                           // test-only hook fired after fill and before POST release
 	TestDiagf              func(format string, args ...any) // test-only fixed-step diagnostic logger (never logs secrets)
 }
 
@@ -93,12 +93,8 @@ func (r *Runner) CleanupOrphans() error {
 		return nil
 	}
 	r.mu.Lock()
-	active := make(map[string]bool, len(r.activeDirs))
-	for k, v := range r.activeDirs {
-		active[k] = v
-	}
-	r.mu.Unlock()
-	return RecoverOrphanedProfiles(r.cfg.ProfileRoot, r.brokerUID, active)
+	defer r.mu.Unlock()
+	return RecoverOrphanedProfiles(r.cfg.ProfileRoot, r.brokerUID, r.activeDirs)
 }
 
 func (r *Runner) navTimeout() time.Duration {
@@ -136,6 +132,23 @@ func (r *Runner) maxProxyTunnels() int {
 	return MaxProxyTunnels
 }
 
+// createProfile registers a new profile before a concurrent orphan sweep can see it.
+func (r *Runner) createProfile(profileDir string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := os.Mkdir(profileDir, 0o700); err != nil {
+		return err
+	}
+	for _, sub := range []string{"t", "xdg-config", "xdg-cache", "xdg-data", "xdg-run"} {
+		if err := os.Mkdir(filepath.Join(profileDir, sub), 0o700); err != nil {
+			_ = os.RemoveAll(profileDir)
+			return err
+		}
+	}
+	r.activeDirs[profileDir] = true
+	return nil
+}
+
 // RunLogin executes the 6-stage lockstep browser login defined in ADR 0040.
 func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (vault.BrowserRunResult, error) {
 	if r == nil {
@@ -158,18 +171,9 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 	runName := runDirPrefix + hex.EncodeToString(randID[:])
 	profileDir := filepath.Join(r.cfg.ProfileRoot, runName)
 	metaPath := profileDir + ".meta"
-	if err := os.Mkdir(profileDir, 0o700); err != nil {
+	if err := r.createProfile(profileDir); err != nil {
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 	}
-	for _, sub := range []string{"t", "xdg-config", "xdg-cache", "xdg-data", "xdg-run"} {
-		if err := os.Mkdir(filepath.Join(profileDir, sub), 0o700); err != nil {
-			_ = os.RemoveAll(profileDir)
-			return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
-		}
-	}
-	r.mu.Lock()
-	r.activeDirs[profileDir] = true
-	r.mu.Unlock()
 
 	var cmd *exec.Cmd
 	var proxy *egressProxy
@@ -524,6 +528,7 @@ func (r *Runner) driveCDP(
 		submitReqCount  int
 		submitReleased  bool
 		submitStatus    int
+		submitNetworkID string
 		navSecState     string
 		reqBytes        = map[string]int64{}
 		abortErr        error
@@ -724,14 +729,34 @@ func (r *Runner) driveCDP(
 							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
 						}
 					}
+				case "Network.loadingFinished":
+					var p struct {
+						RequestID string `json:"requestId"`
+					}
+					if json.Unmarshal(ev.Params, &p) == nil {
+						stMu.Lock()
+						if submitNetworkID != "" && p.RequestID == submitNetworkID {
+							select {
+							case submitRespCh <- submitStatus:
+							default:
+							}
+						}
+						stMu.Unlock()
+					}
 				case "Network.loadingFailed":
 					var p struct {
+						RequestID string `json:"requestId"`
 						Type      string `json:"type"`
 						ErrorText string `json:"errorText"`
 					}
-					if json.Unmarshal(ev.Params, &p) == nil && p.Type == "Document" {
-						if strings.Contains(p.ErrorText, "ERR_CERT_") || strings.Contains(p.ErrorText, "ERR_SSL_") {
+					if json.Unmarshal(ev.Params, &p) == nil {
+						stMu.Lock()
+						isSubmit := submitNetworkID != "" && p.RequestID == submitNetworkID
+						stMu.Unlock()
+						if p.Type == "Document" && (strings.Contains(p.ErrorText, "ERR_CERT_") || strings.Contains(p.ErrorText, "ERR_SSL_")) {
 							triggerAbort("denied_destination", vault.ErrDeniedDestination)
+						} else if isSubmit {
+							triggerAbort("upstream_error", vault.ErrBrowserUpstream)
 						}
 					}
 				case "Fetch.authRequired":
@@ -769,6 +794,7 @@ func (r *Runner) driveCDP(
 				case "Fetch.requestPaused":
 					var p struct {
 						RequestID string `json:"requestId"`
+						NetworkID string `json:"networkId"`
 						FrameID   string `json:"frameId"`
 						Request   struct {
 							URL     string            `json:"url"`
@@ -828,12 +854,14 @@ func (r *Runner) driveCDP(
 							}
 							stMu.Lock()
 							ph := curPhase
-							if ph == phaseSubmitting && p.ResourceType == "Document" && p.Request.URL == tpl.ActionURL {
-								submitStatus = p.ResponseStatusCode
-								select {
-								case submitRespCh <- p.ResponseStatusCode:
-								default:
+							if ph == phaseSubmitting && p.ResourceType == "Document" && p.Request.Method == http.MethodPost && p.Request.URL == tpl.ActionURL {
+								if p.NetworkID == "" {
+									stMu.Unlock()
+									failReq("BlockedByClient", "upstream_error", vault.ErrBrowserUpstream)
+									return
 								}
+								submitNetworkID = p.NetworkID
+								submitStatus = p.ResponseStatusCode
 							}
 							stMu.Unlock()
 							_ = cdp.call(evCtx, fetchSID, "Fetch.continueResponse", map[string]any{"requestId": p.RequestID}, nil)
@@ -1185,7 +1213,8 @@ func (r *Runner) driveCDP(
 		return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrDeniedMalformed
 	}
 
-	// Wait for the single permitted POST response (zero implicit retry on timeout/crash!).
+	// Wait for the single permitted POST response body to finish, even without a
+	// success marker (zero implicit retry on timeout/crash!).
 	var status int
 	select {
 	case status = <-submitRespCh:

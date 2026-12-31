@@ -222,20 +222,20 @@ func newRealRunner(t *testing.T, bin string, nssDir string) (*Runner, string) {
 
 func baseTemplate(host string) vault.BrowserLoginTemplate {
 	return vault.BrowserLoginTemplate{
-		ID:                strings.Repeat("a", 32),
-		Revision:          1,
-		Label:             "fixture-login",
-		LoginURL:          "https://" + host + "/signin",
-		ActionURL:         "https://" + host + "/session",
-		Method:            "POST",
-		Enctype:           vault.BrowserLoginEnctypeForm,
-		FormID:            "login-form",
-		Username:          "svc-bot",
-		UsernameFieldID:   "user",
-		PasswordFieldID:   "pass",
-		SubmitControlID:   "submit-btn",
-		SuccessStatus:     []int{200},
-		SuccessElementID:  "ok-banner",
+		ID:               strings.Repeat("a", 32),
+		Revision:         1,
+		Label:            "fixture-login",
+		LoginURL:         "https://" + host + "/signin",
+		ActionURL:        "https://" + host + "/session",
+		Method:           "POST",
+		Enctype:          vault.BrowserLoginEnctypeForm,
+		FormID:           "login-form",
+		Username:         "svc-bot",
+		UsernameFieldID:  "user",
+		PasswordFieldID:  "pass",
+		SubmitControlID:  "submit-btn",
+		SuccessStatus:    []int{200},
+		SuccessElementID: "ok-banner",
 	}
 }
 
@@ -655,6 +655,51 @@ func TestBrowserLoginIndividualResponseSizeLimitAndTimeout(t *testing.T) {
 		}
 		assertProfileRootEmpty(t, profRoot)
 	})
+
+	// A POST receipt without a DOM success marker still requires all body bytes.
+	for _, tc := range []struct {
+		name  string
+		bytes int
+	}{
+		{"post_without_marker_small_body", 1024},
+		{"post_without_marker_oversize_body", MaxSingleResponseBytes + 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				if r.URL.Path == "/signin" {
+					_, _ = io.WriteString(w, standardLoginHTML("/session", "POST", ""))
+					return
+				}
+				posts.Add(1)
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				// Give the client headers but not the body; no Content-Length.
+				time.Sleep(200 * time.Millisecond)
+				_, _ = w.Write(bytes.Repeat([]byte("C"), tc.bytes))
+			}))
+			runner, profRoot := newRealRunner(t, bin, pki.nssDBDir)
+			tpl := baseTemplate(host)
+			tpl.SuccessElementID = ""
+			res, err := runner.RunLogin(context.Background(), vault.BrowserRunRequest{
+				Template: tpl, ApprovedHost: host, ApprovedPort: "443",
+				PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t),
+				DialContext: dialServer(srv),
+			}, func() error { return nil })
+			if tc.bytes > MaxSingleResponseBytes {
+				if !errors.Is(err, vault.ErrBrowserUpstream) || res.AuditCode != "upstream_error" {
+					t.Fatalf("expected oversized POST response refusal, got err=%v res=%+v", err, res)
+				}
+			} else if err != nil || res.Outcome != vault.BrowserOutcomeSubmitted {
+				t.Fatalf("small POST response did not complete: err=%v res=%+v", err, res)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("expected exactly one POST, got %d", posts.Load())
+			}
+			assertProfileRootEmpty(t, profRoot)
+		})
+	}
 
 	// 3. Submit timeout with ZERO implicit retry after ambiguous POST (BR-08).
 	t.Run("submit_timeout_no_retry", func(t *testing.T) {

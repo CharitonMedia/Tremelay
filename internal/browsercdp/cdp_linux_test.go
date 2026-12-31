@@ -94,14 +94,14 @@ func generateTestTLSConfig(t *testing.T, host string) (*tls.Config, *x509.CertPo
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: host},
-		DNSNames:     []string{host},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: host},
+		DNSNames:              []string{host},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -291,6 +291,26 @@ func TestBrowserLimitsAndOrphanCrashRecovery(t *testing.T) {
 	}
 	if _, err := os.Stat(activeDir); err != nil {
 		t.Fatalf("active profile dir was erroneously removed: %v", err)
+	}
+}
+
+func TestConcurrentProfileCreationSurvivesOrphanSweep(t *testing.T) {
+	r := &Runner{cfg: Config{ProfileRoot: t.TempDir()}, brokerUID: uint32(os.Geteuid()), activeDirs: map[string]bool{}}
+	for i := 0; i < 20; i++ {
+		profile := filepath.Join(r.cfg.ProfileRoot, fmt.Sprintf("run-%012x", i))
+		created := make(chan error, 1)
+		swept := make(chan error, 1)
+		go func() { created <- r.createProfile(profile) }()
+		go func() { swept <- r.CleanupOrphans() }()
+		if err := <-created; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-swept; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(profile, "xdg-run")); err != nil {
+			t.Fatalf("live profile removed by concurrent sweep: %v", err)
+		}
 	}
 }
 
