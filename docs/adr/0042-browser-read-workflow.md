@@ -1,6 +1,6 @@
 # ADR 0042: Constrained browser read workflow after login
 
-Status: **Proposed — Phase A design and acceptance contract only.** No product implementation is authorized by this draft. Acceptance requires independent review of this ADR before Phase B.
+Status: **Accepted — Phase A design and WF-01–WF-07 acceptance contract locked.** Independent supervising design review and automated Codex review cleared the proposed design at `5f06b71ac503242df19951ee345588027d341690`. Phase B must follow the locked contract, starting with the feasibility gate below. This PR contains design documentation only.
 
 Issue: [#58](https://github.com/CharitonMedia/Tremelay/issues/58), Wave 2b (BR-D5 follow-on).  
 Baseline: main `d15f013ff08211223ccca61edd142cac0bbb50a5` (includes merged PR #179 / ADR 0040). ADR 0041 is reserved by PR #180. [Prior planning note](https://github.com/CharitonMedia/Tremelay/issues/58#issuecomment-8262846444).
@@ -49,7 +49,7 @@ Use existing mature dependencies and security primitives, and existing capabilit
 
 Invariants 1, 2, 3, 4, 5/5A, 6/6A, 7, 10, 11, 12, and 13 remain in force. Trust boundaries: the administrator enrolls the workflow/grant (1); the agent can request only the exact operation (2); the existing control plane manages encrypted definitions (3/5); the isolated broker retains browser custody (4); audit/witness and risk notification are secret-free (6/7); only the explicitly enrolled destination receives authorized network effects (8). Threats addressed include scope escalation, secret extraction and reflection, replay, destination confusion, abusive repetition, audit tampering, and unauthorized disclosure. Existing threat model limits are not weakened.
 
-## Proposed acceptance contract (WF-01 through WF-07)
+## Locked acceptance contract (WF-01 through WF-07)
 
 All fixtures are disposable and use unique high-entropy **synthetic** sentinels. No real credentials, external production account, or production deployment. Tests must exercise the shipping isolated broker/capability entry point, not merely a mock evaluator.
 
@@ -65,4 +65,4 @@ All fixtures are disposable and use unique high-entropy **synthetic** sentinels.
 
 ## Review gate
 
-Phase A review checks this proposed trust boundary, scope, and test contract. Phase B must implement only the accepted contract, coordinate ADR/wire IDs against current main, follow AGENTS.md's three-cycle supervisor rule, and produce exact-head independent review and CI evidence. Issue #58 stays open pending implementation and acceptance. This design does not alter ADR 0040 or authorize product implementation.
+Phase A acceptance locks this trust boundary, scope, and test contract. Phase B starts with a feasibility gate against real patched Chromium and disposable synthetic fixtures: demonstrate a single verified login-origin TLS connection through the one allowed CONNECT tunnel and prove continuity before the cookie-bearing GET; a different/reconnected/unverified connection must be rejected before it carries any cookie-bearing request. A post-wire certificate substitution, response-time pin check, interception, or ignored certificate error is not acceptable evidence. If this binding cannot be demonstrated, stop the affected implementation, fail closed, and return for independent design reassessment rather than relaxing the contract. Phase B must implement only the accepted contract, coordinate ADR/wire IDs against current main, follow AGENTS.md's three-cycle supervisor rule, and produce exact-head independent review and CI evidence. Issue #58 stays open pending implementation and acceptance. This ADR does not alter ADR 0040; its design-only PR includes no production implementation.
