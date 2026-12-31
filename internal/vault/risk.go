@@ -322,6 +322,15 @@ func baseClass(ev auditEvent) Classification {
 	if noticeAction(ev.Action) {
 		return Classification{Class: ClassNotice, Severity: SeverityInfo}
 	}
+	// Organizational human RBAC denials are expected, not evidence of
+	// corrupt health/rotation audit rows. Preserve legacy and agent replay
+	// classifications by limiting this exception to the applicable v7 actions.
+	if ev.V == auditOrgVersion && (healthAction(ev.Action) || ev.Action == actionRotate) {
+		if ev.Result == resultDeniedRole || ev.Result == resultDeniedMember ||
+			(ev.Action == actionRotate && ev.Result == resultDeniedAuthority) {
+			return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
+		}
+	}
 	if healthAction(ev.Action) {
 		switch ev.Result {
 		case resultAllowed, resultUnchanged:

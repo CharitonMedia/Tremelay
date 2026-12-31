@@ -203,3 +203,86 @@ func TestOrgRejectActionAuditsWireValidationFailures(t *testing.T) {
 		t.Fatalf("VerifyAuditInSession: %+v, %v", v, err)
 	}
 }
+
+// Organizational role/member denials are auditable low-severity results, not
+// false tamper alerts. Legacy and unrelated attack classes stay unchanged.
+func TestOrgCredentialDenialClassificationAndNotifications(t *testing.T) {
+	low := Classification{ClassExpectedDenial, SeverityLow}
+	for _, action := range []string{actionReplace, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy, actionRotate} {
+		for _, result := range []string{resultDeniedRole, resultDeniedMember} {
+			ev := auditEvent{V: auditOrgVersion, Action: action, Result: result}
+			if got := baseClass(ev); got != low || got.alert() {
+				t.Fatalf("%s/%s incorrectly classified as %+v", action, result, got)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		ev   auditEvent
+		want Classification
+	}{
+		{auditEvent{V: auditOrgVersion, Action: actionRotate, Result: resultDeniedAuthority}, low},
+		{auditEvent{V: auditOrgVersion, Action: actionRotate, Result: resultDeniedSSRF}, Classification{ClassSSRF, SeverityCritical}},
+		{auditEvent{V: auditOrgVersion, Action: actionRotate, Result: resultDeniedRedirect}, Classification{ClassRedirectEscape, SeverityCritical}},
+		{auditEvent{V: auditOrgVersion, Action: actionRotate, Result: resultDeniedOrigin}, Classification{ClassOriginMismatch, SeverityHigh}},
+		{auditEvent{V: auditOrgVersion, Action: actionRotate, Result: "unexpected"}, Classification{ClassAuditTamper, SeverityCritical}},
+		{auditEvent{V: auditHealthVersion, Action: actionReplace, Result: resultDeniedRole}, Classification{ClassAuditTamper, SeverityCritical}},
+		{auditEvent{V: auditOrgVersion, Action: actionBroker, Result: resultDeniedAuthority}, Classification{ClassReplay, SeverityHigh}},
+		{auditEvent{V: auditOrgVersion, Action: actionDBQuery, Result: resultDeniedAuthority}, Classification{ClassReplay, SeverityHigh}},
+		{auditEvent{V: auditOrgVersion, Action: actionAuthorize, Result: resultDeniedSecret}, Classification{ClassSecretProbe, SeverityHigh}},
+	} {
+		if got := baseClass(tc.ev); got != tc.want {
+			t.Fatalf("%s/%s got %+v want %+v", tc.ev.Action, tc.ev.Result, got, tc.want)
+		}
+	}
+
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+	rec, err := owner.EnrollMember(OrgMemberSpec{Label: "auditor", OSUID: 3002, OSGID: 3002, Roles: []string{RoleAuditor}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud := env.human(rec.OSUID)
+	cred, err := owner.PutCredential("fixture", "api_key", []byte("synthetic-"+randHex(t, 16)), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The actual HumanPrincipal operations produce valid v7 role denial rows.
+	if _, err := aud.ReplaceCredential(cred.ID, []byte("synthetic replacement"), LifecycleOptions{}); !errors.Is(err, ErrDeniedRole) {
+		t.Fatalf("replace denial: %v", err)
+	}
+	if _, err := aud.RotationStatus(cred.ID); !errors.Is(err, ErrDeniedRole) {
+		t.Fatalf("rotate denial: %v", err)
+	}
+	if err := owner.RemoveMember(rec.HumanID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aud.RotationStatus(cred.ID); !errors.Is(err, ErrDeniedMember) {
+		t.Fatalf("removed rotate denial: %v", err)
+	}
+	rows, err := owner.AuditHistory(AuditFilter{ActorID: rec.HumanID, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denials := 0
+	for _, row := range rows {
+		if row.Result == resultDeniedRole || row.Result == resultDeniedMember {
+			denials++
+			if row.Class != ClassExpectedDenial || row.Severity != SeverityLow {
+				t.Fatalf("stored denial mislabeled: %+v", row)
+			}
+		}
+	}
+	if denials != 3 {
+		t.Fatalf("got %d denials, want 3", denials)
+	}
+	n, err := env.s.DeliverPendingBatch(func([]Notification) error {
+		t.Fatal("ordinary RBAC denial produced a notification")
+		return nil
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("unexpected notification batch: n=%d err=%v", n, err)
+	}
+	if _, err := owner.VerifyAuditInSession(); err != nil {
+		t.Fatal(err)
+	}
+}
