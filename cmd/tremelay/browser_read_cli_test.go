@@ -58,7 +58,7 @@ func TestBrowserReadCLIWorkflowAndWitness(t *testing.T) {
 	if e := json.Unmarshal([]byte(tplRaw), &tpl); e != nil {
 		t.Fatal(e)
 	}
-	definition, _ := json.Marshal(vault.BrowserWorkflow{TemplateID: tpl.ID, TemplateRev: tpl.Revision, ResultURL: "https://login.trusted.example/read", Fields: []vault.BrowserReadField{{Key: "active", ElementID: "active", Kind: "boolean"}}})
+	definition, _ := json.Marshal(map[string]any{"template_id": tpl.ID, "template_rev": tpl.Revision, "result_url": "https://login.trusted.example/read", "fields": []vault.BrowserReadField{{Key: "active", ElementID: "active", Kind: "boolean"}}})
 	wfRaw := must("browser", "workflow", "create", "--path", v, "--witness", w, "--definition", string(definition))
 	var wf vault.BrowserWorkflow
 	if e := json.Unmarshal([]byte(wfRaw), &wf); e != nil || wf.Revision != 1 || wf.ID == "" {

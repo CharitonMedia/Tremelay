@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -99,7 +100,7 @@ func (s *Session) SetBrowserReadEnabled(enabled bool) error {
 	}
 	defer s.end()
 	if enabled {
-		if s.org != nil || s.witness == "" || s.browserRunner == nil {
+		if runtime.GOOS != "linux" || s.org != nil || s.witness == "" || s.browserRunner == nil {
 			return ErrBrowserUnsupported
 		}
 		if _, ok := s.browserRunner.(BrowserReadRunner); !ok {
@@ -110,7 +111,7 @@ func (s *Session) SetBrowserReadEnabled(enabled bool) error {
 	return nil
 }
 func (s *Session) browserReadAvailable() bool {
-	return s.org == nil && s.witness != "" && s.browserReadEnabled && s.browserRunner != nil
+	return runtime.GOOS == "linux" && s.org == nil && s.witness != "" && s.browserReadEnabled && s.browserRunner != nil
 }
 func (s *Session) SaveBrowserWorkflow(id string, w BrowserWorkflow) (BrowserWorkflow, error) {
 	if err := s.begin(); err != nil {
@@ -221,6 +222,11 @@ func validateWorkflowsStored(doc document) error {
 			return ErrCorrupt
 		}
 		seen[w.ID] = true
+		for _, tpl := range doc.BrowserTemplates {
+			if tpl.ID == w.TemplateID && (w.TemplateRev > tpl.Revision || w.TemplateRev == tpl.Revision && !workflowMatchesTemplate(w, tpl)) {
+				return ErrCorrupt
+			}
+		}
 	}
 	return nil
 }
@@ -280,6 +286,11 @@ func validateReadGrantStored(doc document, g grantRecord) error {
 	if doc.OrgCustody != nil || !doc.WitnessRequired || safeID(g.WorkflowID) == "" || g.WorkflowRev == 0 || g.BrowserCredGen == 0 {
 		return ErrCorrupt
 	}
+	for _, c := range doc.Credentials {
+		if c.ID == g.CredentialID && g.BrowserCredGen > c.Gen {
+			return ErrCorrupt
+		}
+	}
 	for _, w := range doc.BrowserWorkflows {
 		if w.ID == g.WorkflowID && (g.WorkflowRev > w.Revision || g.WorkflowRev == w.Revision && (g.TemplateID != w.TemplateID || g.TemplateRev != w.TemplateRev)) {
 			return ErrCorrupt
@@ -326,12 +337,39 @@ func ParseBrowserWorkflowDefinition(raw []byte) (BrowserWorkflow, error) {
 	if len(raw) == 0 || len(raw) > 16384 || checkJSONNoDuplicateKeys(raw) != nil {
 		return w, ErrInvalid
 	}
+	// encoding/json matches struct keys case-insensitively; explicitly check
+	// the exact enrollment grammar before the typed decode.
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(raw, &keys) != nil || len(keys) != 4 {
+		return w, ErrInvalid
+	}
+	for _, key := range []string{"template_id", "template_rev", "result_url", "fields"} {
+		if _, ok := keys[key]; !ok {
+			return w, ErrInvalid
+		}
+	}
+	var fields []map[string]json.RawMessage
+	if json.Unmarshal(keys["fields"], &fields) != nil || len(fields) < 1 || len(fields) > 8 {
+		return w, ErrInvalid
+	}
+	for _, f := range fields {
+		if len(f) < 3 || len(f) > 4 {
+			return w, ErrInvalid
+		}
+		for _, key := range []string{"key", "element_id", "kind"} {
+			if _, ok := f[key]; !ok {
+				return w, ErrInvalid
+			}
+		}
+		if len(f) == 4 {
+			if _, ok := f["enum"]; !ok {
+				return w, ErrInvalid
+			}
+		}
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&w) != nil || dec.Decode(new(any)) != io.EOF {
-		return BrowserWorkflow{}, ErrInvalid
-	}
-	if w.ID != "" || w.Revision != 0 {
 		return BrowserWorkflow{}, ErrInvalid
 	}
 	return w, nil

@@ -846,12 +846,9 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 		DialContext:  s.dial,
 	}
 
-	var sentinel []byte
 	if wf != nil {
 		copyWorkflow := cloneWorkflow(*wf)
 		runReq.Workflow = &copyWorkflow
-		sentinel = append([]byte(nil), secret...)
-		defer wipe(sentinel)
 	}
 	var runRes BrowserRunResult
 	var runErr error
@@ -867,7 +864,7 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 		if runCtx.Err() != nil || runRes.Outcome != BrowserOutcomeSubmitted || runRes.StatusCode != 200 {
 			runErr = ErrBrowserUpstream
 		} else {
-			readRaw, runErr = projectWorkflow(*wf, runRes.ReadFields, sentinel)
+			readRaw, runErr = projectWorkflow(*wf, runRes.ReadFields, secret)
 			if runErr == nil && s.redactor.Redact(string(readRaw)) != string(readRaw) {
 				readRaw = nil
 				runErr = ErrBrowserUpstream

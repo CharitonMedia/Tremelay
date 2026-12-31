@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -55,6 +56,9 @@ func readHandle(t *testing.T, a *AgentCapability) ([32]byte, bool) {
 	return [32]byte{}, false
 }
 func TestBrowserReadHandleWitnessAndFinalRevocation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("execution is Linux-only")
+	}
 	s, path, pass, agent, cred, tpl, _, sentinel, _ := setupBrowserVault(t, true)
 	w := testReadWorkflow(t, s, tpl)
 	g, e := s.IssueGrant(GrantSpec{AgentID: agent.ID, CredentialID: cred.ID, Operations: []string{OpBrowserRead}, WorkflowID: w.ID, Resource: tpl.LoginURL, ExpiresAt: time.Now().Add(time.Hour)})
@@ -140,6 +144,9 @@ func TestBrowserReadWorkflowStrictValidation(t *testing.T) {
 }
 
 func testReadAdapter(t *testing.T, s *Session, agent Agent, cred Credential, tpl BrowserLoginTemplate, w BrowserWorkflow) (*AgentCapability, *stubReadRunner, Grant, [32]byte) {
+	if runtime.GOOS != "linux" {
+		t.Skip("execution is Linux-only")
+	}
 	t.Helper()
 	g, e := s.IssueGrant(GrantSpec{AgentID: agent.ID, CredentialID: cred.ID, Operations: []string{OpBrowserRead}, WorkflowID: w.ID, Resource: tpl.LoginURL, ExpiresAt: time.Now().Add(time.Hour)})
 	if e != nil {
@@ -384,5 +391,18 @@ func TestBrowserReadRevokedAfterCompletionBeforeHandoff(t *testing.T) {
 	resp, e := decodeCapResponse(raw)
 	if !called || e != nil || resp.read != nil || resp.code != capDeniedRevoked {
 		t.Fatalf("final release not rechecked: %s %v", resp.code, e)
+	}
+}
+
+func TestBrowserReadUnsupportedPlatform(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("non-Linux platform gate")
+	}
+	s, _, _, _, _, _, _, _, _ := setupBrowserVault(t, true)
+	if err := s.SetBrowserRunner(&stubReadRunner{}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBrowserReadEnabled(true); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("unsupported platform enabled: %v", err)
 	}
 }
