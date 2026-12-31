@@ -293,6 +293,9 @@ type document struct {
 	// WitnessRequired marks a hardened vault bound to an independent rollback
 	// witness (ADR 0034). Legacy unlock and unwitnessed restore fail closed.
 	WitnessRequired bool `json:"witness_required,omitempty"`
+	// BrowserTemplates stores human-enrolled versioned login form templates
+	// (ADR 0040). Older binaries fail closed on unknown fields.
+	BrowserTemplates []BrowserLoginTemplate `json:"browser_templates,omitempty"`
 }
 
 // Session is an unlocked vault. Lock zeroes the master key and cached secrets.
@@ -300,16 +303,17 @@ type Session struct {
 	path string
 	// file identifies the file opened at path, so a later replacement of
 	// that path can be told from a transient read failure.
-	file            os.FileInfo
-	id              string
-	dek             []byte
-	witness         string
-	witnessRequired bool
-	header          fileHeader
-	creds           []credential
-	agents          []agentRecord
-	grants          []grantRecord
-	audit           []auditEvent
+	file             os.FileInfo
+	id               string
+	dek              []byte
+	witness          string
+	witnessRequired  bool
+	header           fileHeader
+	creds            []credential
+	agents           []agentRecord
+	grants           []grantRecord
+	browserTemplates []BrowserLoginTemplate
+	audit            []auditEvent
 	// base is the last archived audit row, nil until an archive. audit[0]
 	// follows it.
 	base     *auditBase
@@ -381,6 +385,14 @@ type Session struct {
 	// credential is copied. It cannot turn a denial into an allow.
 	// Production leaves it nil. See ADR 0006.
 	abuseGuard func(AbuseDecision) error
+	// browserRunner and browserSem are process-local isolated browser login
+	// hooks set only when --enable-browser-login-prototype is active (ADR 0040).
+	browserRunner BrowserRunner
+	browserSem    chan struct{}
+	// sessionCtx / sessionCancel cancel long-running external broker operations
+	// immediately on Session.Lock() or retirement (ADR 0040, BR-08).
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
 	// detection is the encrypted mirror of broker-denial counts. The audit
 	// chain is authoritative; a mirror that disagrees fails closed.
 	detection detectionState
@@ -617,10 +629,11 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 		id:              header.ID,
 		dek:             dek,
 		header:          header,
-		creds:           doc.Credentials,
-		agents:          doc.Agents,
-		grants:          doc.Grants,
-		audit:           events,
+		creds:            doc.Credentials,
+		agents:           doc.Agents,
+		grants:           doc.Grants,
+		browserTemplates: doc.BrowserTemplates,
+		audit:            events,
 		base:            doc.AuditBase,
 		detection:       doc.Detection,
 		denials:         idx,
@@ -653,7 +666,23 @@ func (s *Session) Lock() {
 	s.lockLocked()
 }
 
+func (s *Session) lifecycleContextLocked() context.Context {
+	if s.sessionCtx == nil {
+		s.sessionCtx, s.sessionCancel = context.WithCancel(context.Background())
+	}
+	return s.sessionCtx
+}
+
+func (s *Session) cancelLifecycleLocked() {
+	if s.sessionCancel != nil {
+		s.sessionCancel()
+		s.sessionCancel = nil
+		s.sessionCtx = nil
+	}
+}
+
 func (s *Session) lockLocked() {
+	s.cancelLifecycleLocked()
 	wipe(s.dek)
 	s.dek = nil
 	for i := range s.creds {
@@ -665,6 +694,9 @@ func (s *Session) lockLocked() {
 	s.creds = nil
 	s.agents = nil
 	s.grants = nil
+	s.browserTemplates = nil
+	s.browserRunner = nil
+	s.browserSem = nil
 	s.audit = nil
 	s.detection = detectionState{}
 	s.denials = nil
@@ -889,6 +921,7 @@ func (s *Session) adoptLocked() error {
 // rollback, custody failure, or missing witness.
 func (s *Session) adoptWithWitnessLocked() error {
 	retire := func(err error) error {
+		s.cancelLifecycleLocked()
 		s.wipeOAuthCacheLocked()
 		s.cancelAllActiveDB()
 		s.defunct = true
@@ -982,6 +1015,7 @@ func (s *Session) fileReplaced() bool {
 // than leaving it serving unverified state.
 func (s *Session) reloadLocked() error {
 	fail := func(err error) error {
+		s.cancelLifecycleLocked()
 		s.wipeOAuthCacheLocked()
 		s.cancelAllActiveDB()
 		s.defunct = true
@@ -1048,6 +1082,7 @@ func (s *Session) reloadLocked() error {
 	s.reconcileOAuthCacheLocked()
 	s.agents = doc.Agents
 	s.grants = doc.Grants
+	s.browserTemplates = doc.BrowserTemplates
 	s.reconcileActiveDBLocked()
 	s.audit = events
 	s.base = doc.AuditBase
@@ -1281,7 +1316,15 @@ func (s *Session) commitBatchWrapNoWitness(events []auditEvent, creds []credenti
 	return s.commitBatchWrapInner(events, creds, agents, grants, withResp, policy, wrap, rot, cut, onFile, false)
 }
 
+func (s *Session) commitTemplates(ev auditEvent, templates []BrowserLoginTemplate) error {
+	return s.commitBatchWrapTemplates([]auditEvent{ev}, s.creds, s.agents, s.grants, templates, true, nil, nil, nil, nil, nil, false)
+}
+
 func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
+	return s.commitBatchWrapTemplates(events, creds, agents, grants, s.browserTemplates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+}
+
+func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, templates []BrowserLoginTemplate, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
 	if s == nil || s.db == nil || len(s.dek) != keyLen {
 		return ErrUnauthenticated
 	}
@@ -1336,7 +1379,8 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 	}
 	tip := events[len(events)-1]
 	plain, err := json.Marshal(document{
-		Credentials: creds, Agents: agents, Grants: grants, Detection: det, HealthPolicy: pol,
+		Credentials: creds, Agents: agents, Grants: grants, BrowserTemplates: templates,
+		Detection: det, HealthPolicy: pol,
 		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase, WitnessRequired: s.witnessRequired,
 	})
 	if err != nil {
@@ -1526,6 +1570,7 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 	s.creds = creds
 	s.agents = agents
 	s.grants = grants
+	s.browserTemplates = templates
 	s.reconcileActiveDBLocked()
 	s.detection = det
 	s.denials = nextDenials
@@ -1721,6 +1766,9 @@ func cloneTime(t *time.Time) *time.Time {
 
 func validateDocument(doc document) error {
 	if err := validateStored(doc.Credentials); err != nil {
+		return err
+	}
+	if err := validateBrowserTemplatesStored(doc.BrowserTemplates); err != nil {
 		return err
 	}
 	if err := validateAgentsAndGrants(doc); err != nil {

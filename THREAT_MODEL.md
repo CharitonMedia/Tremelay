@@ -396,11 +396,11 @@ client-certificate headers, unknown paths/methods/protocol versions/tools,
 bearer-only fallback, and cross-client token, `Mcp-Session-Id`, or handle
 copying all fail closed. Both HTTP request admission and the credential-release
 boundary (`attestStillBound`, `totpStillBound`, `checkExactNetwork`,
-`sshReleaseUnlocked`, `recheckDBAuthorityLocked`) re-verify client certificate
-validity (`NotBefore <= now <= NotAfter`) and live `enrollments.json`
-enrollment state alongside vault token generation, grant state, and ADR 0034
-rollback witness checks. Non-Linux platforms fail closed rather than enabling a
-less isolated remote fallback.
+`sshReleaseUnlocked`, `recheckDBAuthorityLocked`, `browserLoginRevalidate`)
+re-verify client certificate validity (`NotBefore <= now <= NotAfter`) and live
+`enrollments.json` enrollment state alongside vault token generation, grant
+state, and ADR 0034 rollback witness checks. Non-Linux platforms fail closed
+rather than enabling a less isolated remote fallback.
 
 Remaining limits:
 
@@ -477,3 +477,31 @@ Remaining limits:
   revocation, or shutdown closes the connection, prevents new uses, and
   withholds unreleased results, but cannot undo server-side work already
   executed; ambiguous completion never retries automatically.
+
+## Controlled browser form credential submission limits
+
+[ADR 0040](docs/adr/0040-browser-form-credential-submission.md) adds an opt-in,
+feature-flagged Linux isolated prototype (`browser_form_login`) that executes
+one owner-enrolled top-level HTTPS `POST` (`application/x-www-form-urlencoded`)
+login in a dedicated broker-owned headless Chromium (`>= 158`, native sandbox
+enabled) running inside a fresh Linux `CLONE_NEWUSER | CLONE_NEWNET` namespace
+(zero external network interfaces) bridged solely through an `AF_UNIX` broker
+CONNECT proxy and controlled via anonymous `--remote-debugging-pipe` FDs.
+Agents receive only a bounded 5-field receipt—never passwords, cookies, DOM,
+storage, headers, screenshots, DevTools endpoints, or authenticated browser
+contexts—and every attempt commits durable version-2 `browser_login` audit +
+ADR 0034 witness finalization before launch (`allowed`) and before receipt
+release (`completed`), with startup/pre-run/shutdown crash recovery killing
+orphaned browser descendants and wiping leftover profiles.
+
+Documented trust limits: an ordinary HTML `<input type="password">` is
+architecturally readable by its own same-origin page JavaScript, so the
+human-enrolled authorized destination and its approved same-origin page code
+are explicitly inside the credential custody boundary during use. Hostile or
+XSS-compromised same-origin page JavaScript can still read or alter the input
+submitted to that authorized origin. Arbitrary covert channels, browser binary
+0-day/sandbox escapes, host-root-forced extensions, and host `root`/kernel
+compromise remain outside this boundary. Desktop mode, Windows, macOS, EOL
+Chromium releases (`< 158`), frames, redirects (`3xx`), dynamic SPA forms,
+CAPTCHAs, MFA automation, and general post-login agent browsing are excluded
+and fail closed.

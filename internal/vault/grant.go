@@ -39,7 +39,7 @@ const (
 
 // grantOperations is the closed set of capability operations. Secret retrieval
 // is not in the set.
-var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate, OpDBQuery}
+var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate, OpDBQuery, OpBrowserFormLogin}
 
 // GrantOperations returns a copy of the operation allowlist.
 func GrantOperations() []string {
@@ -77,6 +77,10 @@ type GrantSpec struct {
 	HTTPMethods    []string
 	HTTPInject     string
 	HTTPInjectName string
+	// TemplateID and TemplateRev are required for browser_form_login and
+	// forbidden on every other operation. See ADR 0040.
+	TemplateID  string
+	TemplateRev uint64
 }
 
 // Grant is a persisted capability. It does not carry credential plaintext.
@@ -111,6 +115,10 @@ type Grant struct {
 	DBStatementID   string
 	DBStatementRev  uint64
 	DBBindingDigest string
+	// TemplateID and TemplateRev are required for browser_form_login and
+	// forbidden on every other operation. See ADR 0040.
+	TemplateID  string
+	TemplateRev uint64
 }
 
 // Capability is the agent-visible description of one grant.
@@ -140,6 +148,10 @@ type Capability struct {
 	DBStatementID   string
 	DBStatementRev  uint64
 	DBBindingDigest string
+	// TemplateID and TemplateRev are required for browser_form_login and
+	// forbidden on every other operation. See ADR 0040.
+	TemplateID  string
+	TemplateRev uint64
 }
 
 type agentRecord struct {
@@ -186,6 +198,8 @@ type grantRecord struct {
 	DBStatementID   string     `json:"db_statement_id,omitempty"`
 	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
 	DBBindingDigest string     `json:"db_binding_digest,omitempty"`
+	TemplateID      string     `json:"template_id,omitempty"`
+	TemplateRev     uint64     `json:"template_rev,omitempty"`
 }
 
 // capabilityView is the slice of the vault an agent principal can call.
@@ -199,6 +213,7 @@ type capabilityView interface {
 	localAttest(agentID string, req LocalAttestRequest) (LocalAttestation, error)
 	generateTOTP(agentID string, req TOTPGenerateRequest) (TOTPCode, error)
 	queryDatabase(ctx context.Context, agentID string, req DBQueryRequest) (DBQueryResponse, error)
+	brokerBrowserLogin(ctx context.Context, agentID string, req BrowserLoginRequest) (BrowserLoginReceipt, error)
 }
 
 // RemoteReleaseCheck holds the two-phase remote custody recheck run at every
@@ -296,6 +311,13 @@ func (b agentBinder) queryDatabase(ctx context.Context, agentID string, req DBQu
 		return DBQueryResponse{}, err
 	}
 	return b.s.dbQuery(ctx, agentID, b.gen, req, nil, b.releaseCheck)
+}
+
+func (b agentBinder) brokerBrowserLogin(ctx context.Context, agentID string, req BrowserLoginRequest) (BrowserLoginReceipt, error) {
+	if err := b.bound(agentID); err != nil {
+		return BrowserLoginReceipt{}, err
+	}
+	return b.s.brokerBrowserLogin(ctx, agentID, b.gen, req, b.releaseCheck)
 }
 
 // AgentPrincipal is the agent-facing handle for one identity.
@@ -401,6 +423,16 @@ func (a *AgentPrincipal) QueryDatabase(ctx context.Context, req DBQueryRequest) 
 		return DBQueryResponse{}, ErrUnauthenticated
 	}
 	return a.view.queryDatabase(ctx, a.id, req)
+}
+
+// BrokerBrowserLogin executes one isolated, template-bound browser form login
+// for an exact browser_form_login grant and returns only a bounded receipt.
+// Credentials, cookies, DOM, storage, and browser sessions never cross this boundary.
+func (a *AgentPrincipal) BrokerBrowserLogin(ctx context.Context, req BrowserLoginRequest) (BrowserLoginReceipt, error) {
+	if a == nil || a.view == nil {
+		return BrowserLoginReceipt{}, ErrUnauthenticated
+	}
+	return a.view.brokerBrowserLogin(ctx, a.id, req)
 }
 
 // CreateAgent persists a new agent principal and mints its bearer token.
@@ -805,6 +837,10 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 	if err := dbGrantOK(ops, spec, credType); err != nil {
 		return deny(err)
 	}
+	templateRev, err := browserGrantOK(s, ops, spec, credType)
+	if err != nil {
+		return deny(err)
+	}
 	methods, _ := canonicalMethods(spec.HTTPMethods)
 	httpInject := spec.HTTPInject
 	if soleOAuthBroker(ops) {
@@ -898,6 +934,8 @@ func (s *Session) IssueGrant(spec GrantSpec) (Grant, error) {
 		DBStatementID:   dbStmtID,
 		DBStatementRev:  dbStmtRev,
 		DBBindingDigest: dbBindDigest,
+		TemplateID:      spec.TemplateID,
+		TemplateRev:     templateRev,
 	}
 	if spec.CredentialID != "" {
 		rec.CredentialID = credID
@@ -1186,6 +1224,9 @@ func (s *Session) authorizeCapability(agentID, credentialID, operation, resource
 	if cause == nil && operation == OpDBQuery {
 		partial, cause = s.screenDBCred(partial)
 	}
+	if cause == nil && operation == OpBrowserFormLogin {
+		partial, cause = s.screenBrowserLogin(partial)
+	}
 	partial.Action = actionAuthorize
 	if err := s.finish(partial, cause); err != nil {
 		return "", err
@@ -1361,7 +1402,7 @@ func decideAccess(grants []grantRecord, agentOK bool, agentID, credID, credType 
 		}
 		// A class grant or a grant with no key id is not signing authority.
 		// Checked after the operation so a sign or http grant stays denied_operation.
-		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) || !oauthCredScope(g, op) || !dbCredScope(g, op) {
+		if !attestCredScope(g, op) || !sshCredScope(g, op) || !totpCredScope(g, op) || !oauthCredScope(g, op) || !dbCredScope(g, op) || !browserCredScope(g, op) {
 			credMismatch = preferID(credMismatch, g.ID)
 			continue
 		}
@@ -1463,6 +1504,8 @@ func (g grantRecord) capability(now time.Time) Capability {
 		DBStatementID:   g.DBStatementID,
 		DBStatementRev:  g.DBStatementRev,
 		DBBindingDigest: g.DBBindingDigest,
+		TemplateID:      g.TemplateID,
+		TemplateRev:     g.TemplateRev,
 	}
 }
 
@@ -1500,6 +1543,8 @@ func (g grantRecord) public() Grant {
 		DBStatementID:   g.DBStatementID,
 		DBStatementRev:  g.DBStatementRev,
 		DBBindingDigest: g.DBBindingDigest,
+		TemplateID:      g.TemplateID,
+		TemplateRev:     g.TemplateRev,
 	}
 }
 
@@ -1628,6 +1673,10 @@ func validateAgentsAndGrants(doc document) error {
 		creds[c.ID] = struct{}{}
 		credTypes[c.ID] = c.Type
 	}
+	templates := make(map[string]BrowserLoginTemplate, len(doc.BrowserTemplates))
+	for _, t := range doc.BrowserTemplates {
+		templates[t.ID] = t
+	}
 	seen := make(map[string]struct{}, len(doc.Grants))
 	for _, g := range doc.Grants {
 		if safeID(g.ID) == "" || safeID(g.AgentID) == "" {
@@ -1692,6 +1741,9 @@ func validateAgentsAndGrants(doc document) error {
 			return err
 		}
 		if err := validateDBGrant(g, credTypes); err != nil {
+			return err
+		}
+		if err := validateBrowserGrant(g, credTypes, templates); err != nil {
 			return err
 		}
 	}

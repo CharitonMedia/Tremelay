@@ -40,10 +40,14 @@ const (
 	actionBroker             = "broker_http"
 	actionOAuthRefresh       = "oauth_refresh"
 	actionLocalAttest        = "local_attest"
-	actionSSHUserAuth        = "ssh_userauth"
-	actionTOTPGenerate       = "totp_generate"
-	actionDBQuery            = "db_query"
-	actionAgentCap           = "agent_capability"
+	actionSSHUserAuth           = "ssh_userauth"
+	actionTOTPGenerate          = "totp_generate"
+	actionDBQuery               = "db_query"
+	actionBrowserLogin          = "browser_login"
+	actionBrowserTemplateCreate = "browser_template_create"
+	actionBrowserTemplateUpdate = "browser_template_update"
+	actionBrowserTemplateDelete = "browser_template_delete"
+	actionAgentCap              = "agent_capability"
 	actionNotify             = "notify"
 	actionContain            = "contain"
 	actionRespond            = "respond"
@@ -491,7 +495,8 @@ func knownAction(action string) bool {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionRemoteAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
-		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionDBQuery, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionDBQuery, actionBrowserLogin,
+		actionBrowserTemplateCreate, actionBrowserTemplateUpdate, actionBrowserTemplateDelete, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
@@ -507,7 +512,7 @@ func noticeAction(action string) bool {
 func capabilityAction(action string) bool {
 	switch action {
 	case actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
-		actionDaemonAuth, actionRemoteAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap:
+		actionDaemonAuth, actionRemoteAuth, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList, actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionBrowserLogin, actionAgentCap:
 		return true
 	default:
 		return false
@@ -551,7 +556,7 @@ func validAuditShape(ev auditEvent) error {
 		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" {
 			return ErrAudit
 		}
-		if (ev.Action == actionWitnessInit || ev.Action == actionWitnessReset) && (ev.CredID != "" || ev.CredType != "") {
+		if (ev.Action == actionWitnessInit || ev.Action == actionWitnessReset || browserTemplateAction(ev.Action)) && (ev.CredID != "" || ev.CredType != "") {
 			return ErrAudit
 		}
 		return nil
@@ -579,6 +584,7 @@ func validAuditShape(ev auditEvent) error {
 		case ev.Action == actionLocalAttest && localAttestResult(ev.Result):
 		case ev.Action == actionSSHUserAuth && sshUserAuthResult(ev.Result):
 		case ev.Action == actionTOTPGenerate && totpGenerateResult(ev.Result):
+		case ev.Action == actionBrowserLogin && browserLoginResult(ev.Result):
 		case ev.Action == actionAuthorize && (ev.Result == resultFailed || ev.Result == resultDeniedKey):
 		case ev.Action == actionBroker && brokerOnlyResult(ev.Result):
 		case ev.Action == actionOAuthRefresh && oauthRefreshResult(ev.Result):
@@ -642,7 +648,8 @@ func validAuditShape(ev auditEvent) error {
 			totpOK := ev.Result == resultFailed && ev.Operation == OpTOTPGenerate && ev.CredType == CredTypeTOTP
 			oauthOK := ev.Result == resultFailed && ev.Operation == OpOAuthBroker && ev.CredType == CredTypeOAuth
 			dbOK := ev.Result == resultFailed && ev.Operation == OpDBQuery && ev.CredType == CredTypeDatabase
-			if (!ed25519OK && !totpOK && !oauthOK && !dbOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
+			browserOK := ev.Result == resultFailed && ev.Operation == OpBrowserFormLogin && ev.CredType == CredTypePassword
+			if (!ed25519OK && !totpOK && !oauthOK && !dbOK && !browserOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 				return ErrAudit
 			}
 		default:
@@ -696,6 +703,10 @@ func validAuditShape(ev auditEvent) error {
 		}
 	case actionTOTPGenerate:
 		if err := validTOTPGenerateAudit(ev); err != nil {
+			return err
+		}
+	case actionBrowserLogin:
+		if err := validBrowserLoginAudit(ev); err != nil {
 			return err
 		}
 	case actionAgentCap:
@@ -919,6 +930,10 @@ func validAgentCapAudit(ev auditEvent) error {
 			if ev.CredType != CredTypeDatabase {
 				return ErrAudit
 			}
+		case OpBrowserFormLogin:
+			if ev.CredType != CredTypePassword {
+				return ErrAudit
+			}
 		default:
 			if !networkOperation(ev.Operation) || ev.CredType == "" {
 				return ErrAudit
@@ -949,6 +964,31 @@ func validTOTPGenerateAudit(ev auditEvent) error {
 		}
 	case resultDeniedAgent, resultDeniedCredential, resultDeniedOperation,
 		resultDeniedScope, resultDeniedExpired, resultDeniedRevoked, resultDeniedMissing:
+	default:
+		return ErrAudit
+	}
+	return nil
+}
+
+// validBrowserLoginAudit keeps browser_login rows on fixed codes. URLs,
+// usernames, passwords, selectors, cookies, and page content are never fields.
+func validBrowserLoginAudit(ev auditEvent) error {
+	if stringsContainComma(ev.Operation) || (ev.Operation != "" && ev.Operation != OpBrowserFormLogin) {
+		return ErrAudit
+	}
+	switch ev.Result {
+	case resultAllowed, resultCompleted, resultUpstreamError, resultFailed, resultDeniedAbuse:
+		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypePassword || ev.Operation != OpBrowserFormLogin {
+			return ErrAudit
+		}
+	case resultDenied:
+		if ev.GrantID != "" || ev.Operation != "" || ev.CredID != "" || ev.CredType != "" {
+			return ErrAudit
+		}
+	case resultDeniedAgent, resultDeniedCredential, resultDeniedOperation,
+		resultDeniedScope, resultDeniedExpired, resultDeniedRevoked, resultDeniedMissing,
+		resultDeniedDestination, resultDeniedOrigin, resultDeniedSSRF, resultDeniedRedirect,
+		resultDeniedMalformed:
 	default:
 		return ErrAudit
 	}
