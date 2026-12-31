@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -702,5 +703,49 @@ func runOrgProbe(t *testing.T, probe string) {
 		_ = cmd.Wait()
 	default:
 		t.Fatalf("unknown org probe %q", probe)
+	}
+}
+
+// The human wire dispatcher must stay available even when every agent slot is
+// occupied, and human requests must not expand the agent admission ceiling.
+func TestOrgOwnerRequestsUnderAgentSaturation(t *testing.T) {
+	root := t.TempDir()
+	vaultDir := filepath.Join(root, "vault")
+	witnessDir := filepath.Join(root, "witness")
+	if err := os.Mkdir(vaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.CreateWitnessDir(witnessDir); err != nil {
+		t.Fatal(err)
+	}
+	pass := []byte("org-test-" + randHex(t, 14))
+	defer vault.Wipe(pass)
+	const ownerUID = 3001
+	s, _, err := vault.CreateOrgWithWitness(filepath.Join(vaultDir, "org.db"), filepath.Join(witnessDir, "org.witness"), "test organization", ownerUID, ownerUID, "owner", pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Lock()
+	d := &daemon{session: s, ctx: context.Background(), timer: time.NewTimer(time.Hour), idle: time.Hour, locked: make(chan struct{})}
+	defer d.timer.Stop()
+	b := &orgBrokerServer{session: s, d: d, pacer: newHumanDenialPacer()}
+	for i := 0; i < maxDaemonConnections; i++ {
+		if !d.enter() {
+			t.Fatalf("agent slot %d refused", i)
+		}
+		defer d.leave()
+	}
+	if d.enter() {
+		t.Fatal("agent ceiling exceeded")
+	}
+	for _, action := range []string{"org_status", "org_lock"} {
+		resp, shouldLock := b.dispatchHumanRequest(ownerUID, []byte(`{"action":"`+action+`","params":{}}`))
+		var result humanResponse
+		if err := json.Unmarshal(resp, &result); err != nil || !result.OK || shouldLock != (action == "org_lock") {
+			t.Fatalf("owner %s rejected at agent saturation: %s", action, resp)
+		}
+	}
+	if d.enter() {
+		t.Fatal("human request expanded agent ceiling")
 	}
 }

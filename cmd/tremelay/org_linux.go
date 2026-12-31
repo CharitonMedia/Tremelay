@@ -802,10 +802,8 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 		b.pacer.pace(b.d.ctx, peerUID)
 		return encodeHumanResp(false, errOrgLocked.Error(), nil), false
 	}
-	if !b.d.enter() {
-		return encodeHumanResp(false, errDaemonEnded.Error(), nil), false
-	}
-	defer b.d.leave()
+	b.d.enterHuman()
+	defer b.d.leaveHuman()
 
 	human, err := s.HumanByOSUID(peerUID)
 	if err != nil {

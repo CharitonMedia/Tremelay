@@ -320,8 +320,9 @@ type daemon struct {
 	// supervisor or script does not read it as an ordinary lock.
 	fault atomic.Bool
 
-	mu   sync.Mutex
-	live int
+	mu        sync.Mutex
+	live      int
+	humanLive int
 }
 
 // accept serves until shutdown. An endpoint that stays dead locks the daemon:
@@ -389,7 +390,7 @@ func (d *daemon) enter() bool {
 		return false
 	}
 	d.live++
-	if d.live == 1 {
+	if d.live+d.humanLive == 1 {
 		d.timer.Stop()
 	}
 	return true
@@ -399,7 +400,28 @@ func (d *daemon) leave() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.live--
-	if d.live == 0 {
+	if d.live+d.humanLive == 0 {
+		d.timer.Reset(d.idle)
+	}
+}
+
+// The organizational human socket already has its own bounded admission pool.
+// Account for its active requests separately so saturated agents cannot block
+// owner revocation or locking, without losing shared idle-timer accounting.
+func (d *daemon) enterHuman() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.humanLive++
+	if d.live+d.humanLive == 1 {
+		d.timer.Stop()
+	}
+}
+
+func (d *daemon) leaveHuman() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.humanLive--
+	if d.live+d.humanLive == 0 {
 		d.timer.Reset(d.idle)
 	}
 }
