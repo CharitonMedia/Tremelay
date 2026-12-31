@@ -153,7 +153,7 @@ type agentCapBroker interface {
 	agentCapNetwork(context.Context, string, agentCapGrant, HTTPRequest) (capNetworkResult, error)
 	agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode, error)
 	agentCapDBQuery(ctx context.Context, agentID string, bound agentCapGrant, paramsJSON []byte) ([]byte, error)
-	agentCapBrowserLogin(ctx context.Context, agentID string, bound agentCapGrant) (BrowserLoginReceipt, error)
+	agentCapBrowserRun(ctx context.Context, agentID string, bound agentCapGrant) (BrowserLoginReceipt, []byte, error)
 	agentCapDeny(agentID string, invoke bool) error
 	paceAgent(ctx context.Context, agentID string)
 }
@@ -366,7 +366,7 @@ func (a *AgentCapability) invokeBroker(ctx context.Context, req capRequest, epoc
 		if payload != nil || req.broker != nil {
 			return a.protocolDeny(false, capMalformed)
 		}
-		receipt, err := a.broker.agentCapBrowserLogin(ctx, a.agentID, bound)
+		receipt, readRaw, err := a.broker.agentCapBrowserRun(ctx, a.agentID, bound)
 		if err != nil {
 			if capHost(err) {
 				return nil, err
@@ -374,7 +374,7 @@ func (a *AgentCapability) invokeBroker(ctx context.Context, req capRequest, epoc
 			return encodeCapError(capFromErr(err))
 		}
 		if bound.operation == OpBrowserRead {
-			return encodeCap(capMethodInvoke, []capWire{{id: capFieldReadResult, typ: capTypeBytes, val: receipt.ReadResult}})
+			return encodeCap(capMethodInvoke, []capWire{{id: capFieldReadResult, typ: capTypeBytes, val: readRaw}})
 		}
 		subAt, err := requireTime(receipt.SubmittedAt)
 		if err != nil || !validBrowserOutcome(receipt.Outcome) || !validBrowserStatusCode(receipt.StatusCode) || safeID(receipt.TemplateID) == "" || receipt.TemplateRev == 0 {
@@ -550,11 +550,11 @@ func (b agentBinder) agentCapDBQuery(ctx context.Context, agentID string, bound 
 	return b.s.agentCapDBQuery(ctx, agentID, b.gen, bound, paramsJSON, b.releaseCheck)
 }
 
-func (b agentBinder) agentCapBrowserLogin(ctx context.Context, agentID string, bound agentCapGrant) (BrowserLoginReceipt, error) {
+func (b agentBinder) agentCapBrowserRun(ctx context.Context, agentID string, bound agentCapGrant) (BrowserLoginReceipt, []byte, error) {
 	if err := b.bound(agentID); err != nil {
-		return BrowserLoginReceipt{}, err
+		return BrowserLoginReceipt{}, nil, err
 	}
-	return b.s.agentCapBrowserLogin(ctx, agentID, b.gen, bound, b.releaseCheck)
+	return b.s.agentCapBrowserRun(ctx, agentID, b.gen, bound, b.releaseCheck)
 }
 
 func (b agentBinder) paceAgent(ctx context.Context, agentID string) { b.s.paceAgent(ctx, agentID) }

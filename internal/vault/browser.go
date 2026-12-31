@@ -96,7 +96,6 @@ type BrowserLoginReceipt struct {
 	TemplateID  string    `json:"template_id"`
 	TemplateRev uint64    `json:"template_rev"`
 	SubmittedAt time.Time `json:"submitted_at"`
-	ReadResult  []byte    `json:"-"`
 }
 
 // BrowserRunRequest carries the broker-resolved, pre-validated parameters for
@@ -667,22 +666,29 @@ func (s *Session) brokerBrowserLogin(ctx context.Context, agentID string, tokenG
 		templateID:  g.TemplateID,
 		templateRev: g.TemplateRev,
 	}
-	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck)
+	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck, nil)
 }
 
-// agentCapBrowserLogin executes one exact handle-bound browser_form_login.
-func (s *Session) agentCapBrowserLogin(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, error) {
+// agentCapBrowserRun executes one exact handle-bound login or read. The
+// separate read bytes never become fields of the public login-only receipt.
+func (s *Session) agentCapBrowserRun(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, []byte, error) {
 	if err := s.begin(); err != nil {
-		return BrowserLoginReceipt{}, err
+		return BrowserLoginReceipt{}, nil, err
 	}
 	defer s.end()
 	if err := s.checkAgentTokenLocked(agentID, tokenGen); err != nil {
-		return BrowserLoginReceipt{}, err
+		return BrowserLoginReceipt{}, nil, err
 	}
 	if s.org != nil {
-		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedOperation, bound.operation), ErrBrowserUnsupported)
+		r, err := s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedOperation, bound.operation), ErrBrowserUnsupported)
+		return r, nil, err
 	}
-	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck)
+	var read []byte
+	receipt, err := s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck, &read)
+	if err != nil {
+		return BrowserLoginReceipt{}, nil, err
+	}
+	return receipt, read, nil
 }
 
 // checkAgentTokenLocked checks token generation while holding s.mu (and records
@@ -701,7 +707,7 @@ func (s *Session) checkAgentTokenLocked(agentID string, gen uint64) error {
 	return nil
 }
 
-func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, error) {
+func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck, readResult *[]byte) (BrowserLoginReceipt, error) {
 	if s.agentExists(agentID) && !s.agentActive(agentID) {
 		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedAgent, bound.operation), ErrDeniedAgent)
 	}
@@ -720,7 +726,7 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 	if bound.operation == OpBrowserRead {
 		var ok bool
 		readRunner, ok = runner.(BrowserReadRunner)
-		if !ok || !s.browserReadAvailable() || releaseCheck != nil || tokenGen == 0 {
+		if !ok || !s.browserReadAvailable() || releaseCheck != nil || tokenGen == 0 || readResult == nil {
 			partial.Result = resultFailed
 			return s.browserDeny(partial, ErrBrowserDisabled)
 		}
@@ -937,7 +943,7 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 		if err := s.browserStillBoundLocked(agentID, tokenGen, bound, releaseCheck); err != nil {
 			return s.browserDenyWithErr(partial, err)
 		}
-		receipt.ReadResult = readRaw
+		*readResult = readRaw
 	}
 	return receipt, nil
 }
