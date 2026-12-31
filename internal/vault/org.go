@@ -1546,6 +1546,7 @@ var orgWireActionPolicy = map[string]struct {
 	"credential_list":       {actionList, []string{RoleOwner, RoleCredentialManager, RoleGrantManager}},
 	"credential_get":        {actionGet, []string{RoleOwner}},
 	"credential_replace":    {actionReplace, []string{RoleOwner, RoleCredentialManager}},
+	"credential_rotate":     {actionRotate, []string{RoleOwner, RoleCredentialManager}},
 	"credential_lifecycle":  {actionLifecycle, []string{RoleOwner, RoleCredentialManager}},
 	"health_get":            {actionHealthGet, []string{RoleOwner, RoleCredentialManager}},
 	"health_list":           {actionHealthList, []string{RoleOwner, RoleCredentialManager}},

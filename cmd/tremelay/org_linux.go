@@ -943,6 +943,12 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 				}
 			}
 		}
+	case "credential_rotate":
+		var p wireOrgRotateParams
+		if err = decodeStrictJSON(req.Params, &p); err == nil {
+			dispatched = true
+			data, err = dispatchOrgRotation(b.d.ctx, s, human, p)
+		}
 	case "credential_lifecycle":
 		var p wireLifecycleCredParams
 		if err = decodeStrictJSON(req.Params, &p); err == nil {
@@ -1151,6 +1157,62 @@ func (b *orgBrokerServer) dispatchHumanRequest(peerUID uint32, rawReq []byte) ([
 		return encodeHumanResp(false, err.Error(), nil), false
 	}
 	return encodeHumanResp(true, "", data), shouldLock
+}
+
+// dispatchOrgRotation applies the existing rotation CLI modes in the authenticated
+// organizational dispatcher. Provider construction is local; only the authorized
+// HumanPrincipal operation can make a provider call.
+func dispatchOrgRotation(ctx context.Context, s *vault.Session, human *vault.HumanPrincipal, p wireOrgRotateParams) (any, error) {
+	deny := func() (any, error) { return nil, human.RejectAction("credential_rotate", vault.ErrInvalid) }
+	modes := 0
+	for _, mode := range []bool{p.Resume, p.Abort, p.Abandon, p.Status} {
+		if mode {
+			modes++
+		}
+	}
+	if p.ID == "" || modes > 1 {
+		return deny()
+	}
+	if p.Status || p.Abandon {
+		if p.Provider != "" || p.ProviderRef != "" || p.AuthCredentialID != "" || p.Expires != "" {
+			return deny()
+		}
+		if p.Status {
+			return human.RotationStatus(p.ID)
+		}
+		res, err := human.AbandonRotation(p.ID)
+		return orgRotateOutput(res), err
+	}
+	if p.Abort && (p.ProviderRef != "" || p.AuthCredentialID != "" || p.Expires != "") {
+		return deny()
+	}
+	exp, err := parseOptionalTime(p.Expires)
+	if err != nil {
+		return deny()
+	}
+	if p.Provider == "" && (p.Resume || p.Abort) {
+		info, err := human.RotationStatus(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		p.Provider = info.Provider
+	}
+	provider, err := newCLIRotationProvider(s, p.Provider)
+	if err != nil {
+		return deny()
+	}
+	if p.Abort {
+		res, err := human.AbortRotation(ctx, p.ID, provider)
+		return orgRotateOutput(res), err
+	}
+	res, err := human.RotateCredential(ctx, p.ID, provider, vault.RotateOptions{
+		ProviderRef: p.ProviderRef, AuthCredentialID: p.AuthCredentialID, ExpiresAt: exp, Resume: p.Resume,
+	})
+	return orgRotateOutput(res), err
+}
+
+func orgRotateOutput(res vault.RotationResult) rotateOutput {
+	return rotateOutput{CredentialID: res.Credential.ID, SecretVersion: res.SecretVersion, Rotation: res.Rotation}
 }
 
 func (b *orgBrokerServer) handleHumanUnlock(peerUID uint32, rawParams json.RawMessage) []byte {

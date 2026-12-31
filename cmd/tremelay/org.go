@@ -385,8 +385,16 @@ type wireHealthPolicyParams struct {
 	CompromiseOptIn   bool  `json:"compromise_opt_in"`
 }
 
-type wireRotateStatusParams struct {
-	ID string `json:"id"`
+type wireOrgRotateParams struct {
+	ID               string `json:"id"`
+	Provider         string `json:"provider,omitempty"`
+	ProviderRef      string `json:"provider_ref,omitempty"`
+	AuthCredentialID string `json:"auth_credential_id,omitempty"`
+	Expires          string `json:"expires,omitempty"`
+	Resume           bool   `json:"resume,omitempty"`
+	Abort            bool   `json:"abort,omitempty"`
+	Abandon          bool   `json:"abandon,omitempty"`
+	Status           bool   `json:"status,omitempty"`
 }
 
 // parseOrgClientTarget validates explicit human-socket and broker-UID settings.
@@ -464,7 +472,7 @@ func orgUsage(w io.Writer) {
     tremelay org unlock|lock|status
     tremelay org member enroll|list|role|remove
     tremelay org delegation create|list|revoke
-    tremelay org credential put|list|get|replace|lifecycle|health|refresh|policy
+    tremelay org credential put|list|get|replace|rotate|lifecycle|health|refresh|policy
     tremelay org agent create|list|token
     tremelay org grant create|list|revoke
     tremelay org audit list|get|verify|archive
@@ -716,6 +724,39 @@ func cmdOrgDelegation(args []string, getenv func(string) string, stdout, stderr 
 	}
 }
 
+func cmdOrgRotate(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("org credential rotate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	sock := fs.String("human-socket", "", "")
+	brokerUID := fs.String("broker-uid", "", "")
+	var p wireOrgRotateParams
+	fs.StringVar(&p.ID, "id", "", "")
+	fs.StringVar(&p.Provider, "provider", "", "")
+	fs.StringVar(&p.ProviderRef, "provider-ref", "", "")
+	fs.StringVar(&p.AuthCredentialID, "auth-credential", "", "")
+	fs.StringVar(&p.Expires, "expires", "", "")
+	fs.BoolVar(&p.Resume, "resume", false, "")
+	fs.BoolVar(&p.Abort, "abort", false, "")
+	fs.BoolVar(&p.Abandon, "abandon", false, "")
+	fs.BoolVar(&p.Status, "status", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		orgUsage(stderr)
+		return 2
+	}
+	sp, buid, err := parseOrgClientTarget(*sock, *brokerUID, getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	resp, err := callOrgBroker(sp, buid, "credential_rotate", p)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	fmt.Fprintln(stdout, string(resp))
+	return 0
+}
+
 func cmdOrgCredential(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		orgUsage(stderr)
@@ -825,6 +866,8 @@ func cmdOrgCredential(args []string, getenv func(string) string, stdout, stderr 
 		}
 		fmt.Fprintln(stdout, string(resp))
 		return 0
+	case "rotate":
+		return cmdOrgRotate(args[1:], getenv, stdout, stderr)
 	case "lifecycle":
 		fs := flag.NewFlagSet("org credential lifecycle", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)

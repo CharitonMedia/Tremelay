@@ -168,6 +168,15 @@ sudo -u tremelay-org-a /usr/local/bin/tremelay org migrate \
   row preserving pre-migration chain integrity.
 - Retired ADR 0015 (M9a) vaults remain unconditionally rejected.
 
+### Provider-assisted credential rotation
+
+An owner or credential manager can rotate supported credentials through their
+authenticated human socket with `tremelay org credential rotate --id ID --provider NAME`.
+Use `--status` for non-secret progress, `--resume` or `--abort` to recover a pending
+rotation with its stored provider, and `--abandon` to clear pending local state
+without contacting the provider. The existing provider restrictions apply; other
+roles are denied, and operations are audited under the human principal.
+
 ## 5. Offboarding and owner recovery
 
 ### Offboarding a non-owner member (`credential_manager`, `grant_manager`, `auditor`)

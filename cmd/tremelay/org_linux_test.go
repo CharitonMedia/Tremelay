@@ -303,6 +303,22 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		t.Fatalf("owner credential get failed: %v", err)
 	}
 
+	// The actual human CLI reaches the organizational rotation dispatcher.
+	for _, uid := range []uint32{ownerA, cmA} {
+		out := runAsOK(t, uid, uid, humanEnv(orgA, uid), tremelayBin,
+			"org", "credential", "rotate", "--id", credObj.ID, "--status")
+		var info vault.RotationInfo
+		if err := json.Unmarshal([]byte(out), &info); err != nil {
+			t.Fatal("invalid rotation status response")
+		}
+	}
+	for _, uid := range []uint32{gmA, audA} {
+		if _, _, err := runAsStdout(uid, uid, humanEnv(orgA, uid), tremelayBin,
+			"org", "credential", "rotate", "--id", credObj.ID, "--status"); err == nil {
+			t.Fatal("unauthorized role obtained rotation status")
+		}
+	}
+
 	// Owner delegates credObj to GM; GM issues a grant to agent-1; Auditor reads secret-free audit.
 	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	delegOut := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin,
@@ -747,5 +763,144 @@ func TestOrgOwnerRequestsUnderAgentSaturation(t *testing.T) {
 	}
 	if d.enter() {
 		t.Fatal("human request expanded agent ceiling")
+	}
+}
+
+// All organizational rotation modes are routed through HumanPrincipal, with
+// real encrypted test vault state and an entirely synthetic provider.
+func TestOrgRotationWireModesAndRoleAudit(t *testing.T) {
+	root := canonicalTestRoot(t)
+	vDir, wDir := filepath.Join(root, "vault"), filepath.Join(root, "witness")
+	if err := os.Mkdir(vDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.CreateWitnessDir(wDir); err != nil {
+		t.Fatal(err)
+	}
+	pass := []byte("org-rotation-test-" + randHex(t, 14))
+	defer vault.Wipe(pass)
+	const ownerUID, cmUID, gmUID, audUID = 3001, 3002, 3003, 3004
+	s, _, err := vault.CreateOrgWithWitness(filepath.Join(vDir, "org.db"), filepath.Join(wDir, "org.witness"), "test organization", ownerUID, ownerUID, "owner", pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Lock()
+	owner, err := s.HumanByOSUID(ownerUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct {
+		uid  uint32
+		role string
+	}{{cmUID, vault.RoleCredentialManager}, {gmUID, vault.RoleGrantManager}, {audUID, vault.RoleAuditor}} {
+		if _, err := owner.EnrollMember(vault.OrgMemberSpec{Label: m.role, OSUID: m.uid, OSGID: m.uid, Roles: []string{m.role}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, replacement := "old-synthetic-"+randHex(t, 12), "new-synthetic-"+randHex(t, 12)
+	cred, err := owner.PutCredential("rotation fixture", "api_key", []byte(old), vault.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &cliStubProvider{name: vault.ProviderCloudflareAPIToken, newSecret: []byte(replacement), candRef: "candidate-1", predRef: "old-1", failRevoke: true}
+	origFactory := newCLIRotationProvider
+	newCLIRotationProvider = func(_ *vault.Session, name string) (vault.RotationProvider, error) {
+		if name != stub.name {
+			return nil, vault.ErrInvalid
+		}
+		return stub, nil
+	}
+	defer func() { newCLIRotationProvider = origFactory }()
+	d := &daemon{session: s, ctx: context.Background(), timer: time.NewTimer(time.Hour), idle: time.Hour, locked: make(chan struct{})}
+	defer d.timer.Stop()
+	b := &orgBrokerServer{session: s, d: d, pacer: newHumanDenialPacer()}
+	call := func(uid uint32, p wireOrgRotateParams, wantOK bool) json.RawMessage {
+		t.Helper()
+		p.ID = cred.ID
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := json.Marshal(humanRequest{Action: "credential_rotate", Params: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := b.dispatchHumanRequest(uid, req)
+		if bytes.Contains(resp, []byte(old)) || bytes.Contains(resp, []byte(replacement)) || bytes.Contains(resp, stub.newSecret) {
+			t.Fatal("rotation response leaked credential material")
+		}
+		var result humanResponse
+		if err := json.Unmarshal(resp, &result); err != nil || result.OK != wantOK {
+			t.Fatalf("rotation mode %+v for UID %d failed expected OK=%v: %s", p, uid, wantOK, resp)
+		}
+		return result.Data
+	}
+	// Unauthorized roles cannot execute any mode or contact the provider.
+	for _, uid := range []uint32{gmUID, audUID} {
+		for _, p := range []wireOrgRotateParams{{Provider: stub.name}, {Resume: true}, {Abort: true}, {Abandon: true}, {Status: true}} {
+			call(uid, p, false)
+		}
+	}
+	if stub.mintCalls != 0 || len(stub.revokedRefs) != 0 {
+		t.Fatal("unauthorized rotation contacted provider")
+	}
+	// Owner initiates rotation; manager sees status and resumes with provider
+	// inferred from pending state, without minting a second replacement.
+	call(ownerUID, wireOrgRotateParams{Provider: stub.name}, false)
+	var info vault.RotationInfo
+	if err := json.Unmarshal(call(cmUID, wireOrgRotateParams{Status: true}, true), &info); err != nil || info.PendingPhase != "revoking" {
+		t.Fatalf("unexpected pending state: %+v", info)
+	}
+	call(cmUID, wireOrgRotateParams{Abort: true}, false)
+	stub.failRevoke = false
+	var out rotateOutput
+	if err := json.Unmarshal(call(cmUID, wireOrgRotateParams{Resume: true}, true), &out); err != nil || out.SecretVersion != 2 || out.Rotation.PendingPhase != "" || stub.mintCalls != 1 {
+		t.Fatalf("resume failed: %+v", out)
+	}
+	// A validation failure leaves cleanup pending if revoke failed.
+	stub.newSecret, stub.candRef, stub.predRef = []byte("invalid-synthetic-"+randHex(t, 12)), "candidate-2", "candidate-1"
+	stub.failVal, stub.failRevoke = true, true
+	call(cmUID, wireOrgRotateParams{Provider: stub.name}, false)
+	stub.failRevoke = false
+	call(ownerUID, wireOrgRotateParams{Abort: true}, true)
+	stub.candRef = "candidate-3"
+	stub.failRevoke = true
+	call(cmUID, wireOrgRotateParams{Provider: stub.name}, false)
+	before := len(stub.revokedRefs)
+	call(ownerUID, wireOrgRotateParams{Abandon: true}, true)
+	if len(stub.revokedRefs) != before {
+		t.Fatal("abandon contacted provider")
+	}
+	call(cmUID, wireOrgRotateParams{Status: true, Resume: true}, false)
+	bad, _ := b.dispatchHumanRequest(cmUID, []byte(`{"action":"credential_rotate","params":{"id":17,"unexpected":true}}`))
+	var result humanResponse
+	if err := json.Unmarshal(bad, &result); err != nil || result.OK {
+		t.Fatal("malformed rotation accepted")
+	}
+	rows, err := owner.AuditHistory(vault.AuditFilter{Action: "credential_rotate", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := map[string]int{}
+	allowed := map[string]bool{}
+	for _, row := range rows {
+		if row.Result == "denied_role" {
+			denied[row.ActorRole]++
+		}
+		if row.Result == "allowed" || row.Result == "rotated" || row.Result == "aborted" {
+			allowed[row.ActorRole] = true
+		}
+		if row.Result == "denied" {
+			denied[row.ActorRole]++
+		}
+	}
+	if denied[vault.RoleGrantManager] < 5 || denied[vault.RoleAuditor] < 5 || denied[vault.RoleCredentialManager] < 2 || !allowed[vault.RoleOwner] || !allowed[vault.RoleCredentialManager] {
+		t.Fatalf("missing actor-attributed rotation audit: denied=%v allowed=%v", denied, allowed)
+	}
+	if serialized, err := json.Marshal(rows); err != nil || bytes.Contains(serialized, []byte(old)) || bytes.Contains(serialized, []byte(replacement)) || bytes.Contains(serialized, stub.newSecret) {
+		t.Fatal("rotation audit leaked secret")
+	}
+	if _, err := owner.VerifyAuditInSession(); err != nil {
+		t.Fatal(err)
 	}
 }
