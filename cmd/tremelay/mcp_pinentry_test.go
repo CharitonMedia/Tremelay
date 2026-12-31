@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/CharitonMedia/Tremelay/internal/browsercdp"
 )
 
 func TestPinentryReply(t *testing.T) {
@@ -126,6 +128,7 @@ func TestPinentryDiagnosticPrecedence(t *testing.T) {
 // arguments or environment credentials. Its passphrase is generated only
 // inside the helper and transported solely through the private data pipe.
 func TestMain(m *testing.M) {
+	browsercdp.MaybeRunNetnsBridge()
 	base := filepath.Base(os.Args[0])
 	if mode := strings.TrimPrefix(base, "tremelay-pinentry-test-"); mode != base {
 		mode = strings.TrimSuffix(mode, ".exe")

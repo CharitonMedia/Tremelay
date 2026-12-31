@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/CharitonMedia/Tremelay/internal/browsercdp"
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -661,7 +662,75 @@ func readPipePassphrase(ctx context.Context, r io.Reader) ([]byte, error) {
 	}
 }
 
-func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func loadBrowserConfig(path string, brokerUID uint32, vaultPath string, isoCfg isolatedConfig) (browsercdp.Config, error) {
+	if !validIsolatedAbsPath(path) {
+		return browsercdp.Config{}, browsercdp.ErrConfig
+	}
+	dir := filepath.Dir(path)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil || !dirInfo.IsDir() {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	switch dirStat.Uid {
+	case brokerUID:
+		if dirInfo.Mode().Perm()&0o077 != 0 {
+			return browsercdp.Config{}, browsercdp.ErrCustody
+		}
+	case 0:
+		if dirInfo.Mode().Perm()&0o022 != 0 {
+			return browsercdp.Config{}, browsercdp.ErrCustody
+		}
+	default:
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	if err := checkTrustedAncestors(dir, brokerUID); err != nil {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil || !linfo.Mode().IsRegular() {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	lstat, ok := linfo.Sys().(*syscall.Stat_t)
+	if !ok || lstat.Uid != brokerUID || linfo.Mode().Perm()&0o077 != 0 {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil || !os.SameFile(linfo, finfo) {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, browsercdp.MaxConfigSize+1))
+	if err != nil || len(raw) > browsercdp.MaxConfigSize {
+		return browsercdp.Config{}, browsercdp.ErrConfig
+	}
+	bcfg, err := browsercdp.DecodeConfig(raw)
+	if err != nil {
+		return browsercdp.Config{}, err
+	}
+	// Ensure profile_root does not overlap the vault directory or any agent socket directory.
+	vaultDir := filepath.Clean(filepath.Dir(vaultPath))
+	profRoot := filepath.Clean(bcfg.ProfileRoot)
+	if profRoot == vaultDir || strings.HasPrefix(profRoot, vaultDir+"/") || strings.HasPrefix(vaultDir, profRoot+"/") {
+		return browsercdp.Config{}, browsercdp.ErrCustody
+	}
+	for _, a := range isoCfg.Agents {
+		adir := filepath.Clean(filepath.Dir(a.Socket))
+		if profRoot == adir || strings.HasPrefix(profRoot, adir+"/") || strings.HasPrefix(adir, profRoot+"/") {
+			return browsercdp.Config{}, browsercdp.ErrCustody
+		}
+	}
+	return bcfg, nil
+}
+
+func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath, browserConfigPath string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -699,6 +768,20 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 	if err != nil {
 		return fail(err.Error())
 	}
+	var browserRunner *browsercdp.Runner
+	var browserMaxConcurrent int
+	if browserConfigPath != "" {
+		bcfg, berr := loadBrowserConfig(browserConfigPath, brokerUID, vaultPath, cfg)
+		if berr != nil {
+			return fail(berr.Error())
+		}
+		browserRunner, berr = browsercdp.NewRunner(bcfg)
+		if berr != nil {
+			return fail(berr.Error())
+		}
+		browserMaxConcurrent = bcfg.MaxConcurrent
+		defer func() { _ = browserRunner.CleanupOrphans() }()
+	}
 	endpoints, err := listenIsolatedEndpoints(cfg, brokerUID)
 	if err != nil {
 		return fail(err.Error())
@@ -726,6 +809,12 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 		if err != nil || !ok {
 			session.Lock()
 			return fail(errIsolatedAgentUnknown.Error())
+		}
+	}
+	if browserRunner != nil {
+		if err := session.SetBrowserRunner(browserRunner, browserMaxConcurrent); err != nil {
+			session.Lock()
+			return fail(err.Error())
 		}
 	}
 	absolute := time.NewTimer(lifetime)
