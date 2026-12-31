@@ -429,6 +429,11 @@ func (r *Runner) driveCDP(
 				}
 				topTabID = ti.TargetID
 			case "browser":
+			case "browser_ui":
+				if !strings.HasPrefix(ti.URL, "chrome://") {
+					r.diagf("cdp step=getTargets forbidden browser_ui url")
+					return vault.BrowserRunResult{AuditCode: "denied_malformed"}, vault.ErrBrowserUpstream
+				}
 			default:
 				// Extension background_page, service_worker, shared_worker, worker, iframe -> fail closed.
 				r.diagf("cdp step=getTargets forbidden target type=%q", ti.Type)
@@ -567,12 +572,14 @@ func (r *Runner) driveCDP(
 						TargetInfo struct {
 							TargetID string `json:"targetId"`
 							Type     string `json:"type"`
+							URL      string `json:"url"`
 						} `json:"targetInfo"`
 					}
 					if json.Unmarshal(ev.Params, &p) == nil &&
 						p.TargetInfo.TargetID != topTargetID &&
 						p.TargetInfo.TargetID != topTabID &&
-						p.TargetInfo.Type != "browser" {
+						p.TargetInfo.Type != "browser" &&
+						!(p.TargetInfo.Type == "browser_ui" && strings.HasPrefix(p.TargetInfo.URL, "chrome://")) {
 						r.diagf("cdp event=targetCreated forbidden type=%q", p.TargetInfo.Type)
 						go func(tid string) {
 							_ = cdp.call(evCtx, "", "Target.closeTarget", map[string]any{"targetId": tid}, nil)
@@ -585,9 +592,12 @@ func (r *Runner) driveCDP(
 						TargetInfo struct {
 							TargetID string `json:"targetId"`
 							Type     string `json:"type"`
+							URL      string `json:"url"`
 						} `json:"targetInfo"`
 					}
-					if json.Unmarshal(ev.Params, &p) == nil && p.TargetInfo.TargetID != topTargetID {
+					if json.Unmarshal(ev.Params, &p) == nil &&
+						p.TargetInfo.TargetID != topTargetID &&
+						!(p.TargetInfo.Type == "browser_ui" && strings.HasPrefix(p.TargetInfo.URL, "chrome://")) {
 						go func(tid string) {
 							_ = cdp.call(evCtx, "", "Target.closeTarget", map[string]any{"targetId": tid}, nil)
 						}(p.TargetInfo.TargetID)
@@ -752,6 +762,7 @@ func (r *Runner) driveCDP(
 							Headers map[string]string `json:"headers"`
 						} `json:"request"`
 						ResourceType        string `json:"resourceType"`
+						ResponseErrorReason string `json:"responseErrorReason"`
 						ResponseStatusCode  int    `json:"responseStatusCode"`
 						ResponseHeaders     []struct {
 							Name  string `json:"name"`
@@ -763,11 +774,21 @@ func (r *Runner) driveCDP(
 					}
 					go func() {
 						failReq := func(reason, auditCode string, cause error) {
+							r.diagf("cdp fetch_fail reason=%s audit=%s method=%s res=%s", reason, auditCode, p.Request.Method, p.ResourceType)
 							_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
 								"requestId":   p.RequestID,
 								"errorReason": reason,
 							}, nil)
 							triggerAbort(auditCode, cause)
+						}
+						// Response-stage error (e.g., TLS cert failure)?
+						if p.ResponseErrorReason != "" {
+							if strings.Contains(p.ResponseErrorReason, "Cert") || strings.Contains(p.ResponseErrorReason, "SSL") {
+								failReq(p.ResponseErrorReason, "denied_destination", vault.ErrDeniedDestination)
+							} else {
+								failReq(p.ResponseErrorReason, "upstream_error", vault.ErrBrowserUpstream)
+							}
+							return
 						}
 						// Response stage?
 						if p.ResponseStatusCode > 0 {
@@ -853,6 +874,16 @@ func (r *Runner) driveCDP(
 							return
 
 						case phaseCredLock:
+							// Block browser-initiated /favicon.ico without aborting validation/fill.
+							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
+								(p.ResourceType == "Other" || p.ResourceType == "Image") {
+								stMu.Unlock()
+								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+									"requestId":   p.RequestID,
+									"errorReason": "BlockedByClient",
+								}, nil)
+								return
+							}
 							// During validation/fill before submit, ZERO outbound requests permitted.
 							stMu.Unlock()
 							failReq("BlockedByClient", "denied_origin", vault.ErrDeniedOrigin)
