@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -291,6 +292,103 @@ func TestBrowserLimitsAndOrphanCrashRecovery(t *testing.T) {
 	}
 	if _, err := os.Stat(activeDir); err != nil {
 		t.Fatalf("active profile dir was erroneously removed: %v", err)
+	}
+}
+
+func TestStaleOrphanManifestNeverKillsReusedGroup(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "run-stale0000000")
+	if err := os.Mkdir(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	pid := cmd.Process.Pid
+	start, ok := readProcStartTime(pid)
+	if !ok {
+		t.Fatal("cannot identify fixture process")
+	}
+	uid := uint32(os.Geteuid())
+	if err := writeRunMeta(profile+".meta", runMeta{
+		ProfileDir: profile, OwnerUID: uid, PID: pid, PGID: pid, StartTime: start + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecoverOrphanedProfiles(root, uid, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("stale manifest targeted unrelated process: %v", err)
+	}
+	// A killed-but-unreaped child still accepts kill(pid, 0); inspect state.
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil || strings.HasPrefix(string(raw[strings.LastIndex(string(raw), ")")+2:]), "Z ") {
+		t.Fatal("stale manifest killed unrelated fixture")
+	}
+}
+
+func TestTeardownReapsOnlyOwnAdoptedChildren(t *testing.T) {
+	enableSubreaper()
+	type tree struct {
+		cmd   *exec.Cmd
+		pid   int
+		child int
+		start uint64
+	}
+	startTree := func() tree {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", "-c", "sleep 60 & echo $!; wait")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				st, _ := readProcStartTime(cmd.Process.Pid)
+				killProcessTreeAndSweep(cmd.Process.Pid, cmd.Process.Pid, st, "", uint32(os.Geteuid()))
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+		line, err := bufio.NewReader(out).ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		child, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, ok := readProcStartTime(cmd.Process.Pid)
+		if !ok {
+			t.Fatal("missing group leader identity")
+		}
+		return tree{cmd, cmd.Process.Pid, child, start}
+	}
+	a, b := startTree(), startTree()
+	uid := uint32(os.Geteuid())
+	killProcessTreeAndSweep(a.pid, a.pid, a.start, "", uid)
+	_ = a.cmd.Wait()
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", a.child)); !os.IsNotExist(err) {
+		t.Fatalf("adopted child not reaped: %v", err)
+	}
+	if err := syscall.Kill(b.pid, 0); err != nil {
+		t.Fatal("other invocation leader affected")
+	}
+	if err := syscall.Kill(b.child, 0); err != nil {
+		t.Fatal("other invocation descendant affected")
+	}
+	killProcessTreeAndSweep(b.pid, b.pid, b.start, "", uid)
+	_ = b.cmd.Wait()
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", b.child)); !os.IsNotExist(err) {
+		t.Fatalf("second adopted child not reaped: %v", err)
 	}
 }
 

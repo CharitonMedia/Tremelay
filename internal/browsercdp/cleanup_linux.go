@@ -116,40 +116,102 @@ func procOwnedBy(pid int, uid uint32) bool {
 	return ok && st.Uid == uid
 }
 
-func procCmdlineContains(pid int, needle string) bool {
-	if needle == "" {
+func procCmdlineContains(pid int, profileDir string) bool {
+	if profileDir == "" {
 		return false
 	}
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {
 		return false
 	}
-	return bytes.Contains(raw, []byte(needle))
-}
-
-// killProcessTreeAndSweep terminates the process group and sweeps /proc for
-// any descendant process owned by ownerUID still matching pgid or referencing
-// profileDir in its cmdline (including detached renderer/utility children).
-func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string, ownerUID uint32) {
-	myPID := os.Getpid()
-	if pgid > 1 && pgid != myPID {
-		// Verify pid/starttime before killing -pgid when recovering orphans.
-		if pid <= 0 || startTime == 0 {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		} else if curStart, ok := readProcStartTime(pid); ok && curStart == startTime && procOwnedBy(pid, ownerUID) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	for _, arg := range bytes.Split(raw, []byte{0}) {
+		if string(arg) == "--user-data-dir="+profileDir {
+			return true
 		}
 	}
+	return false
+}
+
+// verifiedProcessGroup accepts a group only when its recorded leader still
+// has the expected identity, ownership and process group.
+func verifiedProcessGroup(pid, pgid int, startTime uint64, ownerUID uint32) int {
+	if pid <= 1 || pgid != pid || pid == os.Getpid() || startTime == 0 {
+		return 0
+	}
+	if current, ok := readProcStartTime(pid); !ok || current != startTime || !procOwnedBy(pid, ownerUID) {
+		return 0
+	}
+	if current, ok := readProcPGID(pid); !ok || current != pgid {
+		return 0
+	}
+	return pgid
+}
+
+// killProcessTreeAndSweep kills only verified group or profile members, tracks
+// their identities across reparenting, and reaps adopted children by exact PID.
+// The bridge itself is excluded from the adopted-child wait because its exec.Cmd owns that wait.
+func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string, ownerUID uint32) {
+	myPID := os.Getpid()
+	known := map[int]uint64{}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		matched := findMatchingProcs(pgid, profileDir, ownerUID, myPID)
-		if len(matched) == 0 {
-			return
+		trustedGroup := verifiedProcessGroup(pid, pgid, startTime, ownerUID)
+		members := findMatchingProcs(trustedGroup, profileDir, ownerUID, myPID)
+		if verifiedProcessGroup(pid, pgid, startTime, ownerUID) != trustedGroup {
+			trustedGroup = 0
 		}
-		for _, p := range matched {
-			_ = syscall.Kill(p, syscall.SIGKILL)
+		for _, p := range members {
+			st, ok := readProcStartTime(p)
+			if !ok {
+				continue
+			}
+			group, inGroup := readProcPGID(p)
+			if !(trustedGroup != 0 && inGroup && group == trustedGroup) && !procCmdlineContains(p, profileDir) {
+				continue
+			}
+			if current, ok := readProcStartTime(p); ok && current == st && procOwnedBy(p, ownerUID) {
+				known[p] = st
+			}
 		}
-		if time.Now().After(deadline) {
+		// Record identities before group kill, while descendants still have
+		// cmdlines and the leader can prove group custody.
+		if trustedGroup != 0 && verifiedProcessGroup(pid, pgid, startTime, ownerUID) == trustedGroup {
+			_ = syscall.Kill(-trustedGroup, syscall.SIGKILL)
+		}
+		pending := false
+		for p, st := range known {
+			current, ok := readProcStartTime(p)
+			if !ok || current != st || !procOwnedBy(p, ownerUID) {
+				delete(known, p)
+				continue
+			}
+			// pidfd pins the exact process across reuse between verification
+			// and signal. Recheck identity after opening the handle.
+			fd, err := unix.PidfdOpen(p, 0)
+			if err == nil {
+				if cur, ok := readProcStartTime(p); ok && cur == st && procOwnedBy(p, ownerUID) {
+					_ = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+					if p != pid {
+						// Target the pinned identity, never an arbitrary or
+						// reused child PID. ECHILD before adoption is normal.
+						var info unix.Siginfo
+						if err := unix.Waitid(unix.P_PIDFD, fd, &info, unix.WEXITED|unix.WNOHANG, nil); err == nil && info.Signo != 0 {
+							delete(known, p)
+						}
+					}
+				}
+				_ = unix.Close(fd)
+			}
+			if p == pid {
+				// cmd.Wait will reap the bridge after this sweep.
+				continue
+			}
+			if _, exists := known[p]; !exists {
+				continue
+			}
+			pending = true
+		}
+		if !pending || time.Now().After(deadline) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)

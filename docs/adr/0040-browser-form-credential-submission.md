@@ -405,7 +405,10 @@ Inside Chromium over private anonymous pipe FDs 3 & 4:
 1. **All-target auto-attach:** `Target.setAutoAttach(autoAttach:true,
    waitForDebuggerOnStart:true, flatten:true)`. Any popup/new tab/window,
    `worker`, `shared_worker`, `service_worker`, or out-of-process iframe is
-   immediately terminated (`Target.closeTarget`) and aborts fail-closed.
+   immediately terminated (`Target.closeTarget`) and aborts fail-closed. The
+   top-page service-worker registration API also refuses registration before
+   site scripts can initiate an asynchronous worker fetch; the browser Fetch
+   and target gates remain independent mandatory controls.
 2. **Download & dialog refusal:** `Browser.setDownloadBehavior(deny)`; any
    `Browser.downloadWillBegin` or `Page.javascriptDialogOpening` aborts.
 3. **Scheme & origin allowlist (`Fetch.enable` on `Request` + `Response`):**
@@ -551,10 +554,10 @@ subprocesses that detach or reparent:
    inside `profile_root`) recording `profile_dir`, `owner_uid`, `pgid`, `pid`,
    and `/proc/<pid>/stat` process `starttime` (updated immediately after spawn).
 3. **Normal & error teardown:** Best-effort `Storage.clearDataForOrigin("all")`
-   + `Browser.close` (2s cap) -> unconditional `SIGKILL` to `-pgid` -> `/proc`
-   sweep killing any remaining process owned by `brokerUID` whose `pgid` matches
-   OR whose `/proc/<pid>/cmdline` references `<ephemeral_profile_dir>` -> reap
-   children -> close `AF_UNIX` egress proxy -> `os.RemoveAll(ephemeral_profile_dir)`
+   + `Browser.close` (2s cap) -> `SIGKILL` to the verified invocation group ->
+   `/proc` sweep of broker-owned processes whose group is verified or whose
+   argv contains the exact `--user-data-dir=<ephemeral_profile_dir>` -> reap
+   only identified adopted descendants with PID-bound waits -> close `AF_UNIX` egress proxy -> `os.RemoveAll(ephemeral_profile_dir)`
    + remove `.meta` -> assert directory no longer exists.
 4. **Unexpected-broker-crash orphan sweeper (`RecoverOrphanedBrowserProfiles`):**
    Runs automatically at:
@@ -564,9 +567,11 @@ subprocesses that detach or reparent:
    - **daemon shutdown / `LOCK`**.
    For every leftover `run-*` directory or `run-*.meta` file in `profile_root`:
    - Reads `.meta` (if present), verifies `owner_uid == brokerUID`, checks
-     `/proc` for any live process owned by `brokerUID` matching `(pid, starttime)`
-     or `pgid` or containing `--user-data-dir=<profile_dir>` in `/proc/<pid>/cmdline`
-     (strictly preventing PID-reuse false kills!).
+     `/proc` for processes owned by `brokerUID`. Trust a group only while its
+     recorded leader matches `(pid, starttime, pgid)`; otherwise match only
+     the exact `--user-data-dir=<profile_dir>` argument. Signal and reap
+     individually identified descendants with PID-bound handles to prevent
+     PID-reuse false kills or consuming another invocation’s children.
    - Sends `SIGKILL` to every matched process and process group, waits briefly
      for exit, and recursively deletes the orphaned profile directory, sockets,
      and `.meta` file.

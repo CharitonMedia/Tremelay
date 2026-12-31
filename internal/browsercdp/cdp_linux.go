@@ -181,6 +181,7 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 	var pgid int
 	var pid int
 	var startTime uint64
+	var killTree func()
 	var origin string
 	if req.ApprovedPort == "443" {
 		origin = "https://" + req.ApprovedHost
@@ -200,8 +201,8 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 			closeCancel()
 			pipeClient.close()
 		}
-		if pgid > 0 || pid > 0 {
-			killProcessTreeAndSweep(pid, pgid, startTime, profileDir, r.brokerUID)
+		if killTree != nil {
+			killTree()
 		}
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Wait()
@@ -302,9 +303,14 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 
 	pipeClient = newCDPPipeClient(fromChildR, toChildW)
 	// Cancel pipe and kill browser immediately if ctx expires or vault locks.
+	killTree = sync.OnceFunc(func() {
+		killProcessTreeAndSweep(pid, pgid, startTime, profileDir, r.brokerUID)
+		// The retained exec.Cmd owns this bridge even if /proc lookup failed.
+		_ = cmd.Process.Kill()
+	})
 	stopKill := context.AfterFunc(ctx, func() {
 		pipeClient.close()
-		killProcessTreeAndSweep(pid, pgid, startTime, profileDir, r.brokerUID)
+		killTree()
 	})
 	defer stopKill()
 
@@ -510,6 +516,28 @@ func (r *Runner) driveCDP(
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 	}
 
+	// A service-worker registration may start a network fetch asynchronously
+	// before CDP publishes its target. Refuse the page API synchronously before
+	// navigation; retain browser Fetch and target gates as independent controls.
+	const swDeniedBinding = "__tremelayServiceWorkerDenied"
+	if err := cdp.call(ctx, sid, "Runtime.addBinding", map[string]any{"name": swDeniedBinding}, nil); err != nil {
+		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
+	}
+	if err := cdp.call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": `(() => {
+		if (typeof ServiceWorkerContainer === "undefined") return;
+		const report = globalThis.__tremelayServiceWorkerDenied;
+		Object.defineProperty(ServiceWorkerContainer.prototype, "register", {
+			value: function () {
+				report("");
+				return Promise.reject(new DOMException("Service workers are not permitted", "SecurityError"));
+			},
+			configurable: false,
+			writable: false
+		});
+	})()`}, nil); err != nil {
+		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
+	}
+
 	// Shared state synchronized between the CDP event processor and main state machine.
 	type phase int
 	const (
@@ -583,6 +611,13 @@ func (r *Runner) driveCDP(
 					return
 				}
 				switch ev.Method {
+				case "Runtime.bindingCalled":
+					var p struct {
+						Name string `json:"name"`
+					}
+					if json.Unmarshal(ev.Params, &p) == nil && p.Name == swDeniedBinding {
+						triggerAbort("denied_malformed", vault.ErrDeniedMalformed)
+					}
 				case "Target.targetCreated":
 					var p struct {
 						TargetInfo struct {
