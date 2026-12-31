@@ -127,6 +127,7 @@ CREATE TABLE audit (
   target_id TEXT NOT NULL DEFAULT '',
   request_id TEXT NOT NULL DEFAULT '',
   decision TEXT NOT NULL DEFAULT '',
+  statement_id TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (vault_id) REFERENCES vault(id)
 );`
 
@@ -510,7 +511,7 @@ func auditSchemaReady(db *sql.DB) error {
 	for _, name := range []string{
 		"seq", "time", "action", "vault_id", "credential_id", "credential_type", "result", "prev_hash", "hash",
 		"agent_id", "grant_id", "operation", "v", "class", "ref_seq", "reasons", "cred_gen",
-		"actor_id", "org_id", "target_id", "request_id", "decision",
+		"actor_id", "org_id", "target_id", "request_id", "decision", "statement_id",
 	} {
 		if !cols[name] {
 			return ErrCorrupt
@@ -548,6 +549,7 @@ func migrateAudit(db *sql.DB) error {
 		{"target_id", `ALTER TABLE audit ADD COLUMN target_id TEXT NOT NULL DEFAULT ''`},
 		{"request_id", `ALTER TABLE audit ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`},
 		{"decision", `ALTER TABLE audit ADD COLUMN decision TEXT NOT NULL DEFAULT ''`},
+		{"statement_id", `ALTER TABLE audit ADD COLUMN statement_id TEXT NOT NULL DEFAULT ''`},
 	}
 	missing := false
 	for _, col := range adds {
@@ -717,7 +719,7 @@ func readAuditRows(db queryer) ([]auditEvent, error) {
 }
 
 func readAuditRowsMode(db queryer, legacy bool) ([]auditEvent, error) {
-	columns := strings.Split("seq,time,action,vault_id,credential_id,credential_type,result,prev_hash,hash,agent_id,grant_id,operation,v,class,ref_seq,reasons,cred_gen,actor_id,org_id,target_id,request_id,decision", ",")
+	columns := strings.Split("seq,time,action,vault_id,credential_id,credential_type,result,prev_hash,hash,agent_id,grant_id,operation,v,class,ref_seq,reasons,cred_gen,actor_id,org_id,target_id,request_id,decision,statement_id", ",")
 	inferVersion := false
 	if legacy {
 		present, err := auditColumnSet(db)
@@ -749,7 +751,7 @@ func readAuditRowsMode(db queryer, legacy bool) ([]auditEvent, error) {
 	for rows.Next() {
 		var ev auditEvent
 		var seq, ref, gen int64
-		if err := rows.Scan(&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision); err != nil {
+		if err := rows.Scan(&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID); err != nil {
 			return nil, ErrCorrupt
 		}
 		if inferVersion {
@@ -918,10 +920,10 @@ func updateVault(tx *sql.Tx, h fileHeader, prevSeq uint64) error {
 func insertAudit(tx *sql.Tx, ev auditEvent) error {
 	_, err := tx.Exec(`INSERT INTO audit (
 		seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen,
-		actor_id, org_id, target_id, request_id, decision
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		actor_id, org_id, target_id, request_id, decision, statement_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		int64(ev.Seq), ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.Prev, ev.Hash, ev.AgentID, ev.GrantID, ev.Operation, ev.V, ev.Class, int64(ev.RefSeq), ev.Reasons, int64(ev.CredGen),
-		ev.ActorID, ev.OrgID, ev.TargetID, ev.RequestID, ev.Decision)
+		ev.ActorID, ev.OrgID, ev.TargetID, ev.RequestID, ev.Decision, ev.StatementID)
 	if err != nil {
 		var sqliteErr *sqlite.Error
 		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
@@ -977,8 +979,8 @@ func appendDenial(db *sql.DB, vaultID string) error {
 func readAuditTip(tx *sql.Tx) (auditEvent, error) {
 	var ev auditEvent
 	var seq, ref, gen int64
-	err := tx.QueryRow(`SELECT seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen, actor_id, org_id, target_id, request_id, decision FROM audit ORDER BY seq DESC LIMIT 1`).Scan(
-		&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision,
+	err := tx.QueryRow(`SELECT seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen, actor_id, org_id, target_id, request_id, decision, statement_id FROM audit ORDER BY seq DESC LIMIT 1`).Scan(
+		&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID,
 	)
 	if err != nil || seq <= 0 || ref < 0 || gen < 0 || ev.V != auditVersionForEvent(ev) {
 		return auditEvent{}, ErrAudit

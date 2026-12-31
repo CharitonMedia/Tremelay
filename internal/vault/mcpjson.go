@@ -87,7 +87,7 @@ func parseJV(raw []byte, i, depth int) (jv, int, error) {
 		}
 		return jv{kind: 'z', rawBeg: i, rawEnd: i + 4}, i + 4, nil
 	case '-':
-		return jv{}, i, errMCPSyntax
+		return parseNumber(raw, i)
 	default:
 		if raw[i] >= '0' && raw[i] <= '9' {
 			return parseNumber(raw, i)
@@ -147,7 +147,19 @@ func parseObject(raw []byte, i, depth int) (jv, int, error) {
 
 func parseNumber(raw []byte, i int) (jv, int, error) {
 	start := i
+	neg := false
+	if raw[i] == '-' {
+		neg = true
+		i++
+		if i >= len(raw) || raw[i] < '0' || raw[i] > '9' {
+			return jv{}, start, errMCPSyntax
+		}
+	}
 	if raw[i] == '0' {
+		if neg {
+			// Reject -0 and leading zeros such as -01.
+			return jv{}, start, errMCPSyntax
+		}
 		i++
 	} else {
 		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
@@ -163,21 +175,44 @@ func parseNumber(raw []byte, i int) (jv, int, error) {
 }
 
 func parseI64(tok string) (int64, bool) {
-	if tok == "" || (len(tok) > 1 && tok[0] == '0') {
+	if tok == "" {
 		return 0, false
 	}
-	var n int64
-	for _, c := range tok {
+	neg := false
+	s := tok
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+		if s == "" || s[0] == '0' {
+			return 0, false
+		}
+	} else if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	var u uint64
+	const maxPos = 1<<63 - 1
+	const maxNeg = 1 << 63
+	limit := uint64(maxPos)
+	if neg {
+		limit = maxNeg
+	}
+	for _, c := range s {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		d := int64(c - '0')
-		if n > (1<<63-1)/10 || (n == (1<<63-1)/10 && d > (1<<63-1)%10) {
+		d := uint64(c - '0')
+		if u > (limit-d)/10 {
 			return 0, false
 		}
-		n = n*10 + d
+		u = u*10 + d
 	}
-	return n, true
+	if neg {
+		if u == maxNeg {
+			return -1 << 63, true
+		}
+		return -int64(u), true
+	}
+	return int64(u), true
 }
 
 func parseJSONString(raw []byte, i int) (string, int, error) {

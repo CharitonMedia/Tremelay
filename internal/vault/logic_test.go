@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -245,6 +246,9 @@ func TestNoGetSecretMethod(t *testing.T) {
 	if _, ok := sessionType.MethodByName("GenerateTOTP"); ok {
 		t.Fatal("human session exports TOTP generation")
 	}
+	if _, ok := sessionType.MethodByName("QueryDatabase"); ok {
+		t.Fatal("human session exports database brokering")
+	}
 	for _, typ := range []reflect.Type{sessionType, reflect.TypeOf(&AgentPrincipal{})} {
 		for i := 0; i < typ.NumMethod(); i++ {
 			name := strings.ToLower(typ.Method(i).Name)
@@ -254,7 +258,7 @@ func TestNoGetSecretMethod(t *testing.T) {
 		}
 	}
 	typ := reflect.TypeOf(&AgentPrincipal{})
-	if typ.NumMethod() != 9 {
+	if typ.NumMethod() != 10 {
 		t.Fatalf("agent method count %d", typ.NumMethod())
 	}
 	for i := 0; i < typ.NumMethod(); i++ {
@@ -428,6 +432,51 @@ func TestNoGetSecretMethod(t *testing.T) {
 					}
 				case "ExpiresAt":
 					if f.Type != reflect.TypeOf(time.Time{}) {
+						t.Fatal(f.Name)
+					}
+				default:
+					t.Fatal(f.Name)
+				}
+			}
+		case "QueryDatabase":
+			if m.Type.NumIn() != 3 || m.Type.NumOut() != 2 {
+				t.Fatalf("QueryDatabase signature in %d out %d", m.Type.NumIn(), m.Type.NumOut())
+			}
+			if m.Type.In(1) != reflect.TypeOf((*context.Context)(nil)).Elem() {
+				t.Fatalf("QueryDatabase arg 1 %s", m.Type.In(1))
+			}
+			req := m.Type.In(2)
+			if req != reflect.TypeOf(DBQueryRequest{}) || req.NumField() != 3 {
+				t.Fatalf("db query request %s", req)
+			}
+			for j := 0; j < req.NumField(); j++ {
+				f := req.Field(j)
+				switch f.Name {
+				case "CredentialID", "Resource":
+					if f.Type.Kind() != reflect.String {
+						t.Fatal(f.Name)
+					}
+				case "Params":
+					if f.Type.Kind() != reflect.Map {
+						t.Fatal(f.Name)
+					}
+				default:
+					t.Fatal(f.Name)
+				}
+			}
+			resp := m.Type.Out(0)
+			if resp != reflect.TypeOf(DBQueryResponse{}) || resp.NumField() != 3 {
+				t.Fatalf("db query response %s", resp)
+			}
+			for j := 0; j < resp.NumField(); j++ {
+				f := resp.Field(j)
+				switch f.Name {
+				case "StatementID":
+					if f.Type.Kind() != reflect.String {
+						t.Fatal(f.Name)
+					}
+				case "Columns", "Rows":
+					if f.Type.Kind() != reflect.Slice {
 						t.Fatal(f.Name)
 					}
 				default:

@@ -396,10 +396,11 @@ client-certificate headers, unknown paths/methods/protocol versions/tools,
 bearer-only fallback, and cross-client token, `Mcp-Session-Id`, or handle
 copying all fail closed. Both HTTP request admission and the credential-release
 boundary (`attestStillBound`, `totpStillBound`, `checkExactNetwork`,
-`sshReleaseUnlocked`) re-verify client certificate validity (`NotBefore <= now
-<= NotAfter`) and live `enrollments.json` enrollment state alongside vault
-token generation, grant state, and ADR 0034 rollback witness checks. Non-Linux
-platforms fail closed rather than enabling a less isolated remote fallback.
+`sshReleaseUnlocked`, `recheckDBAuthorityLocked`) re-verify client certificate
+validity (`NotBefore <= now <= NotAfter`) and live `enrollments.json`
+enrollment state alongside vault token generation, grant state, and ADR 0034
+rollback witness checks. Non-Linux platforms fail closed rather than enabling a
+less isolated remote fallback.
 
 Remaining limits:
 
@@ -435,3 +436,44 @@ Remaining limits:
   request transmitted, Ed25519/SSH signature released, or TOTP code generated),
   client disconnection, cancellation, or later revocation cannot recall it; no
   automatic retry is performed on ambiguous transport outcomes.
+
+## Database session brokering limits
+
+[ADR 0038](docs/adr/0038-database-session-brokering.md) adds `db_query` for
+read-only PostgreSQL statements only. Agents never receive a database password,
+DSN, SQL text, connection handle, or arbitrary SQL tool; they invoke one
+human-defined immutable statement revision by exact capability handle with
+strictly validated typed parameters bound via PostgreSQL Extended Query
+Protocol (`ExecParams`) and receive only the approved typed column projection.
+Grants pin `DBBindingDigest` over destination, database identity, role, TLS
+trust, `allowed_cidrs`, effective limits, and immutable statement definition,
+and agent token generation, grant authority, credential binding, and rollback
+witness continuity are revalidated immediately before dialing and immediately
+before releasing rows. Operational configuration enforces `verify-full` TLS
+1.2+, `scram-sha-256`, single DNS lookup with pinned dialing, `PG*`/proxy
+isolation (failing closed on `PGSERVICE`/`PGSERVICEFILE`), explicit private
+CIDR allowlisting for RFC 1918/6598/4193 ranges, and unconditional refusal of
+loopback, link-local/metadata, `localhost`, IP literals, obfuscated IPs, and
+mixed DNS answers. Audit version 6 records the opaque 32-hex `statement_id`
+without raw parameters, SQL, rows, or passwords; older binaries fail closed on
+v6 rows rather than downgrading.
+
+Remaining limits:
+- **Read-only SQL is not a complete security sandbox:** PostgreSQL read-only
+  transactions block table writes and DDL inside the transaction, but do not
+  alone neutralize `SECURITY DEFINER` functions, extensions (`dblink`,
+  `postgres_fdw`), privileged catalog/file functions, role switching
+  (`SET ROLE`), or temporary objects (`TEMP`). Operators MUST provision a
+  dedicated `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION
+  NOBYPASSRLS` role with zero parent/predefined role memberships, `REVOKE TEMP`
+  and `REVOKE ALL ON DATABASE ... FROM PUBLIC`, and minimal object grants.
+- **Authorized malicious database residual:** Literal scanning withholds
+  recognized encodings (raw, percent-escaped, base64, shifted-base64, hex,
+  JSON-escaped) of the database password across cells and MCP serialization,
+  but an authorized malicious database can intentionally encode or split a
+  secret or return sensitive data from granted tables. Only human-trusted
+  destinations and projections are supported.
+- **Non-recallable server-side work:** Cancellation, timeout, vault lock, grant
+  revocation, or shutdown closes the connection, prevents new uses, and
+  withholds unreleased results, but cannot undo server-side work already
+  executed; ambiguous completion never retries automatically.

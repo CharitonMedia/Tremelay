@@ -189,6 +189,30 @@ finalization under ADR 0034). The operation reuses `HTTPRequest`/`HTTPResponse`
 on `AgentPrincipal.BrokerOAuth` and the existing `http_broker` wire shape on
 `AgentCapability`, local MCP profiles, and `tremelay daemon`.
 
+## Database session brokering
+
+[ADR 0038](docs/adr/0038-database-session-brokering.md) adds the `db_query`
+grant operation for PostgreSQL-only, broker-executed read-only statements on
+vault-held `database` credentials. Each encrypted credential binds one
+PostgreSQL destination (`host`, `port`, `database`), dedicated least-privilege
+`role`, `password`, mandatory `verify-full` TLS trust (system roots or pinned
+CA PEM), `scram-sha-256` auth requirement, optional explicit private-network
+`allowed_cidrs`, quantified limits, and an immutable catalog of human-defined
+statements with typed parameters and fixed result-column allowlists. Existing
+opaque `database` credentials remain compatible for non-`db_query` custody.
+Each `db_query` grant pins the opaque 32-hex `DBStatementID`, revision, and
+`DBBindingDigest` (SHA-256 over destination, role, TLS trust, CIDRs, limits,
+and statement definition, excluding only password) so replacing a credential
+cannot silently transfer grant authority to another destination or database
+identity. Execution uses one fresh non-pooled `pgconn` connection per call over
+a single-lookup pinned dialer with ambient `PG*`/proxy isolation, startup
+`is_superuser == "off"` verification, explicit `BEGIN TRANSACTION READ ONLY` +
+`ROLLBACK`, Extended Query Protocol driver parameter binding (`ExecParams`),
+streaming row/field/byte/wire-frame caps, password-form reflection withholding,
+and version-6 audit rows (`audit.statement_id`) synchronized with ADR 0034
+rollback witness finalization before dialing and before releasing results. See
+[docs/database-broker.md](docs/database-broker.md).
+
 ## Provider-assisted credential rotation
 
 [ADR 0037](docs/adr/0037-provider-assisted-rotation.md) adds a human

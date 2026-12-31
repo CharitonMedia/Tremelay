@@ -26,8 +26,16 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.12'
+      - name: Ensure PostgreSQL binaries for real database broker fixture (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && ! command -v initdb >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql
+          fi
       # internal/vault can take ~10m on windows-latest; the default is 10m.
       - run: go test -timeout 20m ./...
+        env:
+          TREMELAY_REQUIRE_REAL_PG_TESTS: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       - name: Isolated broker real OS-identity tests (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: sudo env PATH="$PATH" GOTOOLCHAIN="$GOTOOLCHAIN" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE=/tmp/tremelay-root-gocache TREMELAY_REQUIRE_REAL_ISOLATION_TESTS=1 go test -buildvcs=false -v -count=1 -run TestIsolatedBrokerRealOS ./cmd/tremelay
@@ -45,7 +53,12 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.12'
-      - run: go test -race ./...
+      - name: Ensure PostgreSQL binaries for real database broker fixture
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && ! command -v initdb >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql
+          fi
+      - run: TREMELAY_REQUIRE_REAL_PG_TESTS=1 go test -race ./...
 
   vuln:
     runs-on: ubuntu-latest

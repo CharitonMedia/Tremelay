@@ -14,6 +14,7 @@ const (
 	auditNoticeVersion      = 3
 	auditHealthVersion      = 4
 	auditGrantDenialVersion = 5
+	auditDBQueryVersion     = 6
 
 	actionCreate      = "vault_create"
 	actionUnlock      = "vault_unlock"
@@ -41,6 +42,7 @@ const (
 	actionLocalAttest        = "local_attest"
 	actionSSHUserAuth        = "ssh_userauth"
 	actionTOTPGenerate       = "totp_generate"
+	actionDBQuery            = "db_query"
 	actionAgentCap           = "agent_capability"
 	actionNotify             = "notify"
 	actionContain            = "contain"
@@ -81,9 +83,12 @@ const (
 	resultDeniedAction      = "denied_action"
 	resultDeniedMalformed   = "denied_malformed"
 	resultDeniedAbuse       = "denied_abuse"
+	resultDeniedConcurrency = "denied_concurrency"
 	resultDeniedSecret      = "denied_secret"
 	resultDeniedDestructive = "denied_destructive"
 	resultUpstreamError     = "upstream_error"
+	resultLimitExceeded     = "limit_exceeded"
+	resultTimeout           = "timeout"
 	resultCompleted         = "completed"
 	resultRotated           = "rotated"
 	resultProviderRevoked   = "provider_revoked"
@@ -118,8 +123,9 @@ type auditEvent struct {
 	Operation string `json:"operation,omitempty"`
 	Class     string `json:"class,omitempty"`
 	RefSeq    uint64 `json:"ref_seq,omitempty"`
-	Reasons   string `json:"reasons,omitempty"`
-	CredGen   uint64 `json:"cred_gen,omitempty"`
+	Reasons     string `json:"reasons,omitempty"`
+	CredGen     uint64 `json:"cred_gen,omitempty"`
+	StatementID string `json:"statement_id,omitempty"`
 	// ActorID, OrgID, TargetID, RequestID, and Decision are columns of the
 	// removed shared-vault authorization. No audit version authenticates
 	// them, so any row that carries one is rejected. See ADR 0015.
@@ -239,6 +245,12 @@ func eventHashV5(prev []byte, seq uint64, timeStr, action, vaultID, credID, cred
 	return hashParts(prev, seq, timeStr, action, vaultID, credID, credType, result, agentID, grantID, operation, reasons)
 }
 
+// eventHashV6 extends the version-2 preimage with the opaque 32-hex database
+// statement identifier for db_query audit rows (ADR 0038).
+func eventHashV6(prev []byte, seq uint64, timeStr, action, vaultID, credID, credType, result, agentID, grantID, operation, statementID string) []byte {
+	return hashParts(prev, seq, timeStr, action, vaultID, credID, credType, result, agentID, grantID, operation, statementID)
+}
+
 func hashParts(prev []byte, seq uint64, parts ...string) []byte {
 	return hashPartsTail(prev, seq, parts, nil)
 }
@@ -293,28 +305,33 @@ func nextAudit(chain []auditEvent, vaultID string, partial auditEvent) (auditEve
 	var sum []byte
 	switch ev.V {
 	case auditHealthVersion:
-		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || !canonicalReasons(ev.Reasons) || !sharedColumnsClear(ev) {
+		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || !canonicalReasons(ev.Reasons) || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHashV4(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.Reasons, ev.CredGen)
 	case auditNoticeVersion:
-		if ev.Class == "" || ev.RefSeq == 0 || ev.RefSeq >= ev.Seq || ev.Reasons != "" || ev.CredGen != 0 || !sharedColumnsClear(ev) {
+		if ev.Class == "" || ev.RefSeq == 0 || ev.RefSeq >= ev.Seq || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHashV3(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.Class, ev.RefSeq)
 	case auditCapabilityVersion:
-		if ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || !sharedColumnsClear(ev) {
+		if ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHashV2(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation)
 	case auditGrantDenialVersion:
 		if ev.Action != actionGrantCreate || ev.Result != resultDenied || !knownGrantCreateReason(ev.Reasons) ||
-			ev.Class != "" || ev.RefSeq != 0 || ev.CredGen != 0 || !sharedColumnsClear(ev) {
+			ev.Class != "" || ev.RefSeq != 0 || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHashV5(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.Reasons)
+	case auditDBQueryVersion:
+		if err := validDBQueryAudit(ev); err != nil {
+			return auditEvent{}, ErrAudit
+		}
+		sum = eventHashV6(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.StatementID)
 	default:
-		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || !sharedColumnsClear(ev) {
+		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHash(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result)
@@ -332,6 +349,8 @@ func auditVersionForEvent(ev auditEvent) int {
 
 func auditVersionFor(action string) int {
 	switch {
+	case action == actionDBQuery:
+		return auditDBQueryVersion
 	case healthAction(action) || action == actionRotate:
 		return auditHealthVersion
 	case noticeAction(action):
@@ -344,7 +363,7 @@ func auditVersionFor(action string) int {
 }
 
 func knownAuditVersion(v int) bool {
-	return v == auditVersion || v == auditCapabilityVersion || v == auditNoticeVersion || v == auditHealthVersion || v == auditGrantDenialVersion
+	return v == auditVersion || v == auditCapabilityVersion || v == auditNoticeVersion || v == auditHealthVersion || v == auditGrantDenialVersion || v == auditDBQueryVersion
 }
 
 func sharedColumnsClear(ev auditEvent) bool {
@@ -370,6 +389,8 @@ func hashEvent(prev []byte, ev auditEvent) []byte {
 		return eventHashV2(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation)
 	case auditGrantDenialVersion:
 		return eventHashV5(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.Reasons)
+	case auditDBQueryVersion:
+		return eventHashV6(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.StatementID)
 	default:
 		return eventHash(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result)
 	}
@@ -470,7 +491,7 @@ func knownAction(action string) bool {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionRemoteAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
-		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionDBQuery, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
@@ -494,6 +515,12 @@ func capabilityAction(action string) bool {
 }
 
 func validAuditShape(ev auditEvent) error {
+	if ev.Action == actionDBQuery {
+		return validDBQueryAudit(ev)
+	}
+	if ev.StatementID != "" {
+		return ErrAudit
+	}
 	if noticeAction(ev.Action) {
 		return validNoticeAudit(ev)
 	}
@@ -614,7 +641,8 @@ func validAuditShape(ev auditEvent) error {
 			ed25519OK := (ev.Operation == OpLocalArtifactAttest || ev.Operation == OpSSHUserAuth) && ev.CredType == CredTypeEd25519
 			totpOK := ev.Result == resultFailed && ev.Operation == OpTOTPGenerate && ev.CredType == CredTypeTOTP
 			oauthOK := ev.Result == resultFailed && ev.Operation == OpOAuthBroker && ev.CredType == CredTypeOAuth
-			if (!ed25519OK && !totpOK && !oauthOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
+			dbOK := ev.Result == resultFailed && ev.Operation == OpDBQuery && ev.CredType == CredTypeDatabase
+			if (!ed25519OK && !totpOK && !oauthOK && !dbOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 				return ErrAudit
 			}
 		default:
@@ -887,6 +915,10 @@ func validAgentCapAudit(ev auditEvent) error {
 			if ev.CredType != CredTypeOAuth {
 				return ErrAudit
 			}
+		case OpDBQuery:
+			if ev.CredType != CredTypeDatabase {
+				return ErrAudit
+			}
 		default:
 			if !networkOperation(ev.Operation) || ev.CredType == "" {
 				return ErrAudit
@@ -1009,7 +1041,7 @@ func suffixAllows(events []auditEvent, header fileHeader) error {
 		// time.Now().UTC().Format(time.RFC3339Nano). Any other metadata, a
 		// noncanonical timestamp, or a time outside [previous, now] is a
 		// forged suffix and must not be incorporated.
-		if ev.Action != actionUnlock || ev.Result != resultDenied || ev.VaultID != header.ID || ev.CredID != "" || ev.CredType != "" || ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || !sharedColumnsClear(ev) {
+		if ev.Action != actionUnlock || ev.Result != resultDenied || ev.VaultID != header.ID || ev.CredID != "" || ev.CredType != "" || ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return ErrAudit
 		}
 		ts, ok := canonicalAuditTime(ev.Time)

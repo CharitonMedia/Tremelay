@@ -1153,6 +1153,8 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 				KeyID:           cap.KeyID,
 				SSHUsername:     cap.SSHUsername,
 				SSHHostKey:      cap.SSHHostKey,
+				DBStatementID:   cap.DBStatementID,
+				DBStatementRev:  cap.DBStatementRev,
 			}
 			if err := enc.Encode(view); err != nil {
 				return errors.New("stdout write failed")
@@ -1210,6 +1212,8 @@ type capabilityEntry struct {
 	KeyID           string     `json:"key_id,omitempty"`
 	SSHUsername     string     `json:"ssh_username,omitempty"`
 	SSHHostKey      []byte     `json:"ssh_host_key,omitempty"`
+	DBStatementID   string     `json:"db_statement_id,omitempty"`
+	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
 }
 
 type opsFlag []string

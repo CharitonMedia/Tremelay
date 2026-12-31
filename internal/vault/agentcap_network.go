@@ -25,6 +25,10 @@ func capEntryScopeOK(op, resource, keyID string) bool {
 	if op == OpSSHUserAuth || op == OpTOTPGenerate {
 		return keyID == "" && validateResource(resource) == nil
 	}
+	if op == OpDBQuery {
+		_, _, ok := parseDBResource(resource)
+		return keyID == "" && ok
+	}
 	if keyID != "" {
 		return false
 	}
@@ -55,6 +59,10 @@ func (s *Session) capGrantSupported(g grantRecord) bool {
 	if op == OpTOTPGenerate {
 		c, ok := s.credByID(g.CredentialID)
 		return totpGrantShape(g) && validateResource(g.Resource) == nil && ok && c.Type == CredTypeTOTP
+	}
+	if op == OpDBQuery {
+		c, ok := s.credByID(g.CredentialID)
+		return dbGrantShape(g) && ok && c.Type == CredTypeDatabase
 	}
 	if op == OpHTTPBroker && !brokerGrantShape(g) {
 		return false

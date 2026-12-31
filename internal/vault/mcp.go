@@ -171,7 +171,7 @@ func bindMCPEndpoint(cap *AgentCapability, stdio, remote bool) (*MCPEndpoint, er
 	}, ep.onTool)
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolInvoke,
-		Description:  "Invoke the exact capability named by handle. http_request and totp_generate accept only handle; http_broker and oauth_broker take method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
+		Description:  "Invoke the exact capability named by handle. http_request and totp_generate accept only handle; http_broker and oauth_broker take method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; db_query takes a typed params object matching the human-defined read-only statement; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
 		InputSchema:  json.RawMessage(mcpInvokeInSchema),
 		OutputSchema: json.RawMessage(mcpInvokeOutSchema),
 	}, ep.onTool)
@@ -470,9 +470,13 @@ func (e *MCPEndpoint) capMessage(name string, args json.RawMessage) ([]byte, []b
 		msg, err := encodeCapDescribe(handle)
 		return msg, nil, err
 	case toolInvoke:
-		handle, payload, broker, err := toolInvokeArgs(args)
+		handle, payload, broker, dbParams, err := toolInvokeArgs(args)
 		if err != nil {
 			return nil, nil, err
+		}
+		if dbParams != nil {
+			msg, err := encodeDBInvoke(handle, dbParams)
+			return msg, dbParams, err
 		}
 		if broker != nil {
 			msg, err := encodeBrokerInvoke(handle, *broker)
@@ -509,24 +513,31 @@ func toolHandle(args json.RawMessage, withPayload bool) ([32]byte, error) {
 	return handle, nil
 }
 
-func toolInvokeArgs(args json.RawMessage) ([32]byte, []byte, *HTTPRequest, error) {
+func toolInvokeArgs(args json.RawMessage) ([32]byte, []byte, *HTTPRequest, []byte, error) {
 	var handle [32]byte
 	v, err := parseJSONValue(args)
 	if err != nil || !invokeArgsOK(v) {
-		return handle, nil, nil, errMCPSyntax
+		return handle, nil, nil, nil, errMCPSyntax
 	}
 	h, _ := v.field("handle")
 	buf, _ := canonicalB64(h.s, 32)
 	copy(handle[:], buf)
+	if pObj, isDB := v.field("params"); isDB {
+		if pObj.rawEnd < pObj.rawBeg || pObj.rawEnd > len(args) {
+			return handle, nil, nil, nil, errMCPSyntax
+		}
+		rawParams := append([]byte(nil), args[pObj.rawBeg:pObj.rawEnd]...)
+		return handle, nil, nil, rawParams, nil
+	}
 	if _, isBroker := v.field("method"); isBroker {
 		req, _ := brokerArgs(v)
-		return handle, nil, &req, nil
+		return handle, nil, &req, nil, nil
 	}
 	if p, ok := v.field("payload"); ok {
 		payload, _ := canonicalB64Range(p.s, 1, MaxAttestPayload)
-		return handle, payload, nil, nil
+		return handle, payload, nil, nil, nil
 	}
-	return handle, nil, nil, nil
+	return handle, nil, nil, nil, nil
 }
 
 func canonicalB64(s string, n int) ([]byte, bool) {
@@ -567,6 +578,9 @@ func projectCap(raw []byte, err error) (*mcp.CallToolResult, error) {
 	case capMethodDescribe:
 		return toolValue(entryBody(resp.entry))
 	case capMethodInvoke:
+		if resp.dbResult != nil {
+			return toolValue(*resp.dbResult)
+		}
 		if resp.totp != nil {
 			return toolValue(struct {
 				Code      string `json:"code"`
@@ -606,16 +620,24 @@ func projectCap(raw []byte, err error) (*mcp.CallToolResult, error) {
 }
 
 func entryBody(e capEntry) mcpEntryBody {
-	return mcpEntryBody{
-		Handle:    base64.StdEncoding.EncodeToString(e.handle[:]),
-		Operation: e.operation,
-		Resource:  e.resource,
-		KeyID:     e.keyID,
-		Methods:   e.methods,
-		Injection: e.injection,
-		Status:    e.status,
-		Expiry:    e.expires.UTC().Format(timeRFC3339Nano),
+	out := mcpEntryBody{
+		Handle:      base64.StdEncoding.EncodeToString(e.handle[:]),
+		Operation:   e.operation,
+		Resource:    e.resource,
+		KeyID:       e.keyID,
+		Methods:     e.methods,
+		Injection:   e.injection,
+		StatementID: e.dbStatementID,
+		Status:      e.status,
+		Expiry:      e.expires.UTC().Format(timeRFC3339Nano),
 	}
+	if len(e.dbSchema) > 0 {
+		var sc DBSchemaView
+		if json.Unmarshal(e.dbSchema, &sc) == nil {
+			out.DBSchema = &sc
+		}
+	}
+	return out
 }
 
 // mcpEnvelopeRoom is what the JSON-RPC envelope around a tool result may
@@ -673,14 +695,16 @@ type mcpListBody struct {
 }
 
 type mcpEntryBody struct {
-	Handle    string `json:"handle"`
-	Operation string `json:"operation"`
-	Resource  string `json:"resource"`
-	KeyID     string `json:"key_id,omitempty"`
-	Methods   string `json:"methods,omitempty"`
-	Injection string `json:"injection,omitempty"`
-	Status    string `json:"status"`
-	Expiry    string `json:"expiry"`
+	Handle      string        `json:"handle"`
+	Operation   string        `json:"operation"`
+	Resource    string        `json:"resource"`
+	KeyID       string        `json:"key_id,omitempty"`
+	Methods     string        `json:"methods,omitempty"`
+	Injection   string        `json:"injection,omitempty"`
+	StatementID string        `json:"statement_id,omitempty"`
+	DBSchema    *DBSchemaView `json:"db_schema,omitempty"`
+	Status      string        `json:"status"`
+	Expiry      string        `json:"expiry"`
 }
 
 // mcpBrokerBody is the agent-visible projection of one brokered response.
@@ -1430,7 +1454,7 @@ func recognizedInvoke(v jv) bool {
 func correlationID(v jv) (json.RawMessage, callKey, bool) {
 	switch v.kind {
 	case 'n':
-		if !v.okInt || v.raw == "" || v.i > maxMCPIDNumber {
+		if !v.okInt || v.raw == "" || v.i < 0 || v.i > maxMCPIDNumber {
 			return nil, callKey{}, false
 		}
 		return json.RawMessage(v.raw), callKey{num: v.i, isNum: true}, true
@@ -1638,6 +1662,13 @@ func invokeArgsOK(v jv) bool {
 	if _, good := canonicalB64(h.s, 32); !good {
 		return false
 	}
+	if pObj, isDB := v.field("params"); isDB {
+		if len(v.obj) != 2 || pObj.kind != 'o' || pObj.rawEnd-pObj.rawBeg > MaxDBTotalParamBytes {
+			return false
+		}
+		_, good := dbParamsFromJV(pObj)
+		return good
+	}
 	if _, isBroker := v.field("method"); isBroker {
 		_, good := brokerArgs(v)
 		return good
@@ -1814,7 +1845,7 @@ func safeIDRaw(raw json.RawMessage) json.RawMessage {
 		}
 		return b
 	}
-	if n, ok := parseI64(string(raw)); ok && string(raw) != "" && n <= maxMCPIDNumber {
+	if n, ok := parseI64(string(raw)); ok && string(raw) != "" && n >= 0 && n <= maxMCPIDNumber {
 		return append([]byte(nil), raw...)
 	}
 	return []byte("null")
@@ -1957,7 +1988,9 @@ func (h *mcpLog) text() string {
 	return h.buf.String()
 }
 
-const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","oauth_broker","ssh_userauth","totp_generate"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"enum":["http_broker","oauth_broker"]}},"required":["methods","injection"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth","totp_generate"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]}]}}]}`
+const mcpDBSchemaDef = `{"type":"object","additionalProperties":false,"required":["rev","params","columns"],"properties":{"rev":{"type":"integer","minimum":1},"params":{"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["name","type","nullable"],"properties":{"name":{"type":"string"},"type":{"type":"string","enum":["text","int64","bool","uuid","date","timestamptz","numeric","bytea"]},"nullable":{"type":"boolean"},"max_bytes":{"type":"integer","minimum":1}}}},"columns":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["name","type","nullable"],"properties":{"name":{"type":"string"},"type":{"type":"string","enum":["text","int64","bool","uuid","date","timestamptz","numeric","bytea"]},"nullable":{"type":"boolean"},"max_bytes":{"type":"integer","minimum":1}}}}}}`
+
+const mcpEntrySchema = `{"type":"object","additionalProperties":false,"required":["handle","operation","resource","status","expiry"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"operation":{"type":"string","enum":["local_artifact_attest","http_request","http_broker","oauth_broker","ssh_userauth","totp_generate","db_query"]},"resource":{"type":"string"},"key_id":{"type":"string","minLength":64,"maxLength":64},"methods":{"type":"string"},"injection":{"type":"string"},"statement_id":{"type":"string","minLength":32,"maxLength":32},"db_schema":` + mcpDBSchemaDef + `,"status":{"type":"string","enum":["active","revoked","expired"]},"expiry":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"local_artifact_attest"}},"required":["key_id"]},{"properties":{"operation":{"enum":["http_broker","oauth_broker"]}},"required":["methods","injection"]},{"properties":{"operation":{"const":"db_query"}},"required":["statement_id"]},{"properties":{"operation":{"enum":["http_request","ssh_userauth","totp_generate"]}},"not":{"anyOf":[{"required":["key_id"]},{"required":["methods"]},{"required":["statement_id"]}]}}]}`
 
 const mcpListInSchema = `{"type":"object","additionalProperties":false,"properties":{}}`
 
@@ -1965,7 +1998,7 @@ const mcpListOutSchema = `{"type":"object","additionalProperties":false,"require
 
 const mcpDescribeInSchema = `{"type":"object","additionalProperties":false,"required":["handle"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"}}}`
 
-const mcpInvokeInSchema = `{"type":"object","additionalProperties":false,"required":["handle"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"payload":{"type":"string","minLength":4,"maxLength":87384,"contentEncoding":"base64"},"method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},"path":{"type":"string","maxLength":1024},"query":{"type":"string","minLength":1,"maxLength":1024},"headers":{"type":"object","maxProperties":16,"additionalProperties":{"type":"string","minLength":1,"maxLength":1024}},"body_base64":{"type":"string","minLength":4,"maxLength":43692,"contentEncoding":"base64"}},"dependentRequired":{"method":["path"],"path":["method"],"query":["method"],"headers":["method"],"body_base64":["method"]},"not":{"required":["payload","method"]}}`
+const mcpInvokeInSchema = `{"type":"object","additionalProperties":false,"required":["handle"],"properties":{"handle":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"payload":{"type":"string","minLength":4,"maxLength":87384,"contentEncoding":"base64"},"method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},"path":{"type":"string","maxLength":1024},"query":{"type":"string","minLength":1,"maxLength":1024},"headers":{"type":"object","maxProperties":16,"additionalProperties":{"type":"string","minLength":1,"maxLength":1024}},"body_base64":{"type":"string","minLength":4,"maxLength":43692,"contentEncoding":"base64"},"params":{"type":"object","maxProperties":16,"additionalProperties":{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"boolean"},{"type":"null"}]}}},"dependentRequired":{"method":["path"],"path":["method"],"query":["method"],"headers":["method"],"body_base64":["method"]},"not":{"anyOf":[{"required":["payload","method"]},{"required":["payload","params"]},{"required":["method","params"]}]}}`
 
 const mcpAttestOutSchema = `{"type":"object","additionalProperties":false,"required":["resource","signature","public_key","domain","purpose"],"properties":{"resource":{"type":"string"},"signature":{"type":"string","minLength":88,"maxLength":88,"contentEncoding":"base64"},"public_key":{"type":"string","minLength":44,"maxLength":44,"contentEncoding":"base64"},"domain":{"type":"string","const":"tremelay/local-artifact-attestation/v1"},"purpose":{"type":"string","const":"local-artifact-attestation"}}}`
 
@@ -1973,5 +2006,6 @@ const mcpHTTPOutSchema = `{"type":"object","additionalProperties":false,"require
 const mcpBrokerOutSchema = `{"type":"object","additionalProperties":false,"required":["status_code","headers","truncated"],"properties":{"status_code":{"type":"integer","minimum":200,"maximum":599,"not":{"minimum":300,"maximum":399}},"headers":{"type":"object","maxProperties":16,"additionalProperties":{"type":"string"}},"body":{"type":"string"},"body_base64":{"type":"string","contentEncoding":"base64"},"truncated":{"type":"boolean"}},"not":{"required":["body","body_base64"]}}`
 const mcpSSHOutSchema = `{"type":"object","additionalProperties":false,"required":["ssh_response"],"properties":{"ssh_response":{"type":"string","minLength":4,"maxLength":120,"contentEncoding":"base64"}}}`
 const mcpTOTPOutSchema = `{"type":"object","additionalProperties":false,"required":["code","expires_at"],"properties":{"code":{"type":"string","minLength":6,"maxLength":6,"pattern":"^[0-9]{6}$"},"expires_at":{"type":"string"}}}`
+const mcpDBOutSchema = `{"type":"object","additionalProperties":false,"required":["statement_id","columns","rows"],"properties":{"statement_id":{"type":"string","minLength":32,"maxLength":32},"columns":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["name","type"],"properties":{"name":{"type":"string"},"type":{"type":"string","enum":["text","int64","bool","uuid","date","timestamptz","numeric","bytea"]}}}},"rows":{"type":"array","maxItems":500,"items":{"type":"array","maxItems":32,"items":{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"boolean"},{"type":"null"}]}}}}}`
 
-const mcpInvokeOutSchema = `{"type":"object","oneOf":[` + mcpAttestOutSchema + `,` + mcpHTTPOutSchema + `,` + mcpBrokerOutSchema + `,` + mcpSSHOutSchema + `,` + mcpTOTPOutSchema + `]}`
+const mcpInvokeOutSchema = `{"type":"object","oneOf":[` + mcpAttestOutSchema + `,` + mcpHTTPOutSchema + `,` + mcpBrokerOutSchema + `,` + mcpSSHOutSchema + `,` + mcpTOTPOutSchema + `,` + mcpDBOutSchema + `]}`

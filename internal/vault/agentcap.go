@@ -60,6 +60,10 @@ const (
 	capFieldInjection     = 28
 	capFieldTOTPCode      = 29
 	capFieldTOTPExpiresAt = 30
+	capFieldDBParams      = 31
+	capFieldDBResult      = 32
+	capFieldDBSchema      = 33
+	capFieldDBStatementID = 34
 
 	capTypeBytes  = 1
 	capTypeString = 2
@@ -77,6 +81,10 @@ const (
 	capDeniedKey          = "denied_key"
 	capFailed             = "failed"
 	capTOTPFailed         = "totp_failed"
+	capDBFailed           = "db_failed"
+	capDBLimit            = "db_limit"
+	capDBTimeout          = "db_timeout"
+	capDBBusy             = "db_busy"
 )
 
 // errCapStale means a handle this adapter issued no longer matches the grant
@@ -100,17 +108,26 @@ type agentCapGrant struct {
 	// comparable so a handle cannot be retargeted at a rescoped grant.
 	methods string
 	inject  string
+	// dbStatementID, dbStatementRev, dbBindingDigest, and dbSchemaHash pin a
+	// db_query handle to one immutable statement revision and full database
+	// destination/role/TLS/CIDR/limit binding (ADR 0038).
+	dbStatementID   string
+	dbStatementRev  uint64
+	dbBindingDigest string
+	dbSchemaHash    string
 }
 
 type agentCapSnapshot struct {
 	agentCapGrant
-	status  string
-	expires time.Time
+	status   string
+	expires  time.Time
+	dbSchema []byte
 }
 
 type agentCapView struct {
-	status  string
-	expires time.Time
+	status   string
+	expires  time.Time
+	dbSchema []byte
 }
 
 // agentCapBroker is the session surface for one bound adapter.
@@ -121,6 +138,7 @@ type agentCapBroker interface {
 	agentCapInvoke(agentID, grantID string, payload []byte) (LocalAttestation, error)
 	agentCapNetwork(context.Context, string, agentCapGrant, HTTPRequest) (capNetworkResult, error)
 	agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode, error)
+	agentCapDBQuery(ctx context.Context, agentID string, bound agentCapGrant, paramsJSON []byte) ([]byte, error)
 	agentCapDeny(agentID string, invoke bool) error
 	paceAgent(ctx context.Context, agentID string)
 }
@@ -260,7 +278,12 @@ func (a *AgentCapability) describe(handle [32]byte) ([]byte, error) {
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	entry, err := encodeEntry(capEntry{handle: handle, operation: bound.operation, resource: bound.resource, keyID: disclosedCapKey(bound.operation, bound.keyID), status: view.status, expires: exp, methods: bound.methods, injection: bound.inject})
+	entry, err := encodeEntry(capEntry{
+		handle: handle, operation: bound.operation, resource: bound.resource,
+		keyID: disclosedCapKey(bound.operation, bound.keyID), status: view.status, expires: exp,
+		methods: bound.methods, injection: bound.inject,
+		dbStatementID: bound.dbStatementID, dbSchema: view.dbSchema,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +307,27 @@ func (a *AgentCapability) invokeBroker(ctx context.Context, req capRequest, epoc
 	bound, ok := a.lookup(handle)
 	if !ok {
 		return a.protocolDeny(true, capUnknownHandle)
+	}
+	if bound.operation == OpDBQuery {
+		if payload != nil || req.broker != nil || req.dbParams == nil {
+			return a.protocolDeny(false, capMalformed)
+		}
+		rawRes, err := a.broker.agentCapDBQuery(ctx, a.agentID, bound, req.dbParams)
+		if err != nil {
+			if capHost(err) {
+				return nil, err
+			}
+			return encodeCapError(capFromErr(err))
+		}
+		if len(rawRes) == 0 || len(rawRes) > MaxDBTotalResultBytes {
+			return nil, ErrDBLimit
+		}
+		return encodeCap(capMethodInvoke, []capWire{
+			{id: capFieldDBResult, typ: capTypeBytes, val: rawRes},
+		})
+	}
+	if req.dbParams != nil {
+		return a.protocolDeny(false, capMalformed)
 	}
 	if bound.operation == OpTOTPGenerate {
 		if payload != nil || req.broker != nil {
@@ -383,7 +427,7 @@ func (a *AgentCapability) bindAll(snaps []agentCapSnapshot) ([]capEntry, error) 
 		// An existing handle keeps its original grant, credential, key, and
 		// resource. A later list does not point it at another grant.
 		stored := a.byHandle[handle]
-		if (networkOperation(stored.operation) || stored.operation == OpSSHUserAuth || stored.operation == OpTOTPGenerate) && stored != sn.agentCapGrant {
+		if (networkOperation(stored.operation) || stored.operation == OpSSHUserAuth || stored.operation == OpTOTPGenerate || stored.operation == OpDBQuery) && stored != sn.agentCapGrant {
 			sn.status = GrantRevoked
 		}
 		exp, err := requireTime(sn.expires)
@@ -391,14 +435,16 @@ func (a *AgentCapability) bindAll(snaps []agentCapSnapshot) ([]capEntry, error) 
 			return nil, ErrInvalid
 		}
 		out = append(out, capEntry{
-			handle:    handle,
-			operation: stored.operation,
-			resource:  stored.resource,
-			keyID:     disclosedCapKey(stored.operation, stored.keyID),
-			status:    sn.status,
-			expires:   exp,
-			methods:   stored.methods,
-			injection: stored.inject,
+			handle:        handle,
+			operation:     stored.operation,
+			resource:      stored.resource,
+			keyID:         disclosedCapKey(stored.operation, stored.keyID),
+			status:        sn.status,
+			expires:       exp,
+			methods:       stored.methods,
+			injection:     stored.inject,
+			dbStatementID: stored.dbStatementID,
+			dbSchema:      sn.dbSchema,
 		})
 	}
 	return out, nil
@@ -430,6 +476,13 @@ func (b agentBinder) agentCapTOTP(agentID string, bound agentCapGrant) (TOTPCode
 		return TOTPCode{}, err
 	}
 	return b.s.totpGenerateExactWithCheck(agentID, bound, b.releaseCheck)
+}
+
+func (b agentBinder) agentCapDBQuery(ctx context.Context, agentID string, bound agentCapGrant, paramsJSON []byte) ([]byte, error) {
+	if err := b.bound(agentID); err != nil {
+		return nil, err
+	}
+	return b.s.agentCapDBQuery(ctx, agentID, b.gen, bound, paramsJSON, b.releaseCheck)
 }
 
 func (b agentBinder) paceAgent(ctx context.Context, agentID string) { b.s.paceAgent(ctx, agentID) }
@@ -467,16 +520,28 @@ func (s *Session) agentCapList(agentID string) ([]agentCapSnapshot, error) {
 		c, ok := s.credByID(g.CredentialID)
 		status := s.attestCapStatus(g, now)
 		op := g.Operations[0]
-		if (networkOperation(op) || op == OpSSHUserAuth || op == OpTOTPGenerate) && (!ok || c.Lifecycle.State != StateActive) {
+		if (networkOperation(op) || op == OpSSHUserAuth || op == OpTOTPGenerate || op == OpDBQuery) && (!ok || c.Lifecycle.State != StateActive) {
 			status = GrantRevoked
+		}
+		var dbSchema []byte
+		var dbSchemaHash string
+		if op == OpDBQuery {
+			schemaRaw, schemaHash, bindingOK := s.dbGrantDiscovery(g)
+			if !bindingOK {
+				status = GrantRevoked
+			}
+			dbSchema = schemaRaw
+			dbSchemaHash = schemaHash
 		}
 		snaps = append(snaps, agentCapSnapshot{
 			agentCapGrant: agentCapGrant{
 				grantID: g.ID, credID: g.CredentialID, keyID: g.KeyID, resource: g.Resource, operation: op, credGen: c.Gen, sshUser: g.SSHUsername, sshHost: string(g.SSHHostKey),
 				methods: strings.Join(g.HTTPMethods, ","), inject: formatInjection(grantInjectionOf(g)),
+				dbStatementID: g.DBStatementID, dbStatementRev: g.DBStatementRev, dbBindingDigest: g.DBBindingDigest, dbSchemaHash: dbSchemaHash,
 			},
-			status:  status,
-			expires: g.ExpiresAt.UTC(),
+			status:   status,
+			expires:  g.ExpiresAt.UTC(),
+			dbSchema: dbSchema,
 		})
 	}
 	slices.SortFunc(snaps, func(a, b agentCapSnapshot) int {
@@ -518,7 +583,8 @@ func (s *Session) agentCapDescribe(agentID string, bound agentCapGrant) (agentCa
 	deny := s.boundAgentDenial(agentID)
 	deny.Action = actionAgentCap
 	g, ok := s.grantByID(bound.grantID)
-	if !ok || g.AgentID != agentID || g.CredentialID != bound.credID || g.Resource != bound.resource || g.KeyID != bound.keyID || g.SSHUsername != bound.sshUser || string(g.SSHHostKey) != bound.sshHost || !s.capGrantSupported(g) || g.Operations[0] != bound.operation || !brokerScopePinned(g, bound) {
+	if !ok || g.AgentID != agentID || g.CredentialID != bound.credID || g.Resource != bound.resource || g.KeyID != bound.keyID || g.SSHUsername != bound.sshUser || string(g.SSHHostKey) != bound.sshHost || !s.capGrantSupported(g) || g.Operations[0] != bound.operation || !brokerScopePinned(g, bound) ||
+		g.DBStatementID != bound.dbStatementID || g.DBStatementRev != bound.dbStatementRev || g.DBBindingDigest != bound.dbBindingDigest {
 		if err := s.finish(deny, nil); err != nil {
 			return agentCapView{}, err
 		}
@@ -543,13 +609,21 @@ func (s *Session) agentCapDescribe(agentID string, bound agentCapGrant) (agentCa
 		return agentCapView{}, ErrInvalid
 	}
 	status := s.attestCapStatus(g, now)
-	if networkOperation(bound.operation) || bound.operation == OpSSHUserAuth || bound.operation == OpTOTPGenerate {
+	var dbSchema []byte
+	if networkOperation(bound.operation) || bound.operation == OpSSHUserAuth || bound.operation == OpTOTPGenerate || bound.operation == OpDBQuery {
 		c, ok := s.credByID(bound.credID)
 		if !ok || c.Gen != bound.credGen || c.Lifecycle.State != StateActive {
 			status = GrantRevoked
 		}
 	}
-	return agentCapView{status: status, expires: exp}, nil
+	if bound.operation == OpDBQuery {
+		schemaRaw, schemaHash, bindingOK := s.dbGrantDiscovery(g)
+		if !bindingOK || schemaHash != bound.dbSchemaHash {
+			status = GrantRevoked
+		}
+		dbSchema = schemaRaw
+	}
+	return agentCapView{status: status, expires: exp, dbSchema: dbSchema}, nil
 }
 
 func (s *Session) agentCapDeny(agentID string, invoke bool) error {
@@ -677,6 +751,16 @@ func capFromErr(err error) string {
 		return capFailed
 	case errors.Is(err, ErrTOTPFailed):
 		return capTOTPFailed
+	case errors.Is(err, ErrDBLimit):
+		return capDBLimit
+	case errors.Is(err, ErrDBTimeout):
+		return capDBTimeout
+	case errors.Is(err, ErrDBConcurrency):
+		return capDBBusy
+	case errors.Is(err, ErrDBUpstream):
+		return capDBFailed
+	case errors.Is(err, ErrDeniedMalformed):
+		return capMalformed
 	default:
 		return capDenied
 	}
@@ -708,6 +792,14 @@ func capText(code string) (string, bool) {
 		return "attestation failed", true
 	case capTOTPFailed:
 		return "totp generation failed", true
+	case capDBFailed:
+		return "database query failed", true
+	case capDBLimit:
+		return "database result limit exceeded", true
+	case capDBTimeout:
+		return "database query timed out", true
+	case capDBBusy:
+		return "database concurrency limit exceeded", true
 	default:
 		return "", false
 	}
@@ -720,10 +812,11 @@ type capWire struct {
 }
 
 type capRequest struct {
-	method  byte
-	handle  [32]byte
-	payload []byte
-	broker  *HTTPRequest
+	method   byte
+	handle   [32]byte
+	payload  []byte
+	broker   *HTTPRequest
+	dbParams []byte
 }
 
 type capEntry struct {
@@ -735,8 +828,10 @@ type capEntry struct {
 	expires   time.Time
 	// methods and injection are the disclosed http_broker scope. The
 	// injection text names the credential slot, never its value.
-	methods   string
-	injection string
+	methods       string
+	injection     string
+	dbStatementID string
+	dbSchema      []byte
 }
 
 type capResponse struct {
@@ -749,6 +844,7 @@ type capResponse struct {
 	network     capNetworkResult
 	sshResponse []byte
 	totp        *TOTPCode
+	dbResult    *DBQueryResponse
 }
 
 func parseCapRequest(msg []byte) (capRequest, string) {
@@ -813,6 +909,13 @@ func parseCapRequest(msg []byte) (capRequest, string) {
 				return capRequest{method: method}, capMalformed
 			}
 			req.broker = &shape
+			return req, ""
+		}
+		if dbp, present := fields[capFieldDBParams]; present {
+			if dbp.typ != capTypeBytes || len(fields) != 2 || len(dbp.val) == 0 || len(dbp.val) > MaxDBTotalParamBytes {
+				return capRequest{method: method}, capMalformed
+			}
+			req.dbParams = append([]byte(nil), dbp.val...)
 			return req, ""
 		}
 		payload, pok := fields[capFieldPayload]
@@ -950,6 +1053,12 @@ func encodeEntry(e capEntry) ([]byte, error) {
 			capWire{id: capFieldInjection, typ: capTypeString, val: []byte(e.injection)},
 		)
 	}
+	if e.operation == OpDBQuery {
+		fields = append(fields,
+			capWire{id: capFieldDBSchema, typ: capTypeBytes, val: e.dbSchema},
+			capWire{id: capFieldDBStatementID, typ: capTypeString, val: []byte(e.dbStatementID)},
+		)
+	}
 	slices.SortFunc(fields, func(a, b capWire) int { return int(a.id) - int(b.id) })
 	body := make([]byte, 2)
 	binary.BigEndian.PutUint16(body[:2], uint16(len(fields)))
@@ -1042,15 +1151,21 @@ func decodeCapEntryFields(fields map[byte]capWire) (capEntry, error) {
 	expiry, eok := capString(fields, capFieldExpiry)
 	methods, mok := capString(fields, capFieldHTTPMethods)
 	injection, iok := capString(fields, capFieldInjection)
+	dbStmtID, dsok := capString(fields, capFieldDBStatementID)
+	dbSchemaF, dscok := fields[capFieldDBSchema]
 	want := 5
 	switch op {
 	case OpLocalArtifactAttest:
 		want = 6
-	case OpHTTPBroker, OpOAuthBroker:
+	case OpHTTPBroker, OpOAuthBroker, OpDBQuery:
 		want = 7
 	}
 	if !hok || !ook || !rok || !sok || !eok || len(fields) != want ||
-		kok != (op == OpLocalArtifactAttest) || mok != brokerStyleOp(op) || iok != brokerStyleOp(op) {
+		kok != (op == OpLocalArtifactAttest) || mok != brokerStyleOp(op) || iok != brokerStyleOp(op) ||
+		dsok != (op == OpDBQuery) || dscok != (op == OpDBQuery) {
+		return capEntry{}, ErrInvalid
+	}
+	if op == OpDBQuery && (dbSchemaF.typ != capTypeBytes || len(dbSchemaF.val) > maxDBSchemaJSONBytes || safeID(dbStmtID) == "") {
 		return capEntry{}, ErrInvalid
 	}
 	exp, ok := canonicalAuditTime(expiry)
@@ -1066,6 +1181,10 @@ func decodeCapEntryFields(fields map[byte]capWire) (capEntry, error) {
 	entry.expires = exp
 	entry.methods = methods
 	entry.injection = injection
+	entry.dbStatementID = dbStmtID
+	if op == OpDBQuery {
+		entry.dbSchema = append([]byte(nil), dbSchemaF.val...)
+	}
 	if !capEntryScopeOK(op, resource, keyID) || !capStatusOK(status) || !brokerEntryOK(entry) {
 		return capEntry{}, ErrInvalid
 	}
@@ -1076,7 +1195,16 @@ func decodeCapEntryFields(fields map[byte]capWire) (capEntry, error) {
 // keeps those fields off every other operation's entry.
 func brokerEntryOK(e capEntry) bool {
 	if !brokerStyleOp(e.operation) {
-		return e.methods == "" && e.injection == ""
+		if e.methods != "" || e.injection != "" {
+			return false
+		}
+		if e.operation == OpDBQuery {
+			return safeID(e.dbStatementID) != "" && len(e.dbSchema) <= maxDBSchemaJSONBytes
+		}
+		return e.dbStatementID == "" && len(e.dbSchema) == 0
+	}
+	if e.dbStatementID != "" || len(e.dbSchema) != 0 {
+		return false
 	}
 	canonical, ok := canonicalMethods(strings.Split(e.methods, ","))
 	if !ok || strings.Join(canonical, ",") != e.methods {
@@ -1090,6 +1218,16 @@ func brokerEntryOK(e capEntry) bool {
 }
 
 func decodeCapInvoke(fields map[byte]capWire) (capResponse, error) {
+	if f, ok := fields[capFieldDBResult]; ok {
+		if len(fields) != 1 || f.typ != capTypeBytes || len(f.val) == 0 || len(f.val) > MaxDBTotalResultBytes {
+			return capResponse{}, ErrInvalid
+		}
+		out, err := unmarshalDBQueryResponse(f.val)
+		if err != nil {
+			return capResponse{}, ErrInvalid
+		}
+		return capResponse{method: capMethodInvoke, dbResult: &out}, nil
+	}
 	if code, ok := capString(fields, capFieldTOTPCode); ok {
 		expStr, eok := capString(fields, capFieldTOTPExpiresAt)
 		exp, tok := canonicalAuditTime(expStr)
