@@ -474,6 +474,7 @@ func (r *Runner) driveCDP(
 		{"Page.enable", nil},
 		{"Network.enable", nil},
 		{"Network.setCacheDisabled", map[string]any{"cacheDisabled": true}},
+		{"Network.setBypassServiceWorker", map[string]any{"bypass": true}},
 		{"DOM.enable", nil},
 		{"Runtime.enable", nil},
 		{"Target.setAutoAttach", map[string]any{
@@ -481,18 +482,28 @@ func (r *Runner) driveCDP(
 			"waitForDebuggerOnStart": true,
 			"flatten":                true,
 		}},
-		{"Fetch.enable", map[string]any{
-			"patterns": []map[string]any{
-				{"urlPattern": "*", "requestStage": "Request"},
-				{"urlPattern": "*", "requestStage": "Response"},
-			},
-			"handleAuthRequests": true,
-		}},
 	} {
 		if err := cdp.call(ctx, sid, initCmd.method, initCmd.params, nil); err != nil {
 			r.diagf("cdp step=initCmd method=%s err=%v", initCmd.method, err)
 			return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 		}
+	}
+	// Enable Fetch interception at browser scope ("") across all network schemes
+	// so every target — including ServiceWorker script fetches (/sw.js), workers,
+	// iframes, and popups — is gated before a single byte hits the proxy (BR-07).
+	if err := cdp.call(ctx, "", "Fetch.enable", map[string]any{
+		"patterns": []map[string]any{
+			{"urlPattern": "http://*", "requestStage": "Request"},
+			{"urlPattern": "http://*", "requestStage": "Response"},
+			{"urlPattern": "https://*", "requestStage": "Request"},
+			{"urlPattern": "https://*", "requestStage": "Response"},
+			{"urlPattern": "ws://*", "requestStage": "Request"},
+			{"urlPattern": "wss://*", "requestStage": "Request"},
+		},
+		"handleAuthRequests": true,
+	}, nil); err != nil {
+		r.diagf("cdp step=fetchEnable err=%v", err)
+		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUpstream
 	}
 
 	// Shared state synchronized between the CDP event processor and main state machine.
@@ -732,9 +743,9 @@ func (r *Runner) driveCDP(
 						} `json:"authChallenge"`
 					}
 					if json.Unmarshal(ev.Params, &p) == nil {
-						go func(reqID, src, chalOrigin string) {
+						go func(fetchSID, reqID, src, chalOrigin string) {
 							if src == "Proxy" && (chalOrigin == proxyOrigin || chalOrigin == proxyOrigin+"/" || chalOrigin == proxyHostPort) {
-								_ = cdp.call(evCtx, sid, "Fetch.continueWithAuth", map[string]any{
+								_ = cdp.call(evCtx, fetchSID, "Fetch.continueWithAuth", map[string]any{
 									"requestId": reqID,
 									"authChallengeResponse": map[string]any{
 										"response": "ProvideCredentials",
@@ -745,15 +756,15 @@ func (r *Runner) driveCDP(
 								return
 							}
 							r.diagf("cdp event=authRequired refused source=%q origin=%q want=%q", src, chalOrigin, proxyOrigin)
+							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
 							// Reject HTTP Server auth challenges and foreign proxy origins.
-							_ = cdp.call(evCtx, sid, "Fetch.continueWithAuth", map[string]any{
+							_ = cdp.call(evCtx, fetchSID, "Fetch.continueWithAuth", map[string]any{
 								"requestId": reqID,
 								"authChallengeResponse": map[string]any{
 									"response": "CancelAuth",
 								},
 							}, nil)
-							triggerAbort("denied_origin", vault.ErrDeniedOrigin)
-						}(p.RequestID, p.AuthChallenge.Source, p.AuthChallenge.Origin)
+						}(ev.SessionID, p.RequestID, p.AuthChallenge.Source, p.AuthChallenge.Origin)
 					}
 				case "Fetch.requestPaused":
 					var p struct {
@@ -775,11 +786,12 @@ func (r *Runner) driveCDP(
 					if json.Unmarshal(ev.Params, &p) != nil {
 						continue
 					}
+					fetchSID := ev.SessionID
 					go func() {
 						failReq := func(reason, auditCode string, cause error) {
 							r.diagf("cdp fetch_fail reason=%s audit=%s method=%s res=%s", reason, auditCode, p.Request.Method, p.ResourceType)
 							triggerAbort(auditCode, cause)
-							_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+							_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{
 								"requestId":   p.RequestID,
 								"errorReason": reason,
 							}, nil)
@@ -824,7 +836,7 @@ func (r *Runner) driveCDP(
 								}
 							}
 							stMu.Unlock()
-							_ = cdp.call(evCtx, sid, "Fetch.continueResponse", map[string]any{"requestId": p.RequestID}, nil)
+							_ = cdp.call(evCtx, fetchSID, "Fetch.continueResponse", map[string]any{"requestId": p.RequestID}, nil)
 							return
 						}
 
@@ -854,7 +866,7 @@ func (r *Runner) driveCDP(
 							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
 								(p.ResourceType == "Other" || p.ResourceType == "Image") {
 								stMu.Unlock()
-								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+								_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{
 									"requestId":   p.RequestID,
 									"errorReason": "BlockedByClient",
 								}, nil)
@@ -878,7 +890,7 @@ func (r *Runner) driveCDP(
 								failReq("BlockedByClient", "denied_origin", vault.ErrDeniedOrigin)
 								return
 							}
-							_ = cdp.call(evCtx, sid, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
+							_ = cdp.call(evCtx, fetchSID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
 							return
 
 						case phaseCredLock:
@@ -886,7 +898,7 @@ func (r *Runner) driveCDP(
 							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
 								(p.ResourceType == "Other" || p.ResourceType == "Image") {
 								stMu.Unlock()
-								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+								_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{
 									"requestId":   p.RequestID,
 									"errorReason": "BlockedByClient",
 								}, nil)
@@ -902,7 +914,7 @@ func (r *Runner) driveCDP(
 							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
 								(p.ResourceType == "Other" || p.ResourceType == "Image") {
 								stMu.Unlock()
-								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+								_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{
 									"requestId":   p.RequestID,
 									"errorReason": "BlockedByClient",
 								}, nil)
@@ -951,7 +963,7 @@ func (r *Runner) driveCDP(
 							stMu.Lock()
 							submitReleased = true
 							stMu.Unlock()
-							_ = cdp.call(evCtx, sid, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
+							_ = cdp.call(evCtx, fetchSID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
 							return
 
 						default:
@@ -959,7 +971,7 @@ func (r *Runner) driveCDP(
 							if p.Request.Method == http.MethodGet && p.Request.URL == origin+"/favicon.ico" &&
 								(p.ResourceType == "Other" || p.ResourceType == "Image") {
 								stMu.Unlock()
-								_ = cdp.call(evCtx, sid, "Fetch.failRequest", map[string]any{
+								_ = cdp.call(evCtx, fetchSID, "Fetch.failRequest", map[string]any{
 									"requestId":   p.RequestID,
 									"errorReason": "BlockedByClient",
 								}, nil)

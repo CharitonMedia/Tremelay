@@ -74,7 +74,11 @@ func setupBrowserVault(t *testing.T, withWitness bool) (*Session, string, []byte
 	var s *Session
 	var err error
 	if withWitness {
-		wdir := filepath.Join(t.TempDir(), "witness-dir")
+		wBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wdir := filepath.Join(wBase, "witness-dir")
 		if err := CreateWitnessDir(wdir); err != nil {
 			t.Fatal(err)
 		}
