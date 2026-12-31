@@ -37,7 +37,7 @@ func (s *Session) ChangePassphrase(oldPassphrase, newPassphrase []byte) error {
 	}
 	oldKEK := deriveKEK(oldPassphrase, s.header.KDF)
 	defer wipe(oldKEK)
-	dek, err := openAEAD(oldKEK, s.header.WrapNonce, s.header.WrappedDEK, dekAAD(s.id))
+	dek, err := openAEAD(oldKEK, s.header.WrapNonce, s.header.WrappedDEK, dekAADFor(s.header.Version, s.id, s.header.OrgID))
 	if err != nil {
 		return s.denyAction(actionPassphrase, ErrUnauthenticated)
 	}
@@ -56,11 +56,21 @@ func (s *Session) ChangePassphrase(oldPassphrase, newPassphrase []byte) error {
 	}
 	kek := deriveKEK(newPassphrase, kdf)
 	defer wipe(kek)
-	wrapNonce, wrapped, err := seal(kek, newDEK, dekAAD(s.id))
+	wrapNonce, wrapped, err := seal(kek, newDEK, dekAADFor(s.header.Version, s.id, s.header.OrgID))
 	if err != nil {
 		return err
 	}
-	ev, err := nextEvent(s.audit, actionPassphrase, s.id, "", "", resultAllowed)
+	var ev auditEvent
+	if s.org != nil {
+		ev, err = nextAudit(s.audit, s.id, auditEvent{
+			Action:    actionPassphrase,
+			OrgID:     s.org.OrgID,
+			ActorRole: RoleOwner,
+			Result:    resultAllowed,
+		})
+	} else {
+		ev, err = nextEvent(s.audit, actionPassphrase, s.id, "", "", resultAllowed)
+	}
 	if err != nil {
 		return err
 	}

@@ -200,6 +200,10 @@ func (s *Session) judgeExactNetwork(agentID string, bound agentCapGrant) (auditE
 		ev.Result = resultDeniedExpired
 		return ev, ErrDeniedExpired
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		ev.Result = resultDeniedAuthority
+		return ev, ErrDeniedAuthority
+	}
 	c, ok := s.credByID(g.CredentialID)
 	if !ok || c.Gen != bound.credGen || c.Lifecycle.State != StateActive {
 		ev.Result = resultDeniedCredential

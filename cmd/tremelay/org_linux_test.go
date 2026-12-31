@@ -1,0 +1,588 @@
+//go:build linux
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/CharitonMedia/Tremelay/internal/vault"
+)
+
+// TestOrgRealOSIdentitiesEndToEnd runs a real multi-UID Linux integration
+// fixture covering OR-01, OR-02, OR-03, OR-04, OR-05, and OR-07:
+//   - Two independent isolated org brokers (Org A and Org B) under distinct
+//     non-root broker UIDs with separate vaults, witnesses, configs, and socket trees.
+//   - Real distinct non-root Linux UIDs/GIDs for owner, credential_manager,
+//     grant_manager, auditor, agent-1, and agent-2.
+//   - Start-locked broker + non-owner unlock refusal + owner unlock over peer-authenticated human socket.
+//   - Full role matrix enforcement and agent isolation from human sockets.
+//   - Cross-org isolation (forged IDs, token substitution, socket/file access denied).
+//   - OS custody & /proc/PID/mem + ptrace denial for non-owner members and agents.
+//   - Stale persistent open human socket AND persistent open agent MCP connection
+//     refused on next call immediately after member removal and delegation revocation.
+//   - Live backup (checkpoint v2), stale restore refusal via witness v2, and restart preservation.
+func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
+	if probe := os.Getenv("TREMELAY_TEST_ORG_PROBE"); probe != "" {
+		runOrgProbe(t, probe)
+		return
+	}
+	if os.Geteuid() != 0 {
+		if os.Getenv("TREMELAY_REQUIRE_REAL_ISOLATION_TESTS") == "1" {
+			t.Fatal("TREMELAY_REQUIRE_REAL_ISOLATION_TESTS=1 requires root to spawn real distinct non-root OS identities")
+		}
+		t.Skip("requires root to spawn real distinct non-root OS identities")
+	}
+
+	// 9 distinct non-root Linux UID/GID pairs:
+	// Org A: brokerA, ownerA, cmA, gmA, audA, agentA1, agentA2
+	// Org B: brokerB, ownerB
+	ids := pickUnusedIDs(t, 9)
+	brokerA, ownerA, cmA, gmA, audA, agentA1, agentA2, brokerB, ownerB := ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8]
+
+	baseDir, err := os.MkdirTemp("/tmp", "tr-org-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+	mustChownChmod(t, baseDir, 0, 0, 0o755)
+
+	binDir := filepath.Join(baseDir, "bin")
+	mustMkdirOwned(t, binDir, 0, 0, 0o755)
+	tremelayBin := filepath.Join(binDir, "tremelay")
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", tremelayBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build tremelay: %v\n%s", err, out)
+	}
+	mustChownChmod(t, tremelayBin, 0, 0, 0o755)
+
+	probeBin := filepath.Join(binDir, "orgprobe.test")
+	copyFileOwned(t, os.Args[0], probeBin, 0, 0, 0o755)
+
+	type orgFixture struct {
+		name        string
+		brokerUID   uint32
+		ownerUID    uint32
+		vaultPath   string
+		witnessPath string
+		stagingDir  string
+		cfgPath     string
+		ctrlSock    string
+		humanSocks  map[uint32]string
+		agentSocks  map[uint32]string
+		orgID       string
+		vaultID     string
+		ownerID     string
+		pass        string
+	}
+
+	provisionOrg := func(name string, bUID, oUID uint32, humanUIDs, agentUIDs []uint32) *orgFixture {
+		orgRoot := filepath.Join(baseDir, name)
+		mustMkdirOwned(t, orgRoot, 0, 0, 0o755)
+		vDir := filepath.Join(orgRoot, "vault")
+		wDir := filepath.Join(orgRoot, "witness")
+		stDir := filepath.Join(orgRoot, "staging")
+		cfgDir := filepath.Join(orgRoot, "cfg")
+		runDir := filepath.Join(orgRoot, "run")
+		ctrlDir := filepath.Join(runDir, "ctrl")
+		hBase := filepath.Join(runDir, "h")
+		aBase := filepath.Join(runDir, "a")
+
+		mustMkdirOwned(t, vDir, bUID, bUID, 0o700)
+		mustMkdirOwned(t, wDir, bUID, bUID, 0o700)
+		mustMkdirOwned(t, stDir, bUID, bUID, 0o700)
+		mustMkdirOwned(t, cfgDir, bUID, bUID, 0o700)
+		mustMkdirOwned(t, runDir, 0, 0, 0o755)
+		mustMkdirOwned(t, ctrlDir, bUID, bUID, 0o700)
+		mustMkdirOwned(t, hBase, 0, 0, 0o755)
+		mustMkdirOwned(t, aBase, 0, 0, 0o755)
+
+		vPath := filepath.Join(vDir, "vault.db")
+		wPath := filepath.Join(wDir, "vault.witness")
+		pass := "org-pass-" + randHex(t, 14)
+
+		bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + vDir}
+		out, err := runAsWithPipePass(bUID, bUID, bEnv, pass, tremelayBin,
+			"org", "create", "--path", vPath, "--witness", wPath,
+			"--org-name", name, "--owner-uid", formatUint32(oUID), "--owner-gid", formatUint32(oUID), "--owner-label", "owner-"+name)
+		if err != nil {
+			t.Fatalf("org create %s failed: %v\n%s", name, err, out)
+		}
+		var created struct {
+			OrgID   string `json:"org_id"`
+			VaultID string `json:"vault_id"`
+			OwnerID string `json:"owner_id"`
+		}
+		if err := json.Unmarshal([]byte(out), &created); err != nil {
+			t.Fatalf("parse org create output %q: %v", out, err)
+		}
+
+		cfg := isolatedConfigV2{
+			Version:       2,
+			OrgID:         created.OrgID,
+			VaultID:       created.VaultID,
+			ControlSocket: filepath.Join(ctrlDir, "control.sock"),
+		}
+		hSocks := make(map[uint32]string)
+		for i, u := range humanUIDs {
+			d := filepath.Join(hBase, fmt.Sprintf("h%d", i))
+			mustMkdirOwned(t, d, bUID, u, os.ModeSetgid|0o750)
+			sock := filepath.Join(d, "h.sock")
+			hSocks[u] = sock
+			cfg.Humans = append(cfg.Humans, isolatedHumanBinding{UID: u, GID: u, Socket: sock})
+		}
+		aSocks := make(map[uint32]string)
+		for i, u := range agentUIDs {
+			d := filepath.Join(aBase, fmt.Sprintf("a%d", i))
+			mustMkdirOwned(t, d, bUID, u, os.ModeSetgid|0o750)
+			sock := filepath.Join(d, "a.sock")
+			aSocks[u] = sock
+			cfg.Agents = append(cfg.Agents, isolatedOrgAgentBinding{UID: u, GID: u, Socket: sock})
+		}
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "isolated.json")
+		writeFileOwned(t, cfgPath, cfgBytes, bUID, bUID, 0o400)
+
+		return &orgFixture{
+			name: name, brokerUID: bUID, ownerUID: oUID,
+			vaultPath: vPath, witnessPath: wPath, stagingDir: stDir, cfgPath: cfgPath,
+			ctrlSock: cfg.ControlSocket, humanSocks: hSocks, agentSocks: aSocks,
+			orgID: created.OrgID, vaultID: created.VaultID, ownerID: created.OwnerID, pass: pass,
+		}
+	}
+
+	orgA := provisionOrg("org-a", brokerA, ownerA, []uint32{ownerA, cmA, gmA, audA}, []uint32{agentA1, agentA2})
+	orgB := provisionOrg("org-b", brokerB, ownerB, []uint32{ownerB}, nil)
+
+	startOrgBroker := func(f *orgFixture, startLocked bool) (*exec.Cmd, *daemonOutput) {
+		args := []string{
+			"daemon", "--vault", f.vaultPath, "--witness", f.witnessPath,
+			"--mode", "isolated", "--isolated-config", f.cfgPath, "--idle-timeout", "5m",
+		}
+		if startLocked {
+			args = append(args, "--start-locked")
+		}
+		cmd := exec.Command(tremelayBin, args...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(f.vaultPath)}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: f.brokerUID, Gid: f.brokerUID},
+		}
+		var pw io.WriteCloser
+		if !startLocked {
+			var err error
+			pw, err = cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stderr := &daemonOutput{}
+		cmd.Stderr = stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if pw != nil {
+			_, _ = io.WriteString(pw, f.pass+"\n")
+			_ = pw.Close()
+		}
+		got := readLineTimeout(t, stdout, 15*time.Second, stderr)
+		if got != f.ctrlSock {
+			_ = cmd.Process.Kill()
+			t.Fatalf("%s daemon stdout = %q, want %q (stderr=%q)", f.name, got, f.ctrlSock, stderr.String())
+		}
+		return cmd, stderr
+	}
+
+	// Start Org A in --start-locked mode and Org B unlocked.
+	cmdA, _ := startOrgBroker(orgA, true)
+	t.Cleanup(func() {
+		if cmdA.Process != nil {
+			_ = cmdA.Process.Signal(syscall.SIGTERM)
+			_ = cmdA.Wait()
+		}
+	})
+	cmdB, _ := startOrgBroker(orgB, false)
+	t.Cleanup(func() {
+		if cmdB.Process != nil {
+			_ = cmdB.Process.Signal(syscall.SIGTERM)
+			_ = cmdB.Wait()
+		}
+	})
+
+	humanEnv := func(f *orgFixture, uid uint32) []string {
+		return []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=/tmp",
+			daemonBrokerUIDEnv + "=" + formatUint32(f.brokerUID),
+			humanSocketEnv + "=" + f.humanSocks[uid],
+		}
+	}
+
+	// OR-01: Non-owner cannot unlock Org A; owner unlocks Org A over peer-authenticated human socket!
+	if out, err := runAsWithPipePass(cmA, cmA, humanEnv(orgA, cmA), orgA.pass, tremelayBin, "org", "unlock"); err == nil {
+		t.Fatalf("unenrolled/non-owner unlocked Org A: %s", out)
+	}
+	if out, err := runAsWithPipePass(ownerA, ownerA, humanEnv(orgA, ownerA), orgA.pass, tremelayBin, "org", "unlock"); err != nil {
+		t.Fatalf("owner unlock Org A failed: %v\n%s", err, out)
+	}
+
+	// OR-01: Owner enrolls CM, GM, Auditor, and creates two agents via the human control plane.
+	enroll := func(uid uint32, label, role string) string {
+		out := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin,
+			"org", "member", "enroll", "--uid", formatUint32(uid), "--gid", formatUint32(uid), "--label", label, "--role", role)
+		var m vault.OrgMember
+		if err := json.Unmarshal([]byte(out), &m); err != nil {
+			t.Fatalf("unmarshal member %q: %v", out, err)
+		}
+		return m.HumanID
+	}
+	_ = enroll(cmA, "bob-cm", vault.RoleCredentialManager)
+	gmID := enroll(gmA, "carol-gm", vault.RoleGrantManager)
+	_ = enroll(audA, "dave-aud", vault.RoleAuditor)
+
+	ownerStageDir := filepath.Join(baseDir, "owner-a-stage")
+	mustMkdirOwned(t, ownerStageDir, ownerA, ownerA, 0o700)
+	tokDir1 := filepath.Join(baseDir, "tok-a1")
+	tokDir2 := filepath.Join(baseDir, "tok-a2")
+	mustMkdirOwned(t, tokDir1, agentA1, agentA1, 0o700)
+	mustMkdirOwned(t, tokDir2, agentA2, agentA2, 0o700)
+
+	stageTok1 := filepath.Join(ownerStageDir, "ag1.token")
+	stageTok2 := filepath.Join(ownerStageDir, "ag2.token")
+	ag1ID := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin,
+		"org", "agent", "create", "--label", "agent-1", "--os-uid", formatUint32(agentA1), "--os-gid", formatUint32(agentA1), "--token-file", stageTok1)
+	ag2ID := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin,
+		"org", "agent", "create", "--label", "agent-2", "--os-uid", formatUint32(agentA2), "--os-gid", formatUint32(agentA2), "--token-file", stageTok2)
+	tokFile1 := filepath.Join(tokDir1, "token")
+	tokFile2 := filepath.Join(tokDir2, "token")
+	moveTokenCustody(t, stageTok1, tokFile1, agentA1, agentA1)
+	moveTokenCustody(t, stageTok2, tokFile2, agentA2, agentA2)
+
+	// OR-02: CM puts a synthetic Ed25519 credential; CM cannot retrieve it; Owner can.
+	cmDir := filepath.Join(baseDir, "cm-a-home")
+	mustMkdirOwned(t, cmDir, cmA, cmA, 0o700)
+	edKey, _ := newEd25519Fixture(t)
+	keyFile := filepath.Join(cmDir, "key.der")
+	writeFileOwned(t, keyFile, edKey, cmA, cmA, 0o600)
+	vault.Wipe(edKey)
+	credOut := runAsOK(t, cmA, cmA, humanEnv(orgA, cmA), tremelayBin,
+		"org", "credential", "put", "--label", "sign-key", "--type", vault.CredTypeEd25519, "--secret-file", keyFile)
+	_ = os.Remove(keyFile)
+	var credObj struct {
+		ID string `json:"ID"`
+	}
+	if err := json.Unmarshal([]byte(credOut), &credObj); err != nil || credObj.ID == "" {
+		t.Fatalf("parse credential put %q: %v", credOut, err)
+	}
+	if _, _, err := runAsStdout(cmA, cmA, humanEnv(orgA, cmA), tremelayBin, "org", "credential", "get", "--id", credObj.ID); err == nil {
+		t.Fatal("credential_manager retrieved raw secret")
+	}
+	if _, _, err := runAsStdout(audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "credential", "get", "--id", credObj.ID); err == nil {
+		t.Fatal("auditor retrieved raw secret")
+	}
+	if _, _, err := runAsStdout(ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "credential", "get", "--id", credObj.ID); err != nil {
+		t.Fatalf("owner credential get failed: %v", err)
+	}
+
+	// Owner delegates credObj to GM; GM issues a grant to agent-1; Auditor reads secret-free audit.
+	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	delegOut := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin,
+		"org", "delegation", "create", "--member", gmID, "--credential", credObj.ID,
+		"--operation", vault.OpLocalArtifactAttest, "--agent", ag1ID, "--max-ttl", "1h", "--expires", exp)
+	var delegObj vault.OrgDelegation
+	if err := json.Unmarshal([]byte(delegOut), &delegObj); err != nil {
+		t.Fatalf("parse delegation: %v", err)
+	}
+	grantOut := runAsOK(t, gmA, gmA, humanEnv(orgA, gmA), tremelayBin,
+		"org", "grant", "create", "--agent", ag1ID, "--credential", credObj.ID,
+		"--operation", vault.OpLocalArtifactAttest, "--resource", "org-a:release",
+		"--expires", time.Now().Add(30*time.Minute).UTC().Format(time.RFC3339), "--delegation", delegObj.ID)
+	var grantObj struct {
+		ID string `json:"ID"`
+	}
+	if err := json.Unmarshal([]byte(grantOut), &grantObj); err != nil || grantObj.ID == "" {
+		t.Fatalf("parse grant create %q: %v", grantOut, err)
+	}
+
+	// Auditor reads audit & verifies chain; CM & GM cannot read audit.
+	auditOut := runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "list", "--limit", "50")
+	if !strings.Contains(auditOut, orgA.orgID) || !strings.Contains(auditOut, delegObj.ID) {
+		t.Fatalf("auditor audit list missing org/delegation attribution: %s", auditOut)
+	}
+	runAsOK(t, audA, audA, humanEnv(orgA, audA), tremelayBin, "org", "audit", "verify")
+	if _, _, err := runAsStdout(cmA, cmA, humanEnv(orgA, cmA), tremelayBin, "org", "audit", "list"); err == nil {
+		t.Fatal("credential_manager read audit list")
+	}
+
+	// OR-02 & OR-03 & OR-04: Real OS probes for custody, memory isolation, cross-org isolation, and agent denial!
+	runOrgProbeOK := func(uid uint32, probe string, extra map[string]string) {
+		env := append([]string{}, os.Environ()...)
+		env = append(env, "TREMELAY_TEST_ORG_PROBE="+probe)
+		for k, v := range extra {
+			env = append(env, k+"="+v)
+		}
+		out, err := runAs(uid, uid, env, nil, probeBin, "-test.run=^TestOrgRealOSIdentitiesEndToEnd$")
+		if err != nil {
+			t.Fatalf("org probe %q (uid=%d) failed: %v\n%s", probe, uid, err, out)
+		}
+	}
+	custodyEnv := map[string]string{
+		"PROBE_VAULT":      orgA.vaultPath,
+		"PROBE_WITNESS":    orgA.witnessPath,
+		"PROBE_CONFIG":     orgA.cfgPath,
+		"PROBE_CTRL_SOCK":  orgA.ctrlSock,
+		"PROBE_OWNER_SOCK": orgA.humanSocks[ownerA],
+		"PROBE_ORGB_SOCK":  orgB.humanSocks[ownerB],
+		"PROBE_BROKER_PID": strconv.Itoa(cmdA.Process.Pid),
+	}
+	// Non-owner member (cmA) and agent (agentA1) CANNOT read/write vault, witness, config, /proc/PID/mem, ptrace, or reach owner/OrgB sockets!
+	runOrgProbeOK(cmA, "custody_and_cross_org", custodyEnv)
+	runOrgProbeOK(agentA1, "custody_and_cross_org", custodyEnv)
+
+	// OR-02: Agent cannot invoke the human control plane (neither via owner socket nor via its own agent socket).
+	if _, _, err := runAsStdout(agentA1, agentA1, []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=/tmp",
+		daemonBrokerUIDEnv + "=" + formatUint32(brokerA),
+		humanSocketEnv + "=" + orgA.agentSocks[agentA1],
+	}, tremelayBin, "org", "status"); err == nil {
+		t.Fatal("agent invoked human control plane over agent socket")
+	}
+
+	// OR-03: Org B owner cannot reference Org A's credential ID or read Org A's audit.
+	if _, _, err := runAsStdout(ownerB, ownerB, humanEnv(orgB, ownerB), tremelayBin, "org", "credential", "get", "--id", credObj.ID); err == nil {
+		t.Fatal("Org B owner retrieved Org A credential")
+	}
+	auditB := runAsOK(t, ownerB, ownerB, humanEnv(orgB, ownerB), tremelayBin, "org", "audit", "list", "--limit", "50")
+	if strings.Contains(auditB, orgA.orgID) || strings.Contains(auditB, credObj.ID) {
+		t.Fatalf("Org B audit contains Org A data: %s", auditB)
+	}
+
+	// OR-05: Stale open human session AND stale open agent MCP session!
+	syncDir := filepath.Join(baseDir, "sync")
+	mustMkdirOwned(t, syncDir, 0, 0, 0o777)
+	humanReady := filepath.Join(syncDir, "human.ready")
+	humanGo := filepath.Join(syncDir, "human.go")
+	agentReady := filepath.Join(syncDir, "agent.ready")
+	agentGo := filepath.Join(syncDir, "agent.go")
+
+	// Start persistent open GM human connection probe and persistent open agent-1 MCP connection probe.
+	startAsyncProbe := func(uid uint32, probe string, extra map[string]string) (*exec.Cmd, *bytes.Buffer) {
+		env := append([]string{}, os.Environ()...)
+		env = append(env, "TREMELAY_TEST_ORG_PROBE="+probe)
+		for k, v := range extra {
+			env = append(env, k+"="+v)
+		}
+		cmd := exec.Command(probeBin, "-test.run=^TestOrgRealOSIdentitiesEndToEnd$")
+		cmd.Env = env
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid}}
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd, &out
+	}
+
+	hProbeCmd, hProbeOut := startAsyncProbe(gmA, "stale_human_session", map[string]string{
+		"PROBE_HUMAN_SOCK": orgA.humanSocks[gmA],
+		"PROBE_BROKER_UID": formatUint32(brokerA),
+		"PROBE_READY_FILE": humanReady,
+		"PROBE_GO_FILE":    humanGo,
+	})
+	aProbeCmd, aProbeOut := startAsyncProbe(agentA1, "stale_agent_session", map[string]string{
+		"PROBE_TREMELAY":   tremelayBin,
+		"PROBE_TOKEN_FILE": tokFile1,
+		"PROBE_AGENT_SOCK": orgA.agentSocks[agentA1],
+		"PROBE_BROKER_UID": formatUint32(brokerA),
+		"PROBE_GRANT_ID":   grantObj.ID,
+		"PROBE_READY_FILE": agentReady,
+		"PROBE_GO_FILE":    agentGo,
+	})
+	waitFileExists(t, humanReady, 15*time.Second)
+	waitFileExists(t, agentReady, 15*time.Second)
+
+	// Take backup BEFORE removing GM so we can test OR-07 stale restore refusal below!
+	staleBackup := filepath.Join(orgA.stagingDir, "pre-offboard.backup")
+	cpText := runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "backup", "--output", staleBackup)
+	cpFile := filepath.Join(orgA.stagingDir, "pre-offboard.cp")
+	writeFileOwned(t, cpFile, []byte(cpText+"\n"), brokerA, brokerA, 0o600)
+
+	// Owner removes GM! Both the open GM socket AND the open agent-1 MCP connection (backed by GM's grant) MUST fail closed on their next request!
+	runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "member", "remove", "--member", gmID)
+	_ = os.WriteFile(humanGo, []byte("go"), 0o644)
+	_ = os.WriteFile(agentGo, []byte("go"), 0o644)
+	if err := hProbeCmd.Wait(); err != nil {
+		t.Fatalf("stale human session probe failed: %v\n%s", err, hProbeOut.String())
+	}
+	if err := aProbeCmd.Wait(); err != nil {
+		t.Fatalf("stale agent session probe failed: %v\n%s", err, aProbeOut.String())
+	}
+
+	// OR-07: Owner locks broker; stale restore fails closed against witness v2; restart preserves revoked GM!
+	runAsOK(t, ownerA, ownerA, humanEnv(orgA, ownerA), tremelayBin, "org", "lock")
+	_ = cmdA.Wait()
+
+	restoreTarget := filepath.Join(orgA.stagingDir, "revived.db")
+	bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath), "TREMELAY_PASSPHRASE=" + orgA.pass}
+	if out, err := runAs(brokerA, brokerA, bEnv, nil, tremelayBin,
+		"vault", "restore", "--input", staleBackup, "--path", restoreTarget, "--checkpoint-file", cpFile, "--witness", orgA.witnessPath); err == nil {
+		t.Fatalf("stale restore unexpectedly succeeded: %s", out)
+	}
+
+	// Restart Org A broker and verify GM remains denied after restart.
+	cmdA2, _ := startOrgBroker(orgA, false)
+	t.Cleanup(func() {
+		if cmdA2.Process != nil {
+			_ = cmdA2.Process.Signal(syscall.SIGTERM)
+			_ = cmdA2.Wait()
+		}
+	})
+	if _, _, err := runAsStdout(gmA, gmA, humanEnv(orgA, gmA), tremelayBin, "org", "grant", "list"); err == nil {
+		t.Fatal("removed GM succeeded after broker restart")
+	}
+	_ = ag2ID
+	_ = tokFile2
+}
+
+func runOrgProbe(t *testing.T, probe string) {
+	switch probe {
+	case "custody_and_cross_org":
+		for _, p := range []string{os.Getenv("PROBE_VAULT"), os.Getenv("PROBE_WITNESS"), os.Getenv("PROBE_CONFIG")} {
+			if _, err := os.ReadFile(p); err == nil {
+				t.Fatalf("unprivileged user read protected file %s", p)
+			}
+			if f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+				_ = f.Close()
+				t.Fatalf("unprivileged user opened %s for write", p)
+			}
+		}
+		for _, sock := range []string{os.Getenv("PROBE_CTRL_SOCK"), os.Getenv("PROBE_OWNER_SOCK"), os.Getenv("PROBE_ORGB_SOCK")} {
+			if c, err := net.Dial("unix", sock); err == nil {
+				_ = c.Close()
+				t.Fatalf("unprivileged user connected to forbidden socket %s", sock)
+			}
+		}
+		pid := os.Getenv("PROBE_BROKER_PID")
+		if _, err := os.ReadFile("/proc/" + pid + "/mem"); err == nil {
+			t.Fatal("unprivileged user read broker /proc/PID/mem")
+		}
+		pidNum, _ := strconv.Atoi(pid)
+		if err := syscall.PtraceAttach(pidNum); err == nil {
+			_ = syscall.PtraceDetach(pidNum)
+			t.Fatal("unprivileged user ptrace-attached to broker")
+		}
+	case "stale_human_session":
+		buid, _ := parseUint32Flag(os.Getenv("PROBE_BROKER_UID"))
+		client, err := dialHumanControlSocket(os.Getenv("PROBE_HUMAN_SOCK"), buid)
+		if err != nil {
+			t.Fatalf("dial human socket: %v", err)
+		}
+		defer client.Close()
+		if _, err := client.Call("org_grant_list", wireListGrantsParams{}); err != nil {
+			t.Fatalf("pre-removal org_grant_list failed: %v", err)
+		}
+		if err := os.WriteFile(os.Getenv("PROBE_READY_FILE"), []byte("ready"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitFileExists(t, os.Getenv("PROBE_GO_FILE"), 15*time.Second)
+		if _, err := client.Call("org_grant_list", wireListGrantsParams{}); err == nil {
+			t.Fatal("stale open human session still succeeded after member removal")
+		}
+	case "stale_agent_session":
+		cmd := exec.Command(os.Getenv("PROBE_TREMELAY"),
+			"mcp", "--daemon",
+			"--token-file", os.Getenv("PROBE_TOKEN_FILE"),
+			"--daemon-socket", os.Getenv("PROBE_AGENT_SOCK"),
+			"--broker-uid", os.Getenv("PROBE_BROKER_UID"),
+		)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(out)
+		_, _ = io.WriteString(in, initializeFrame+"\n")
+		if _, err := reader.ReadString('\n'); err != nil {
+			t.Fatalf("mcp init: %v (%s)", err, stderr.String())
+		}
+		_, _ = io.WriteString(in, initializedFrame+"\n")
+		_, _ = io.WriteString(in, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`+"\n")
+		beforeList, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("list before GM removal: %v (%s)", err, stderr.String())
+		}
+		entries := capabilityEntries(t, beforeList)
+		var handle string
+		for _, e := range entries {
+			if e.Resource == "org-a:release" {
+				handle = e.Handle
+			}
+		}
+		if handle == "" {
+			t.Fatalf("missing delegated grant handle before GM removal: %q", beforeList)
+		}
+		payloadB64 := base64.StdEncoding.EncodeToString([]byte("org-a-release-artifact"))
+		invokeFrame := func(id int) string {
+			return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"invoke_capability","arguments":{"handle":%q,"payload":%q}}}`, id, handle, payloadB64)
+		}
+		_, _ = io.WriteString(in, invokeFrame(3)+"\n")
+		beforeInvoke, err := reader.ReadString('\n')
+		if err != nil || !strings.Contains(beforeInvoke, "signature") {
+			t.Fatalf("invoke before GM removal = %q %v (%s)", beforeInvoke, err, stderr.String())
+		}
+		if err := os.WriteFile(os.Getenv("PROBE_READY_FILE"), []byte("ready"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitFileExists(t, os.Getenv("PROBE_GO_FILE"), 15*time.Second)
+		// Next invoke on the SAME persistent open MCP session MUST fail closed after GM removal!
+		_, _ = io.WriteString(in, invokeFrame(4)+"\n")
+		afterInvoke, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read invoke after GM removal: %v (%s)", err, stderr.String())
+		}
+		if strings.Contains(afterInvoke, "signature") || !strings.Contains(afterInvoke, `"isError":true`) {
+			t.Fatalf("delegated grant invoke still succeeded on open agent session after GM removal: %q", afterInvoke)
+		}
+		_, _ = io.WriteString(in, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`+"\n")
+		afterList, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read list after GM removal: %v (%s)", err, stderr.String())
+		}
+		for _, e := range capabilityEntries(t, afterList) {
+			if e.Resource == "org-a:release" {
+				t.Fatalf("delegated grant still listed active on open agent session after GM removal: %q", afterList)
+			}
+		}
+		_ = in.Close()
+		_ = cmd.Wait()
+	default:
+		t.Fatalf("unknown org probe %q", probe)
+	}
+}

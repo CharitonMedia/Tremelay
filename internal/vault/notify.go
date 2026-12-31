@@ -226,7 +226,7 @@ func (s *Session) DeliverPendingBatch(notify func([]Notification) error) (int, e
 		rows := make([]auditEvent, 0, len(items))
 		prev := s.audit[len(s.audit)-1:]
 		for _, p := range items {
-			ev, err := nextAudit(prev, s.id, noticePartial(actionNotify, result, p.event, p.class))
+			ev, err := s.nextAuditRow(prev, noticePartial(actionNotify, result, p.event, p.class))
 			if err != nil {
 				return err
 			}
@@ -348,13 +348,13 @@ func (s *Session) withResponse(ev auditEvent, creds []credential, agents []agent
 	// existing chain is not copied to link these new rows.
 	out := []auditEvent{ev}
 	var err error
-	out, err = appendHashed(out, s.id, noticePartial(actionRespond, decision, ev, class))
+	out, err = s.appendHashedRow(out, noticePartial(actionRespond, decision, ev, class))
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	nextAgents, nextGrants, containResult, ok := planContainment(s.policy, ev, agents, grants)
 	if ok {
-		out, err = appendHashed(out, s.id, noticePartial(actionContain, containResult, ev, class))
+		out, err = s.appendHashedRow(out, noticePartial(actionContain, containResult, ev, class))
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -362,8 +362,8 @@ func (s *Session) withResponse(ev auditEvent, creds []credential, agents []agent
 	return out, creds, nextAgents, nextGrants, nil
 }
 
-func appendHashed(chain []auditEvent, vaultID string, partial auditEvent) ([]auditEvent, error) {
-	ev, err := nextAudit(chain, vaultID, partial)
+func (s *Session) appendHashedRow(chain []auditEvent, partial auditEvent) ([]auditEvent, error) {
+	ev, err := s.nextAuditRow(chain, partial)
 	if err != nil {
 		return nil, err
 	}

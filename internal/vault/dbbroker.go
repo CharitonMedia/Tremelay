@@ -1463,6 +1463,11 @@ func (s *Session) activeDBStillAuthorizedLocked(ex activeDBExec) bool {
 	if !ok || g.RevokedAt != nil {
 		return false
 	}
+	if s.org != nil {
+		if now, err := s.evaluationTime(); err != nil || !grantAuthorityActive(s.org, g, now) {
+			return false
+		}
+	}
 	c, ok := s.credByID(ex.credID)
 	if !ok || c.Lifecycle.State != StateActive || c.Gen != ex.credGen {
 		return false
@@ -2123,6 +2128,10 @@ func (s *Session) prepareExactDBGrantLocked(agentID string, bound agentCapGrant)
 		partial.Result = resultDeniedExpired
 		return grantRecord{}, dbCredential{}, dbStatementSpec{}, 0, partial, ErrDeniedExpired
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		partial.Result = resultDeniedAuthority
+		return grantRecord{}, dbCredential{}, dbStatementSpec{}, 0, partial, ErrDeniedAuthority
+	}
 	return s.resolveDBGrantBindingLocked(g, bound.credGen, partial)
 }
 
@@ -2206,6 +2215,9 @@ func (s *Session) recheckDBAuthorityLocked(agentID string, tokenGen uint64, gran
 	if err != nil || !now.Before(g.ExpiresAt) {
 		return ErrDeniedExpired
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		return ErrDeniedAuthority
+	}
 	c, ok := s.credByID(credID)
 	if !ok || c.Type != CredTypeDatabase || c.Lifecycle.State != StateActive || c.Gen != credGen {
 		return ErrDeniedCredential
@@ -2248,6 +2260,8 @@ func (s *Session) handleDBRecheckErrLocked(partial auditEvent, err error) (DBQue
 		partial.Result = resultDeniedAgent
 	case errors.Is(err, ErrDeniedRevoked):
 		partial.Result = resultDeniedRevoked
+	case errors.Is(err, ErrDeniedAuthority):
+		partial.Result = resultDeniedAuthority
 	case errors.Is(err, ErrDeniedExpired):
 		partial.Result = resultDeniedExpired
 	case errors.Is(err, ErrDeniedCredential):

@@ -70,6 +70,13 @@ func (s *Session) ArchiveAudit(outPath string, keep int) (AuditArchive, error) {
 		return AuditArchive{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return AuditArchive{}, ErrDenied
+	}
+	return s.archiveAuditLocked(outPath, keep)
+}
+
+func (s *Session) archiveAuditLocked(outPath string, keep int) (AuditArchive, error) {
 	if err := s.live(); err != nil {
 		return AuditArchive{}, err
 	}
@@ -276,7 +283,7 @@ func (s *Session) archiveRows(cut auditBase) ([]auditEvent, error) {
 	chain := s.audit[len(s.audit)-1:]
 	var out []auditEvent
 	add := func(partial auditEvent) error {
-		ev, err := nextAudit(chain, s.id, partial)
+		ev, err := s.nextAuditRow(chain, partial)
 		if err != nil {
 			return err
 		}

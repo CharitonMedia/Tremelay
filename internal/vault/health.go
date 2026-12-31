@@ -281,6 +281,13 @@ func (s *Session) SetHealthPolicy(p HealthPolicy) error {
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrDenied
+	}
+	return s.setHealthPolicyLocked(p)
+}
+
+func (s *Session) setHealthPolicyLocked(p HealthPolicy) error {
 	if err := s.live(); err != nil {
 		return err
 	}
@@ -303,6 +310,13 @@ func (s *Session) Health(id string) (Health, error) {
 		return Health{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Health{}, ErrDenied
+	}
+	return s.healthLocked(id)
+}
+
+func (s *Session) healthLocked(id string) (Health, error) {
 	if safeID(id) == "" {
 		return Health{}, s.denyAction(actionHealthGet, ErrInvalid)
 	}
@@ -329,6 +343,13 @@ func (s *Session) ListHealth() ([]Health, HealthPolicy, error) {
 		return nil, HealthPolicy{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return nil, HealthPolicy{}, ErrDenied
+	}
+	return s.listHealthLocked()
+}
+
+func (s *Session) listHealthLocked() ([]Health, HealthPolicy, error) {
 	if err := s.persistEvent(actionHealthList, "", "", resultAllowed); err != nil {
 		return nil, HealthPolicy{}, err
 	}
@@ -347,6 +368,13 @@ func (s *Session) RefreshHealth(id string) error {
 		return err
 	}
 	defer s.end()
+	if s.org != nil {
+		return ErrDenied
+	}
+	return s.refreshHealthLocked(id)
+}
+
+func (s *Session) refreshHealthLocked(id string) error {
 	if id != "" && safeID(id) == "" {
 		return s.denyAction(actionRefresh, ErrInvalid)
 	}
@@ -378,6 +406,13 @@ func (s *Session) Replace(id string, secret []byte, opt LifecycleOptions) (Crede
 		return Credential{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Credential{}, ErrDenied
+	}
+	return s.replaceLocked(id, secret, opt)
+}
+
+func (s *Session) replaceLocked(id string, secret []byte, opt LifecycleOptions) (Credential, error) {
 	if safeID(id) == "" || validateSecret(secret) != nil {
 		return Credential{}, s.denyAction(actionReplace, ErrInvalid)
 	}
@@ -447,6 +482,13 @@ func (s *Session) SetLifecycle(id string, opt LifecycleOptions) (Credential, err
 		return Credential{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return Credential{}, ErrDenied
+	}
+	return s.setLifecycleLocked(id, opt)
+}
+
+func (s *Session) setLifecycleLocked(id string, opt LifecycleOptions) (Credential, error) {
 	if safeID(id) == "" || !lifecycleTouched(opt) {
 		return Credential{}, s.denyAction(actionLifecycle, ErrInvalid)
 	}
@@ -632,7 +674,7 @@ func (s *Session) commitPlans(rows []plannedRow, creds []credential, policy *hea
 		chain := make([]auditEvent, len(s.audit)+len(events))
 		copy(chain, s.audit)
 		copy(chain[len(s.audit):], events)
-		ev, err := nextAudit(chain, s.id, row.partial)
+		ev, err := s.nextAuditRow(chain, row.partial)
 		if err != nil {
 			return err
 		}
@@ -643,7 +685,7 @@ func (s *Session) commitPlans(rows []plannedRow, creds []credential, policy *hea
 		chain = make([]auditEvent, len(s.audit)+len(events))
 		copy(chain, s.audit)
 		copy(chain[len(s.audit):], events)
-		resp, err := nextAudit(chain, s.id, noticePartial(actionRespond, resultDecisionNotify, ev, Classification{Class: ClassHealth, Severity: SeverityHigh}))
+		resp, err := s.nextAuditRow(chain, noticePartial(actionRespond, resultDecisionNotify, ev, Classification{Class: ClassHealth, Severity: SeverityHigh}))
 		if err != nil {
 			return err
 		}

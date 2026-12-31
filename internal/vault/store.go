@@ -102,7 +102,8 @@ CREATE TABLE vault (
   audit_seq INTEGER NOT NULL,
   dek_reload_pubkey BLOB,
   dek_handoff_nonce BLOB NOT NULL DEFAULT '',
-  dek_handoff BLOB NOT NULL DEFAULT ''
+  dek_handoff BLOB NOT NULL DEFAULT '',
+  org_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE audit (
   seq INTEGER PRIMARY KEY,
@@ -128,6 +129,8 @@ CREATE TABLE audit (
   request_id TEXT NOT NULL DEFAULT '',
   decision TEXT NOT NULL DEFAULT '',
   statement_id TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  delegation_id TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (vault_id) REFERENCES vault(id)
 );`
 
@@ -453,7 +456,7 @@ func readVaultRow(db queryer) (fileHeader, error) {
 	if err != nil {
 		return fileHeader{}, err
 	}
-	handoff := make([]string, 0, 3)
+	handoff := make([]string, 0, 4)
 	for _, name := range []string{"dek_reload_pubkey", "dek_handoff_nonce", "dek_handoff"} {
 		if cols[name] {
 			handoff = append(handoff, name)
@@ -461,11 +464,16 @@ func readVaultRow(db queryer) (fileHeader, error) {
 			handoff = append(handoff, "X''")
 		}
 	}
+	if cols["org_id"] {
+		handoff = append(handoff, "org_id")
+	} else {
+		handoff = append(handoff, "''")
+	}
 	var h fileHeader
 	var timeCost, memory, threads, keyLen, seq int64
 	err = db.QueryRow(`SELECT id, format_version, root, kdf_algorithm, kdf_salt, kdf_time, kdf_memory, kdf_threads, kdf_key_len, wrap_nonce, wrapped_dek, data_nonce, encrypted_document, audit_head, audit_seq, `+strings.Join(handoff, ", ")+` FROM vault`).Scan(
 		&h.ID, &h.Version, &h.Root, &h.KDF.Algorithm, &h.KDF.Salt, &timeCost, &memory, &threads, &keyLen,
-		&h.WrapNonce, &h.WrappedDEK, &h.DataNonce, &h.Data, &h.AuditHead, &seq, &h.DEKReloadPubKey, &h.DEKHandoffNonce, &h.DEKHandoff,
+		&h.WrapNonce, &h.WrappedDEK, &h.DataNonce, &h.Data, &h.AuditHead, &seq, &h.DEKReloadPubKey, &h.DEKHandoffNonce, &h.DEKHandoff, &h.OrgID,
 	)
 	if err != nil {
 		return fileHeader{}, ErrCorrupt
@@ -511,7 +519,7 @@ func auditSchemaReady(db *sql.DB) error {
 	for _, name := range []string{
 		"seq", "time", "action", "vault_id", "credential_id", "credential_type", "result", "prev_hash", "hash",
 		"agent_id", "grant_id", "operation", "v", "class", "ref_seq", "reasons", "cred_gen",
-		"actor_id", "org_id", "target_id", "request_id", "decision", "statement_id",
+		"actor_id", "org_id", "target_id", "request_id", "decision", "statement_id", "actor_role", "delegation_id",
 	} {
 		if !cols[name] {
 			return ErrCorrupt
@@ -550,6 +558,8 @@ func migrateAudit(db *sql.DB) error {
 		{"request_id", `ALTER TABLE audit ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`},
 		{"decision", `ALTER TABLE audit ADD COLUMN decision TEXT NOT NULL DEFAULT ''`},
 		{"statement_id", `ALTER TABLE audit ADD COLUMN statement_id TEXT NOT NULL DEFAULT ''`},
+		{"actor_role", `ALTER TABLE audit ADD COLUMN actor_role TEXT NOT NULL DEFAULT ''`},
+		{"delegation_id", `ALTER TABLE audit ADD COLUMN delegation_id TEXT NOT NULL DEFAULT ''`},
 	}
 	missing := false
 	for _, col := range adds {
@@ -642,6 +652,7 @@ func migrateVault(db *sql.DB) error {
 		{"dek_reload_pubkey", `ALTER TABLE vault ADD COLUMN dek_reload_pubkey BLOB`},
 		{"dek_handoff_nonce", `ALTER TABLE vault ADD COLUMN dek_handoff_nonce BLOB NOT NULL DEFAULT ''`},
 		{"dek_handoff", `ALTER TABLE vault ADD COLUMN dek_handoff BLOB NOT NULL DEFAULT ''`},
+		{"org_id", `ALTER TABLE vault ADD COLUMN org_id TEXT NOT NULL DEFAULT ''`},
 	}
 	missing := false
 	for _, col := range adds {
@@ -719,7 +730,7 @@ func readAuditRows(db queryer) ([]auditEvent, error) {
 }
 
 func readAuditRowsMode(db queryer, legacy bool) ([]auditEvent, error) {
-	columns := strings.Split("seq,time,action,vault_id,credential_id,credential_type,result,prev_hash,hash,agent_id,grant_id,operation,v,class,ref_seq,reasons,cred_gen,actor_id,org_id,target_id,request_id,decision,statement_id", ",")
+	columns := strings.Split("seq,time,action,vault_id,credential_id,credential_type,result,prev_hash,hash,agent_id,grant_id,operation,v,class,ref_seq,reasons,cred_gen,actor_id,org_id,target_id,request_id,decision,statement_id,actor_role,delegation_id", ",")
 	inferVersion := false
 	if legacy {
 		present, err := auditColumnSet(db)
@@ -751,7 +762,7 @@ func readAuditRowsMode(db queryer, legacy bool) ([]auditEvent, error) {
 	for rows.Next() {
 		var ev auditEvent
 		var seq, ref, gen int64
-		if err := rows.Scan(&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID); err != nil {
+		if err := rows.Scan(&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID, &ev.ActorRole, &ev.DelegationID); err != nil {
 			return nil, ErrCorrupt
 		}
 		if inferVersion {
@@ -863,10 +874,10 @@ func blobOrNil(b []byte) interface{} {
 func insertVault(tx *sql.Tx, h fileHeader) error {
 	_, err := tx.Exec(`INSERT INTO vault (
 		id, format_version, root, kdf_algorithm, kdf_salt, kdf_time, kdf_memory, kdf_threads, kdf_key_len,
-		wrap_nonce, wrapped_dek, data_nonce, encrypted_document, audit_head, audit_seq, dek_reload_pubkey, dek_handoff_nonce, dek_handoff
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		wrap_nonce, wrapped_dek, data_nonce, encrypted_document, audit_head, audit_seq, dek_reload_pubkey, dek_handoff_nonce, dek_handoff, org_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.ID, h.Version, h.Root, h.KDF.Algorithm, h.KDF.Salt, h.KDF.Time, h.KDF.Memory, h.KDF.Threads, h.KDF.KeyLen,
-		h.WrapNonce, h.WrappedDEK, h.DataNonce, h.Data, h.AuditHead, int64(h.AuditSeq), blobOrNil(h.DEKReloadPubKey), blobOrEmpty(h.DEKHandoffNonce), blobOrEmpty(h.DEKHandoff),
+		h.WrapNonce, h.WrappedDEK, h.DataNonce, h.Data, h.AuditHead, int64(h.AuditSeq), blobOrNil(h.DEKReloadPubKey), blobOrEmpty(h.DEKHandoffNonce), blobOrEmpty(h.DEKHandoff), h.OrgID,
 	)
 	if err != nil {
 		return ErrIO
@@ -875,8 +886,8 @@ func insertVault(tx *sql.Tx, h fileHeader) error {
 }
 
 func updateVault(tx *sql.Tx, h fileHeader, prevSeq uint64) error {
-	res, err := tx.Exec(`UPDATE vault SET kdf_algorithm=?, kdf_salt=?, kdf_time=?, kdf_memory=?, kdf_threads=?, kdf_key_len=?, wrap_nonce=?, wrapped_dek=?, data_nonce=?, encrypted_document=?, audit_head=?, audit_seq=?, dek_reload_pubkey=?, dek_handoff_nonce=?, dek_handoff=? WHERE id=? AND audit_seq=?`,
-		h.KDF.Algorithm, h.KDF.Salt, h.KDF.Time, h.KDF.Memory, h.KDF.Threads, h.KDF.KeyLen, h.WrapNonce, h.WrappedDEK,
+	res, err := tx.Exec(`UPDATE vault SET format_version=?, org_id=?, kdf_algorithm=?, kdf_salt=?, kdf_time=?, kdf_memory=?, kdf_threads=?, kdf_key_len=?, wrap_nonce=?, wrapped_dek=?, data_nonce=?, encrypted_document=?, audit_head=?, audit_seq=?, dek_reload_pubkey=?, dek_handoff_nonce=?, dek_handoff=? WHERE id=? AND audit_seq=?`,
+		h.Version, h.OrgID, h.KDF.Algorithm, h.KDF.Salt, h.KDF.Time, h.KDF.Memory, h.KDF.Threads, h.KDF.KeyLen, h.WrapNonce, h.WrappedDEK,
 		h.DataNonce, h.Data, h.AuditHead, int64(h.AuditSeq), blobOrNil(h.DEKReloadPubKey), blobOrEmpty(h.DEKHandoffNonce), blobOrEmpty(h.DEKHandoff), h.ID, int64(prevSeq))
 	if err != nil {
 		return ErrIO
@@ -920,10 +931,10 @@ func updateVault(tx *sql.Tx, h fileHeader, prevSeq uint64) error {
 func insertAudit(tx *sql.Tx, ev auditEvent) error {
 	_, err := tx.Exec(`INSERT INTO audit (
 		seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen,
-		actor_id, org_id, target_id, request_id, decision, statement_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		actor_id, org_id, target_id, request_id, decision, statement_id, actor_role, delegation_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		int64(ev.Seq), ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.Prev, ev.Hash, ev.AgentID, ev.GrantID, ev.Operation, ev.V, ev.Class, int64(ev.RefSeq), ev.Reasons, int64(ev.CredGen),
-		ev.ActorID, ev.OrgID, ev.TargetID, ev.RequestID, ev.Decision, ev.StatementID)
+		ev.ActorID, ev.OrgID, ev.TargetID, ev.RequestID, ev.Decision, ev.StatementID, ev.ActorRole, ev.DelegationID)
 	if err != nil {
 		var sqliteErr *sqlite.Error
 		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
@@ -943,6 +954,10 @@ func insertAudit(tx *sql.Tx, ev auditEvent) error {
 // tip read and the insert. A concurrent denial waits, then observes the
 // committed sequence instead of reusing it.
 func appendDenial(db *sql.DB, vaultID string) error {
+	return appendDenialOrg(db, vaultID, "")
+}
+
+func appendDenialOrg(db *sql.DB, vaultID, orgID string) error {
 	return vaultWriteRun(func() error {
 		tx, err := beginWriteTx(db)
 		if err != nil {
@@ -961,7 +976,16 @@ func appendDenial(db *sql.DB, vaultID string) error {
 		if tip.VaultID != vaultID {
 			return ErrAudit
 		}
-		ev, err := nextEvent([]auditEvent{tip}, actionUnlock, vaultID, "", "", resultDenied)
+		var ev auditEvent
+		if orgID != "" {
+			ev, err = nextAudit([]auditEvent{tip}, vaultID, auditEvent{
+				Action: actionUnlock,
+				OrgID:  orgID,
+				Result: resultDenied,
+			})
+		} else {
+			ev, err = nextEvent([]auditEvent{tip}, actionUnlock, vaultID, "", "", resultDenied)
+		}
 		if err != nil {
 			return err
 		}
@@ -979,8 +1003,8 @@ func appendDenial(db *sql.DB, vaultID string) error {
 func readAuditTip(tx *sql.Tx) (auditEvent, error) {
 	var ev auditEvent
 	var seq, ref, gen int64
-	err := tx.QueryRow(`SELECT seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen, actor_id, org_id, target_id, request_id, decision, statement_id FROM audit ORDER BY seq DESC LIMIT 1`).Scan(
-		&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID,
+	err := tx.QueryRow(`SELECT seq, time, action, vault_id, credential_id, credential_type, result, prev_hash, hash, agent_id, grant_id, operation, v, class, ref_seq, reasons, cred_gen, actor_id, org_id, target_id, request_id, decision, statement_id, actor_role, delegation_id FROM audit ORDER BY seq DESC LIMIT 1`).Scan(
+		&seq, &ev.Time, &ev.Action, &ev.VaultID, &ev.CredID, &ev.CredType, &ev.Result, &ev.Prev, &ev.Hash, &ev.AgentID, &ev.GrantID, &ev.Operation, &ev.V, &ev.Class, &ref, &ev.Reasons, &gen, &ev.ActorID, &ev.OrgID, &ev.TargetID, &ev.RequestID, &ev.Decision, &ev.StatementID, &ev.ActorRole, &ev.DelegationID,
 	)
 	if err != nil || seq <= 0 || ref < 0 || gen < 0 || ev.V != auditVersionForEvent(ev) {
 		return auditEvent{}, ErrAudit

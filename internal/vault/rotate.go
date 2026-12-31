@@ -281,6 +281,13 @@ func (s *Session) RotateCredential(ctx context.Context, credID string, provider 
 		return RotationResult{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return RotationResult{}, ErrDenied
+	}
+	return s.rotateCredentialLocked(ctx, credID, provider, opt)
+}
+
+func (s *Session) rotateCredentialLocked(ctx context.Context, credID string, provider RotationProvider, opt RotateOptions) (RotationResult, error) {
 	if err := s.live(); err != nil {
 		return RotationResult{}, err
 	}
@@ -756,6 +763,13 @@ func (s *Session) AbortRotation(ctx context.Context, credID string, provider Rot
 		return RotationResult{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return RotationResult{}, ErrDenied
+	}
+	return s.abortRotationLocked(ctx, credID, provider)
+}
+
+func (s *Session) abortRotationLocked(ctx context.Context, credID string, provider RotationProvider) (RotationResult, error) {
 	if err := s.live(); err != nil {
 		return RotationResult{}, err
 	}
@@ -826,6 +840,13 @@ func (s *Session) AbandonRotation(credID string) (RotationResult, error) {
 		return RotationResult{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return RotationResult{}, ErrDenied
+	}
+	return s.abandonRotationLocked(credID)
+}
+
+func (s *Session) abandonRotationLocked(credID string) (RotationResult, error) {
 	if err := s.live(); err != nil {
 		return RotationResult{}, err
 	}
@@ -866,6 +887,13 @@ func (s *Session) RotationStatus(credID string) (RotationInfo, error) {
 		return RotationInfo{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return RotationInfo{}, ErrDenied
+	}
+	return s.rotationStatusLocked(credID)
+}
+
+func (s *Session) rotationStatusLocked(credID string) (RotationInfo, error) {
 	if safeID(credID) == "" {
 		return RotationInfo{}, s.denyAction(actionRotate, ErrInvalid)
 	}
@@ -964,7 +992,7 @@ func (s *Session) bestEffortRevoke(ctx context.Context, provider RotationProvide
 }
 
 func (s *Session) commitRotateEvent(creds []credential, partial auditEvent) error {
-	ev, err := nextAudit(s.audit, s.id, partial)
+	ev, err := s.nextAuditRow(s.audit, partial)
 	if err != nil {
 		return err
 	}

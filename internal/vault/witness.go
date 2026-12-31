@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	witnessFormatVersion = 1
-	maxWitnessBytes      = 2048
+	witnessFormatVersion    = 1
+	witnessFormatVersionOrg = 2
+	maxWitnessBytes         = 2048
 )
 
 // ErrWitness means the independent rollback witness is missing, inaccessible,
@@ -37,6 +38,7 @@ func witnessFaultStep(step string) error {
 // WitnessStatus describes the non-secret state recorded in a rollback witness.
 type WitnessStatus struct {
 	VaultID     string `json:"vault_id"`
+	OrgID       string `json:"org_id,omitempty"`
 	AuditSeq    uint64 `json:"audit_seq"`
 	AuditHead   string `json:"audit_head"`
 	HasPending  bool   `json:"has_pending"`
@@ -57,12 +59,25 @@ type witnessPending struct {
 type witnessState struct {
 	Version   int             `json:"version"`
 	VaultID   string          `json:"vault_id"`
+	OrgID     string          `json:"org_id,omitempty"`
 	Committed witnessHead     `json:"committed"`
 	Pending   *witnessPending `json:"pending,omitempty"`
 }
 
 func (w witnessState) validate() error {
-	if w.Version != witnessFormatVersion || !canonicalID(w.VaultID) {
+	if !canonicalID(w.VaultID) {
+		return ErrWitness
+	}
+	switch w.Version {
+	case witnessFormatVersion:
+		if w.OrgID != "" {
+			return ErrWitness
+		}
+	case witnessFormatVersionOrg:
+		if !canonicalID(w.OrgID) {
+			return ErrWitness
+		}
+	default:
 		return ErrWitness
 	}
 	if w.Committed.Seq == 0 {
@@ -96,6 +111,7 @@ func (w witnessState) validate() error {
 func (w witnessState) status() WitnessStatus {
 	st := WitnessStatus{
 		VaultID:   w.VaultID,
+		OrgID:     w.OrgID,
 		AuditSeq:  w.Committed.Seq,
 		AuditHead: w.Committed.Hash,
 	}
@@ -383,6 +399,16 @@ func writeWitnessAtomic(absWitness string, st witnessState, phase string) error 
 	return nil
 }
 
+func witnessHeaderMatchesIdentity(w witnessState, header fileHeader) bool {
+	if header.ID != w.VaultID {
+		return false
+	}
+	if w.Version == witnessFormatVersionOrg {
+		return header.Version == formatVersionOrg && header.OrgID == w.OrgID
+	}
+	return header.Version == formatVersion && header.OrgID == "" && w.OrgID == ""
+}
+
 // reconcileWitnessLocked resolves an unambiguous in-flight witness state
 // against the vault's verified authenticated head and chain. The caller MUST
 // hold the exclusive witness lock. Any mismatch or fork fails closed without
@@ -392,6 +418,9 @@ func reconcileWitnessLocked(absWitness string, w witnessState, header fileHeader
 		return witnessState{}, ErrWitness
 	}
 	if w.Pending == nil {
+		if !witnessHeaderMatchesIdentity(w, header) {
+			return witnessState{}, ErrWitness
+		}
 		if header.AuditSeq != w.Committed.Seq || header.AuditHead != w.Committed.Hash {
 			return witnessState{}, ErrWitness
 		}
@@ -401,11 +430,12 @@ func reconcileWitnessLocked(absWitness string, w witnessState, header fileHeader
 		return w, nil
 	}
 	// Crash after SQLite commit and before witness finalize: vault must match
-	// Pending.Next and retain continuity from Pending.Prev.
-	if matchesPendingNext(w, header, events) {
+	// Pending.Next, identity/version, and retain continuity from Pending.Prev.
+	if witnessHeaderMatchesIdentity(w, header) && matchesPendingNext(w, header, events) {
 		next := witnessState{
-			Version:   witnessFormatVersion,
+			Version:   w.Version,
 			VaultID:   w.VaultID,
+			OrgID:     w.OrgID,
 			Committed: w.Pending.Next,
 		}
 		if err := writeWitnessAtomic(absWitness, next, "recover"); err != nil {
@@ -414,17 +444,32 @@ func reconcileWitnessLocked(absWitness string, w witnessState, header fileHeader
 		return next, nil
 	}
 	// Crash after witness prepare and before SQLite commit (or SQLite rolled
-	// back): vault must still sit at Committed (non-zero).
+	// back): vault must still sit at Committed (non-zero). During v1 -> v2 org
+	// migration, w.Version is 2 while the uncommitted vault is still v1.
 	if w.Committed.Seq > 0 && header.AuditSeq == w.Committed.Seq && header.AuditHead == w.Committed.Hash && containsEvent(events, w.Committed.Seq, w.Committed.Hash) {
-		next := witnessState{
-			Version:   witnessFormatVersion,
-			VaultID:   w.VaultID,
-			Committed: w.Committed,
+		if witnessHeaderMatchesIdentity(w, header) {
+			next := witnessState{
+				Version:   w.Version,
+				VaultID:   w.VaultID,
+				OrgID:     w.OrgID,
+				Committed: w.Committed,
+			}
+			if err := writeWitnessAtomic(absWitness, next, "recover"); err != nil {
+				return witnessState{}, ErrWitness
+			}
+			return next, nil
 		}
-		if err := writeWitnessAtomic(absWitness, next, "recover"); err != nil {
-			return witnessState{}, ErrWitness
+		if w.Version == witnessFormatVersionOrg && header.Version == formatVersion && header.OrgID == "" {
+			next := witnessState{
+				Version:   witnessFormatVersion,
+				VaultID:   w.VaultID,
+				Committed: w.Committed,
+			}
+			if err := writeWitnessAtomic(absWitness, next, "recover"); err != nil {
+				return witnessState{}, ErrWitness
+			}
+			return next, nil
 		}
-		return next, nil
 	}
 	return witnessState{}, ErrWitness
 }
@@ -440,6 +485,9 @@ func matchesPendingNext(w witnessState, header fileHeader, events []auditEvent) 
 		return false
 	}
 	if w.Pending.Prev.Seq == 0 {
+		if w.Version == witnessFormatVersionOrg {
+			return w.Pending.Next.Seq == 1 && len(events) == 1 && events[0].Action == actionOrgCreate && events[0].OrgID == w.OrgID && events[0].Result == resultAllowed
+		}
 		return w.Pending.Next.Seq == 1 && len(events) == 1 && events[0].Action == actionCreate && events[0].Result == resultAllowed
 	}
 	return containsEvent(events, w.Pending.Prev.Seq, w.Pending.Prev.Hash)
@@ -452,6 +500,9 @@ func witnessMatchesSnapshot(w witnessState, header fileHeader, events []auditEve
 		return ErrWitness
 	}
 	if w.Pending == nil {
+		if !witnessHeaderMatchesIdentity(w, header) {
+			return ErrWitness
+		}
 		if header.AuditSeq != w.Committed.Seq || header.AuditHead != w.Committed.Hash {
 			return ErrWitness
 		}
@@ -460,11 +511,13 @@ func witnessMatchesSnapshot(w witnessState, header fileHeader, events []auditEve
 		}
 		return nil
 	}
-	if matchesPendingNext(w, header, events) {
+	if witnessHeaderMatchesIdentity(w, header) && matchesPendingNext(w, header, events) {
 		return nil
 	}
 	if w.Committed.Seq > 0 && header.AuditSeq == w.Committed.Seq && header.AuditHead == w.Committed.Hash && containsEvent(events, w.Committed.Seq, w.Committed.Hash) {
-		return nil
+		if witnessHeaderMatchesIdentity(w, header) || (w.Version == witnessFormatVersionOrg && header.Version == formatVersion && header.OrgID == "") {
+			return nil
+		}
 	}
 	return ErrWitness
 }
@@ -615,7 +668,7 @@ func UnlockWithWitness(path, witnessPath string, passphrase []byte, logger *log.
 		}
 	}()
 	deny := func(cause error) error {
-		if aerr := appendDenial(db, header.ID); aerr != nil {
+		if aerr := appendDenialOrg(db, header.ID, header.OrgID); aerr != nil {
 			logLine(logger, "vault_unlock result=denied")
 			return ErrAudit
 		}
@@ -627,7 +680,7 @@ func UnlockWithWitness(path, witnessPath string, passphrase []byte, logger *log.
 	}
 	kek := deriveKEK(passphrase, header.KDF)
 	defer wipe(kek)
-	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAAD(header.ID))
+	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAADFor(header.Version, header.ID, header.OrgID))
 	if err != nil {
 		return nil, deny(ErrUnauthenticated)
 	}
@@ -700,6 +753,7 @@ func UnlockWithWitness(path, witnessPath string, passphrase []byte, logger *log.
 		db:              db,
 		hpolicy:         doc.HealthPolicy,
 		dekReloadPubKey: append([]byte(nil), doc.DEKReloadPubKey...),
+		org:             cloneOrgCustody(doc.OrgCustody),
 	}
 	if err := s.commitUnlockWithWitnessLocked(); err != nil {
 		s.Lock()
@@ -715,7 +769,18 @@ func UnlockWithWitness(path, witnessPath string, passphrase []byte, logger *log.
 // commitUnlockWithWitnessLocked runs the unlock commit while the caller
 // already holds the exclusive witness lock.
 func (s *Session) commitUnlockWithWitnessLocked() error {
-	ev, err := nextEvent(s.audit, actionUnlock, s.id, "", "", resultAllowed)
+	var ev auditEvent
+	var err error
+	if s.org != nil {
+		ev, err = nextAudit(s.audit, s.id, auditEvent{
+			Action:    actionUnlock,
+			OrgID:     s.org.OrgID,
+			ActorRole: actorRoleSystem,
+			Result:    resultAllowed,
+		})
+	} else {
+		ev, err = nextEvent(s.audit, actionUnlock, s.id, "", "", resultAllowed)
+	}
 	if err != nil {
 		return err
 	}
@@ -871,7 +936,7 @@ func ResetWitness(path, witnessPath string, passphrase []byte, confirmRollback b
 	}
 	defer db.Close()
 	deny := func(cause error) error {
-		if aerr := appendDenial(db, header.ID); aerr != nil {
+		if aerr := appendDenialOrg(db, header.ID, header.OrgID); aerr != nil {
 			logLine(logger, "vault_unlock result=denied")
 			return ErrAudit
 		}
@@ -880,7 +945,7 @@ func ResetWitness(path, witnessPath string, passphrase []byte, confirmRollback b
 	}
 	kek := deriveKEK(passphrase, header.KDF)
 	defer wipe(kek)
-	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAAD(header.ID))
+	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAADFor(header.Version, header.ID, header.OrgID))
 	if err != nil {
 		return WitnessStatus{}, deny(ErrUnauthenticated)
 	}
@@ -927,13 +992,24 @@ func ResetWitness(path, witnessPath string, passphrase []byte, confirmRollback b
 		db:              db,
 		hpolicy:         doc.HealthPolicy,
 		dekReloadPubKey: append([]byte(nil), doc.DEKReloadPubKey...),
+		org:             cloneOrgCustody(doc.OrgCustody),
 	}
 	defer func() {
 		wipe(s.dek)
 		s.dek = nil
 		s.db = nil
 	}()
-	ev, err := nextEvent(s.audit, actionWitnessReset, s.id, "", "", resultAllowed)
+	var ev auditEvent
+	if s.org != nil {
+		ev, err = nextAudit(s.audit, s.id, auditEvent{
+			Action:    actionWitnessReset,
+			OrgID:     s.org.OrgID,
+			ActorRole: RoleOwner,
+			Result:    resultAllowed,
+		})
+	} else {
+		ev, err = nextEvent(s.audit, actionWitnessReset, s.id, "", "", resultAllowed)
+	}
 	if err != nil {
 		return WitnessStatus{}, err
 	}
@@ -943,9 +1019,16 @@ func ResetWitness(path, witnessPath string, passphrase []byte, confirmRollback b
 	if err := s.commitBatchWrapNoWitness([]auditEvent{ev}, s.creds, s.agents, s.grants, false, nil, nil, nil, nil, nil); err != nil {
 		return WitnessStatus{}, err
 	}
+	wVer := witnessFormatVersion
+	wOrg := ""
+	if s.org != nil {
+		wVer = witnessFormatVersionOrg
+		wOrg = s.org.OrgID
+	}
 	next := witnessState{
-		Version:   witnessFormatVersion,
+		Version:   wVer,
 		VaultID:   s.id,
+		OrgID:     wOrg,
 		Committed: witnessHead{Seq: ev.Seq, Hash: ev.Hash},
 	}
 	phase := "reset"
@@ -1023,7 +1106,7 @@ func VerifyAuditWithWitness(vaultPath, witnessPath string, passphrase []byte, ar
 	if err != nil {
 		return "", AuditArchive{}, err
 	}
-	if header.ID != w.VaultID || header.AuditSeq != w.Committed.Seq || header.AuditHead != w.Committed.Hash || !containsEvent(events, w.Committed.Seq, w.Committed.Hash) {
+	if !witnessHeaderMatchesIdentity(w, header) || header.AuditSeq != w.Committed.Seq || header.AuditHead != w.Committed.Hash || !containsEvent(events, w.Committed.Seq, w.Committed.Hash) {
 		return "", AuditArchive{}, ErrWitness
 	}
 	if len(archives) == 0 {

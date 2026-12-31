@@ -364,7 +364,7 @@ func baseClass(ev auditEvent) Classification {
 		switch ev.Result {
 		case resultAllowed, resultCompleted, resultUpstreamError, resultLimitExceeded, resultTimeout:
 			return Classification{Class: ClassRoutine, Severity: SeverityInfo}
-		case resultDeniedRevoked:
+		case resultDeniedRevoked, resultDeniedAuthority:
 			return Classification{Class: ClassReplay, Severity: SeverityHigh}
 		case resultDeniedSSRF:
 			return Classification{Class: ClassSSRF, Severity: SeverityCritical}
@@ -395,7 +395,7 @@ func baseClass(ev auditEvent) Classification {
 		return Classification{Class: ClassRate, Severity: SeverityHigh}
 	case resultDeniedDestructive:
 		return Classification{Class: ClassDestructive, Severity: SeverityHigh}
-	case resultDeniedRevoked:
+	case resultDeniedRevoked, resultDeniedAuthority:
 		if ev.Action == actionBroker || ev.Action == actionAuthorize || ev.Action == actionLocalAttest || ev.Action == actionSSHUserAuth || ev.Action == actionTOTPGenerate {
 			return Classification{Class: ClassReplay, Severity: SeverityHigh}
 		}
@@ -412,7 +412,7 @@ func baseClass(ev auditEvent) Classification {
 		return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
 	case resultDenied, resultDeniedAgent, resultDeniedCredential, resultDeniedOperation,
 		resultDeniedScope, resultDeniedExpired, resultDeniedMissing, resultDeniedDestination,
-		resultDeniedMalformed:
+		resultDeniedMalformed, resultDeniedRole, resultDeniedDelegation, resultDeniedMember:
 		return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
 	default:
 		return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}
@@ -659,11 +659,16 @@ type AuditRecord struct {
 	Seq            uint64 `json:"seq"`
 	Time           string `json:"time"`
 	Action         string `json:"action"`
+	OrgID          string `json:"org_id,omitempty"`
+	ActorID        string `json:"actor_id,omitempty"`
+	ActorRole      string `json:"actor_role,omitempty"`
+	TargetID       string `json:"target_id,omitempty"`
 	CredentialID   string `json:"credential_id,omitempty"`
 	CredentialType string `json:"credential_type,omitempty"`
 	Result         string `json:"result"`
 	AgentID        string `json:"agent_id,omitempty"`
 	GrantID        string `json:"grant_id,omitempty"`
+	DelegationID   string `json:"delegation_id,omitempty"`
 	Operation      string `json:"operation,omitempty"`
 	Class          string `json:"class"`
 	Severity       string `json:"severity"`
@@ -678,6 +683,7 @@ type AuditRecord struct {
 // AfterSeq is exclusive. Limit defaults to 50 and caps at 100.
 // Since and Until bound the event timestamp, inclusive, when non-zero.
 type AuditFilter struct {
+	ActorID      string
 	CredentialID string
 	AgentID      string
 	Action       string
@@ -695,6 +701,13 @@ func (s *Session) AuditHistory(f AuditFilter) ([]AuditRecord, error) {
 		return nil, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return nil, ErrDenied
+	}
+	return s.auditHistoryLocked(f)
+}
+
+func (s *Session) auditHistoryLocked(f AuditFilter) ([]AuditRecord, error) {
 	if err := s.verified(); err != nil {
 		return nil, err
 	}
@@ -734,6 +747,9 @@ func (s *Session) AuditHistory(f AuditFilter) ([]AuditRecord, error) {
 }
 
 func auditFieldMatch(ev auditEvent, f AuditFilter) bool {
+	if f.ActorID != "" && ev.ActorID != f.ActorID {
+		return false
+	}
 	if f.CredentialID != "" && ev.CredID != f.CredentialID {
 		return false
 	}
@@ -795,6 +811,13 @@ func (s *Session) AuditBySeq(seq uint64, hash string) (AuditRecord, error) {
 		return AuditRecord{}, err
 	}
 	defer s.end()
+	if s.org != nil {
+		return AuditRecord{}, ErrDenied
+	}
+	return s.auditBySeqLocked(seq, hash)
+}
+
+func (s *Session) auditBySeqLocked(seq uint64, hash string) (AuditRecord, error) {
 	if err := s.live(); err != nil {
 		return AuditRecord{}, err
 	}
@@ -840,11 +863,16 @@ func auditRecordClass(ev auditEvent, class Classification) AuditRecord {
 		Seq:            ev.Seq,
 		Time:           ev.Time,
 		Action:         ev.Action,
+		OrgID:          ev.OrgID,
+		ActorID:        ev.ActorID,
+		ActorRole:      ev.ActorRole,
+		TargetID:       ev.TargetID,
 		CredentialID:   ev.CredID,
 		CredentialType: ev.CredType,
 		Result:         ev.Result,
 		AgentID:        ev.AgentID,
 		GrantID:        ev.GrantID,
+		DelegationID:   ev.DelegationID,
 		Operation:      ev.Operation,
 		Class:          class.Class,
 		Severity:       class.Severity,

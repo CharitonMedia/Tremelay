@@ -477,3 +477,37 @@ Remaining limits:
   revocation, or shutdown closes the connection, prevents new uses, and
   withholds unreleased results, but cannot undo server-side work already
   executed; ambiguous completion never retries automatically.
+
+## Multi-user organizational custody limits
+
+[ADR 0041](docs/adr/0041-multi-user-organizations.md) introduces opt-in,
+Linux-only organizational vaults (`format_version = 2`) served by one isolated
+broker process per organization (`isolated.json` version `2`) with independent
+vault keys (`dekAADv2`/`dataAADv2`), mandatory `version = 2` rollback
+witnesses, `tremelay-checkpoint-v2` backups, and version-7 audit attribution.
+Each human member and agent runs under a pairwise-distinct non-root Linux OS
+identity; human control-plane requests authenticate exclusively via per-human
+`2750` setgid Unix sockets, mutual kernel `SO_PEERCRED`, and encrypted vault
+`os_uid` bindings (`TREMELAY-HUMAN/1` rejects caller-supplied identity or
+tenant fields). Only active `owner` members unlock/lock the broker, manage
+members/roles/delegations/agents/tokens/backups, or invoke owner-only audited
+`credential get`; ordinary members (`credential_manager`, `grant_manager`,
+`auditor`) and agents never receive the passphrase, DEK, or direct file/memory
+access. Removing a member or revoking a role/delegation immediately refuses
+subsequent requests on already-open human sockets and invalidates all
+`grant_manager`-delegated agent grants (`denied_authority`) on already-open
+agent sessions without restarting the broker. Retired ADR 0015 (M9a) state and
+pre-ADR-0041 downgrades remain rejected, and Windows/macOS fail closed.
+
+Remaining limits:
+- **Compromised owner or host administrator (`root`):** An active `owner`
+  holds the vault passphrase and owner-only `credential get`, and host `root`
+  or kernel compromise can inspect broker memory, impersonate any UID, or roll
+  back both vault and local witness files together. Both are outside this
+  slice's secrecy guarantees; see
+  [docs/multi-user-organizations.md](docs/multi-user-organizations.md).
+- **Non-recallable prior actions and copied secrets:** Offboarding stops all
+  subsequent operations immediately, but cannot recall external API/SSH/DB/TOTP
+  actions already released or secrets copied by an owner prior to departure.
+  Departing-owner offboarding requires explicit `--owner-grants=revoke|retain`,
+  immediate passphrase/DEK rotation, and upstream rotation of exposed secrets.

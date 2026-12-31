@@ -1,8 +1,9 @@
-# ADR 0039: Multi-user organizations and local role-based custody
+# ADR 0041: Multi-user organizations and local role-based custody
 
-Status: Proposed (Phase A design and acceptance contract for Issue #55 — awaiting approval before Phase B implementation; provisional ADR number coordinated with concurrent Phase A PRs)
+Status: Accepted (Phase A approved by Patrick; Phase B implementation)
 
-Baseline `main` SHA verified for this design: `7f4078982302e7428553fba767b412289a67175f`
+Baseline `main` SHA verified for Phase A: `7f4078982302e7428553fba767b412289a67175f`
+Rebased `main` SHA for Phase B: `ddf98c3` (incorporating merged ADR 0038 `#57` `db_query` and ADR 0039 `#61` remote mTLS MCP)
 Issue: [#55](https://github.com/CharitonMedia/Tremelay/issues/55)
 
 ## 1. Context and problem
@@ -16,7 +17,7 @@ Tremelay v1 deliberately implements single-human custody ([V1.md](../../V1.md), 
 
 Teams operating Tremelay on a shared Linux host now need **multi-user organizational custody**: multiple real humans with distinct identities and least-privilege roles managing credentials, delegating and issuing agent grants, and auditing operations against an organization's vault, **without** distributing a shared passphrase, exposing the DEK, granting direct vault-file access to ordinary members, weakening single-user vaults, or introducing multi-tenant server complexity.
 
-### 1.1 Why ADR 0015 (M9a) was removed and how ADR 0039 avoids its defects (OR-D1)
+### 1.1 Why ADR 0015 (M9a) was removed and how ADR 0041 avoids its defects (OR-D1)
 
 Repository history ([ADR 0015](0015-local-shared-vault-authorization.md), removed in commit `daf059ecfbbd7b773c9b7ff91f98b495c92be0f8`, "Cut the shared vault (V1 item 2)") documents why the M9a local shared-vault reference was cut as an unsound authorization model:
 
@@ -26,16 +27,16 @@ Repository history ([ADR 0015](0015-local-shared-vault-authorization.md), remove
 4. **No operational control plane, enrollment, offboarding, or recovery model.** M9a had no CLI, no human transport, no OS identity binding, no migration path for vaults that already held grants, and no key-custody story when a member or owner departed.
 5. **Retired schema and post-cut audit version collision.** Commit `daf059e` removed `internal/vault/shared.go`, enforced strict JSON decoding (`unmarshalStrict` with `DisallowUnknownFields`, pinned by `TestRetiredSharedStateFailsClosed` in `internal/vault/attestenv_test.go`) to reject retired M9a document fields (`organization`, `memberships`, `requests`, and `grant.provenance`), and enforced `sharedColumnsClear` in `internal/vault/audit.go` to reject the five retired audit columns (`actor_id`, `org_id`, `target_id`, `request_id`, `decision`). Subsequently, **audit version 5** (`auditGrantDenialVersion = 5`, `eventHashV5` in `internal/vault/audit.go`) was assigned to `grant_create / denied` reason hashing.
 
-**How ADR 0039 avoids every ADR 0015 failure without reviving retired state:**
+**How ADR 0041 avoids every ADR 0015 failure without reviving retired state:**
 
 - **Real OS-level authentication and process isolation:** Every human and agent runs under a distinct non-administrator Linux OS identity (`UID > 0`, `GID > 0`) separated from the dedicated per-organization broker account (`broker_uid`). Identity is derived exclusively from kernel `SO_PEERCRED` + `2750` setgid socket custody + administrator-provisioned static peer config + encrypted vault membership (`os_uid`), never from request parameters.
 - **No shared passphrase or vault-file access for non-owners:** Only the broker holds the vault file (`0600`), rollback witness (`0600`), and in-memory DEK (`PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`). Only an enrolled `owner` unlocks the broker; ordinary members never receive the passphrase, DEK, or direct file access.
 - **Deny-by-default four-role RBAC with owner-bounded delegation:** Explicit `owner`, `credential_manager`, `grant_manager` (bounded by owner-issued delegations), and `auditor` roles cover the complete Tremelay command surface.
-- **Clean schema separation with zero M9a revival:** Organizational vaults use **`format_version = 2`**, new encrypted document fields (`org_custody`, `grant.authority`), **`witness` version 2**, **`tremelay-checkpoint-v2`**, and **audit version 6** (`auditOrgVersion = 6`). Audit versions 1–5 remain frozen with `sharedColumnsClear` enforced, `request_id` and `decision` stay permanently empty and rejected, and retired M9a `format_version = 1` documents (`organization`, `memberships`, `requests`, `provenance`) continue failing closed with `ErrCorrupt` (`TestRetiredSharedStateFailsClosed` stays intact and mandatory).
+- **Clean schema separation with zero M9a revival:** Organizational vaults use **`format_version = 2`**, new encrypted document fields (`org_custody`, `grant.authority`), **`witness` version 2**, **`tremelay-checkpoint-v2`**, and **audit version 7** (`auditOrgVersion = 7`; versions 1–6 remain frozen, with version 5 allocated to `auditGrantDenialVersion` and version 6 allocated to `auditDBQueryVersion` in merged ADR 0038). `sharedColumnsClear` remains strictly enforced on versions 1–6, `request_id` and `decision` stay permanently empty and rejected on all versions, and retired M9a `format_version = 1` documents (`organization`, `memberships`, `requests`, `provenance`) continue failing closed with `ErrCorrupt` (`TestRetiredSharedStateFailsClosed` stays intact and mandatory).
 
 ### 1.2 Explicit exclusions (out of scope for this slice)
 
-The following are explicitly excluded from ADR 0039 and Phase B implementation:
+The following are explicitly excluded from ADR 0041 and Phase B implementation:
 
 - Remote human login or network/TCP listeners (deferred to future ADRs, including Issue #61).
 - Distributing an organization-wide shared passphrase to staff.
@@ -53,7 +54,7 @@ The following are explicitly excluded from ADR 0039 and Phase B implementation:
 1. **One organization = one isolated Linux broker process = one `format_version = 2` encrypted vault = one independent `version = 2` rollback witness = one dedicated non-admin `broker_uid` OS account.** Two organizations on the same host run two completely separate broker processes under two distinct broker accounts, with distinct vault files, DEKs, witnesses, config files, and socket trees.
 2. **Authenticated local human control plane (Linux only):** Extends [ADR 0033](0033-isolated-broker-mode.md) (`isolated.json` version `2`) with per-human `2750` setgid Unix socket directories (`broker_uid:human_gid`) and kernel `SO_PEERCRED` verification in both directions. Clients (`tremelay org ...`) require explicit `--human-socket` / `TREMELAY_HUMAN_SOCKET` and `--broker-uid` / `TREMELAY_BROKER_UID` and fail closed on Windows, macOS, or same-UID/desktop fallback.
 3. **Owner-only unlock and key custody:** The owner unlocks the broker (either via interactive no-echo terminal / root-or-broker-owned `0600` pipe at startup, or via `tremelay org unlock` over an enrolled owner's peer-authenticated socket when launched with `--start-locked`, where the broker verifies active `owner` membership inside the decrypted vault before retaining the DEK). Ordinary members and agents never possess the passphrase, DEK, or vault/witness files.
-4. **Administrator raw credential retrieval (`credential get`):** Retained **solely for an authenticated active `owner`** as Tremelay's already-supported human custody/break-glass operation, durably audited at version 6 before returning secret bytes (Invariant 6A). It is **unconditionally denied** to `credential_manager`, `grant_manager`, `auditor`, removed members, and all agents, and cannot be delegated. No member secret-retrieval shortcut is added.
+4. **Administrator raw credential retrieval (`credential get`):** Retained **solely for an authenticated active `owner`** as Tremelay's already-supported human custody/break-glass operation, durably audited at version 7 before returning secret bytes (Invariant 6A). It is **unconditionally denied** to `credential_manager`, `grant_manager`, `auditor`, removed members, and all agents, and cannot be delegated. No member secret-retrieval shortcut is added.
 5. **Single-user preservation & explicit migration:** Existing `format_version = 1` single-user vaults, desktop mode, and ADR 0033 single-user isolated mode (`isolated.json` version `1`) remain completely unchanged. A single-user vault becomes organizational only via explicit, owner-authenticated `tremelay org migrate`.
 6. **Zero new Go dependencies:** Uses only Go standard library, `modernc.org/sqlite`, `golang.org/x/crypto`, `golang.org/x/sys/unix`, and `golang.org/x/term` already pinned in `go.mod`.
 
@@ -102,7 +103,7 @@ flowchart TD
             Engine["Session.mu -> witnessLock -> vaultWriteMu -> SQLite TX"]
         end
 
-        VaultA[("Org A Vault SQLite (0700/0600, UID 2001)\nformat_version=2, org_id=OrgA, AES-256-GCM + Audit v6")]
+        VaultA[("Org A Vault SQLite (0700/0600, UID 2001)\nformat_version=2, org_id=OrgA, AES-256-GCM + Audit v7")]
         WitnessA[("Org A Rollback Witness (0700/0600, separate dir, UID 2001)\nwitness v2: vault_id + org_id + committed/pending")]
     end
 
@@ -155,10 +156,10 @@ sequenceDiagram
     V-->>B: Verified live doc (org_custody, members, delegations, grants)
     B->>B: Lookup active member with member.os_uid == U and check role/delegation scope
     alt Denied (removed, demoted, wrong role, out-of-scope)
-        B->>V: Atomic commit v6 audit denial + witness Prepare/Commit/Finalize
+        B->>V: Atomic commit v7 audit denial + witness Prepare/Commit/Finalize
         B-->>H: Fixed denial error (no secrets, no internal paths)
     else Allowed
-        B->>V: Atomic commit state mutation + v6 audit row + witness Prepare/Commit/Finalize
+        B->>V: Atomic commit state mutation + v7 audit row + witness Prepare/Commit/Finalize
         B-->>H: Role-filtered response (buffers wiped if secret-bearing)
     end
 ```
@@ -181,7 +182,7 @@ sequenceDiagram
 ### 4.1 Role / action / resource matrix
 
 Legend:
-- **Allow** = Permitted for active principal; durably audited at audit v6.
+- **Allow** = Permitted for active principal; durably audited at audit v7.
 - **Scoped** = Permitted ONLY within an active, unexpired, unrevoked owner delegation held by the caller (see Section 4.2); otherwise denied and audited.
 - **Deny** = Unconditionally refused (`ErrDenied`) and durably audited (for authenticated/mapped humans) or refused at transport boundary (agents).
 - **Offline (Broker+Owner)** = Offline host-custody CLI operation executed as `broker_uid` with owner passphrase authentication; never exposed on agent or non-owner sockets.
@@ -267,7 +268,7 @@ A `grant_manager` has **zero grant authority** until an active `owner` creates a
 - **Role revocation & member removal:**
   - Any `member role set` that removes a role (including demoting `owner` or removing `grant_manager`) and any `member remove` increments `member.generation++` atomically with the audit commit.
   - Because every human connection re-evaluates live vault state under `Session.mu` on every request, open connections belonging to the revoked/removed member fail closed on the very next request without restarting the broker.
-  - Re-enrolling a previously removed OS UID creates a strictly higher `generation` (and new `human_id` or incremented `generation` on the existing record; ADR 0039 mandates **new `human_id` with `generation = 1` while retaining the removed record for historical audit attribution**, and enforcing at most one `active` member record per `os_uid`!). Retaining the removed record guarantees that historical `actor_id` and `issuer_id` references remain permanently unambiguous and previously invalidated delegations/grants can NEVER be revived by re-enrollment!
+  - Re-enrolling a previously removed OS UID creates a strictly higher `generation` (and new `human_id` or incremented `generation` on the existing record; ADR 0041 mandates **new `human_id` with `generation = 1` while retaining the removed record for historical audit attribution**, and enforcing at most one `active` member record per `os_uid`!). Retaining the removed record guarantees that historical `actor_id` and `issuer_id` references remain permanently unambiguous and previously invalidated delegations/grants can NEVER be revived by re-enrollment!
 
 ---
 
@@ -301,12 +302,12 @@ Binding `v2` + `vault_id` + `org_id` + `audit_head` + `audit_seq` into AEAD AAD 
     - `format_version == 1`: `org_id` MUST be `""`, and decrypted `doc.OrgCustody` MUST be `nil`.
     - `format_version == 2`: `org_id` MUST be canonical 32-hex, MUST equal `doc.OrgCustody.OrgID`, `doc.OrgCustody.VaultID` MUST equal `vault.id`, and `doc.WitnessRequired` MUST be `true`.
     - Any other `format_version` fails closed (`ErrCorrupt`).
-  - Read-only `verify` and `backup` on pre-ADR-0039 `vault` tables project `org_id = ''` without mutating the file (matching ADR 0003 read-only correction and `TestPre3eVaultUnlocksAndBacksUp`).
+  - Read-only `verify` and `backup` on pre-ADR-0041 `vault` tables project `org_id = ''` without mutating the file (matching ADR 0003 read-only correction and `TestPre3eVaultUnlocksAndBacksUp`).
 - `audit` table adds two columns (while preserving existing columns):
   - `actor_role TEXT NOT NULL DEFAULT ''`
   - `delegation_id TEXT NOT NULL DEFAULT ''`
-  - Existing columns `actor_id`, `org_id`, `target_id` are used ONLY by **audit version 6** (`v == 6`) and remain strictly empty and rejected (`sharedColumnsClear`) on all `v <= 5` rows.
-  - Retired M9a columns `request_id` and `decision` remain **permanently empty and rejected on ALL versions (`v == 1..6`)** so retired M9a approval rows can never validate.
+  - Existing columns `actor_id`, `org_id`, `target_id` are used ONLY by **audit version 7** (`v == 7`) and remain strictly empty and rejected (`sharedColumnsClear`) on all `v <= 6` rows.
+  - Retired M9a columns `request_id` and `decision` remain **permanently empty and rejected on ALL versions (`v == 1..7`)** so retired M9a approval rows can never validate.
 
 **Encrypted document additions (strict `unmarshalStrict` / `DisallowUnknownFields`):**
 
@@ -373,15 +374,15 @@ type grantAuthority struct {
   - Every `grant.authority` references an existing `issuer_id` in `members`; if `issuer_role == "grant_manager"`, `delegation_id` MUST exist and belong to `issuer_id`; if `issuer_role == "owner"`, `delegation_id` MUST be empty and `delegation_gen == 0`.
   - Malformed, partial, or ambiguous membership/delegation/authority records fail closed (`ErrCorrupt`) — never downgraded or guessed (OR-09).
 
-### 5.3 Audit version 6 (`auditOrgVersion = 6`) and transactional event attribution (OR-06)
+### 5.3 Audit version 7 (`auditOrgVersion = 7`) and transactional event attribution (OR-06)
 
-Audit versions 1–5 are completely unchanged for `format_version = 1` vaults and for pre-migration rows (`seq < migrated_from_seq`). Every row appended to a `format_version = 2` vault (starting at row 1 for `org create`, or at `migrated_from_seq` for `org migrate`) uses **audit version 6**:
+Audit versions 1–6 are completely unchanged for `format_version = 1` vaults and for pre-migration rows (`seq < migrated_from_seq`). Every row appended to a `format_version = 2` vault (starting at row 1 for `org create`, or at `migrated_from_seq` for `org migrate`) uses **audit version 7**:
 
 ```
-H_n(v=6) = SHA-256(
+H_n(v=7) = SHA-256(
   H_{n-1} ||
   uint64be(seq) ||
-  uint32be(6) ||
+  uint32be(7) ||
   lp(time) ||
   lp(action) ||
   lp(vault_id) ||
@@ -399,7 +400,8 @@ H_n(v=6) = SHA-256(
   lp(class) ||
   uint64be(ref_seq) ||
   lp(reasons) ||
-  uint64be(cred_gen)
+  uint64be(cred_gen) ||
+  lp(statement_id)
 )
 ```
 
@@ -412,12 +414,12 @@ Where `lp(s)` is `uint32be(len(s)) || []byte(s)`.
   - Agent capability action (`daemon_auth`, `capability_list`, `capability_authorize`, `broker_http`, `oauth_refresh`, `local_attest`, `ssh_userauth`, `totp_generate`, `agent_capability`): `actor_id = ""` (or grant `issuer_id` only via `grant_id` + `delegation_id` lookup, keeping `actor_id` strictly for human actors so human vs. agent attribution is never conflated!), `actor_role = "agent"`, `agent_id = <32-hex>`, `grant_id = <32-hex>`, `delegation_id = grant.authority.delegation_id` (when delegated; empty when owner-issued).
   - Unattributed locked-state unlock denial (without DEK): `action = "vault_unlock"`, `result = "denied"`, `org_id = header.OrgID`, `actor_id = ""`, `actor_role = ""`, all optional fields empty/zero, chronological UTC RFC3339Nano timestamp — preserving ADR 0003's tamper-proof suffix rule.
   - Notice/detection rows (`notify`, `contain`, `respond`) in org vaults: `v = 6`, `org_id = header.OrgID`, `actor_role = "system"`, `class`, `ref_seq` validated against existing rules.
-- **Actions carried at v6:**
-  - All existing Tremelay actions (`vault_unlock`, `vault_passphrase_change`, `credential_put`, `credential_get`, `credential_list`, `credential_replace`, `credential_rotate`, `credential_lifecycle`, `health_*`, `agent_create`, `agent_token_*`, `daemon_auth`, `grant_create`, `grant_revoke`, `capability_*`, `broker_http`, `oauth_refresh`, `local_attest`, `ssh_userauth`, `totp_generate`, `agent_capability`, `audit_archive`, `witness_reset`, `notify`, `contain`, `respond`) retain their canonical action names and execute at `v = 6` with `org_id` and principal attribution inside `format_version = 2` vaults.
-  - New fixed organizational actions (v6 only): `org_create`, `org_migrate`, `org_unlock`, `org_lock`, `org_status`, `org_member_enroll`, `org_member_list`, `org_member_role_set`, `org_member_remove`, `org_delegation_create`, `org_delegation_list`, `org_delegation_revoke`, `org_grant_list`, `org_agent_list`, `org_audit_list`, `org_audit_get`, `org_audit_verify`, `org_backup`. Authorized read-only audit queries (`org_audit_list`, `org_audit_get`, `org_audit_verify`, `org_status`) do not append rows (preventing audit-read amplification, matching `AuditHistory`/`AuditBySeq` and ADR 0003); every denied attempt on those actions IS durably appended.
+- **Actions carried at v7:**
+  - All existing Tremelay actions (`vault_unlock`, `vault_passphrase_change`, `credential_put`, `credential_get`, `credential_list`, `credential_replace`, `credential_rotate`, `credential_lifecycle`, `health_*`, `agent_create`, `agent_token_*`, `daemon_auth`, `remote_auth`, `grant_create`, `grant_revoke`, `capability_*`, `broker_http`, `oauth_refresh`, `local_attest`, `ssh_userauth`, `totp_generate`, `db_query`, `agent_capability`, `audit_archive`, `witness_reset`, `notify`, `contain`, `respond`) retain their canonical action names and execute at `v = 7` with `org_id` and principal attribution inside `format_version = 2` vaults.
+  - New fixed organizational actions (v7 only): `org_create`, `org_migrate`, `org_unlock`, `org_lock`, `org_status`, `org_member_enroll`, `org_member_list`, `org_member_role_set`, `org_member_remove`, `org_delegation_create`, `org_delegation_list`, `org_delegation_revoke`, `org_grant_list`, `org_agent_list`, `org_audit_list`, `org_audit_get`, `org_audit_verify`, `org_backup`. Authorized read-only audit queries (`org_audit_list`, `org_audit_get`, `org_audit_verify`, `org_status`) do not append rows (preventing audit-read amplification, matching `AuditHistory`/`AuditBySeq` and ADR 0003); every denied attempt on those actions IS durably appended.
 - **New fixed denial result codes:** `denied_role` (authenticated member lacks required role), `denied_delegation` (request exceeds or lacks active delegation), `denied_authority` (agent grant's issuing `grant_manager` or backing delegation is revoked/expired/superseded), `denied_member` (member removed or unenrolled).
 - **Zero secrets in audit:** Org names, member labels, agent labels, credential labels, resource strings, passphrases, tokens, token digests, secrets, HTTP headers/bodies, and caller error text NEVER enter audit rows, logs, errors, or notifications (Invariant 5 & 5A).
-- **Atomicity (Invariant 6A):** Every state mutation and its v6 audit row(s) commit inside one SQLite `BEGIN IMMEDIATE` transaction synchronized with the rollback witness Prepare/Commit/Finalize protocol. An injected fault leaves neither the mutation nor an allowed audit row durable.
+- **Atomicity (Invariant 6A):** Every state mutation and its v7 audit row(s) commit inside one SQLite `BEGIN IMMEDIATE` transaction synchronized with the rollback witness Prepare/Commit/Finalize protocol. An injected fault leaves neither the mutation nor an allowed audit row durable.
 
 ### 5.4 Grant provenance and member/role removal semantics (OR-05)
 
@@ -428,7 +430,7 @@ On **every** agent capability check (`list`, `describe`, `authorize`, `http_requ
    - **If `grant.authority.issuer_role == "grant_manager"` (delegated grant):**
      - Issuing member MUST exist, have `state == "active"`, `generation == authority.issuer_gen`, AND still hold role `grant_manager`.
      - Backing delegation `authority.delegation_id` MUST exist on that member, be unrevoked (`revoked_at == nil`), have `generation == authority.delegation_gen`, `member_gen == authority.issuer_gen`, AND `now < delegation.expires_at`.
-     - If ANY check fails, the grant is **immediately refused** with `ErrDeniedAuthority` (`result = "denied_authority"` in audit v6 with `agent_id`, `grant_id`, `delegation_id`, `org_id`) and releases nothing!
+     - If ANY check fails, the grant is **immediately refused** with `ErrDeniedAuthority` (`result = "denied_authority"` in audit v7 with `agent_id`, `grant_id`, `delegation_id`, `org_id`) and releases nothing!
    - **If `grant.authority.issuer_role == "owner"` (owner-issued grant):**
      - Active if unrevoked and unexpired AND either:
        - Issuing member is still an active `owner` at `generation == authority.issuer_gen`, OR
@@ -488,14 +490,14 @@ On **every** agent capability check (`list`, `describe`, `authorize`, `http_requ
   2. If the vault contains existing active grants and `--existing-grants` is omitted, fail closed (`ErrInvalid`). Otherwise either stamp `authority = {issuer_id: ownerID, issuer_gen: 1, issuer_role: "owner"}` (`attribute-owner`) or revoke them (`revoke`). Existing agents and agent tokens are preserved without rebuilding agents ([V1.md](../../V1.md) item 3c).
   3. Generate random 32-hex `org_id` and fresh 32-byte DEK; wrap new DEK under `dekAADv2(vault_id, org_id)`.
   4. Construct `org_custody` with initial active `owner` member (`os_uid`, `os_gid`, `generation = 1`) and `migrated_from_seq = nextSeq`; set `witness_required = true`; append version-6 `org_migrate / allowed` chaining onto the last v1–v5 audit row; reseal document under new DEK + `dataAADv2`.
-  5. Prepare witness v2 (`pending: prev(C) -> next(N)`), commit SQLite transaction (`format_version = 2`, `vault.org_id = org_id`, new wrap, new document, v6 audit row), and Finalize witness v2 (`committed: N`).
+  5. Prepare witness v2 (`pending: prev(C) -> next(N)`), commit SQLite transaction (`format_version = 2`, `vault.org_id = org_id`, new wrap, new document, v7 audit row), and Finalize witness v2 (`committed: N`).
 - **Interruption / crash recovery:**
   - Fault before SQLite commit: vault remains an intact `format_version = 1` vault (and prior witness v1, if any, is restored to `committed: C`).
   - Fault after SQLite commit and before witness Finalize: witness v2 retains `pending: C -> N` and unambiguously reconciles to `N` on the next `UnlockWithWitness`.
 - **Downgrade refusal (three independent layers):**
-  1. Pre-ADR-0039 binaries reject `format_version = 2` in `validateHeader`, `v = 6` in `knownAuditVersion`, and `org_custody` in `unmarshalStrict`.
-  2. Current binaries refuse `format_version = 1` if `vault.org_id != ""` or `doc.OrgCustody != nil` or any `v = 6` row exists.
-  3. Retired M9a vaults (`format_version = 1` with `organization`/`memberships`/`requests`/`provenance` or non-empty M9a audit columns on `v <= 5`) remain unconditionally rejected (`ErrCorrupt` / `ErrAudit`).
+  1. Pre-ADR-0041 binaries reject `format_version = 2` in `validateHeader`, `v = 7` in `knownAuditVersion`, and `org_custody` in `unmarshalStrict`.
+  2. Current binaries refuse `format_version = 1` if `vault.org_id != ""` or `doc.OrgCustody != nil` or any `v = 7` row exists.
+  3. Retired M9a vaults (`format_version = 1` with `organization`/`memberships`/`requests`/`provenance` or non-empty M9a audit columns on `v <= 6`) remain unconditionally rejected (`ErrCorrupt` / `ErrAudit`).
 
 ### 5.7 Concurrency, locking, and session semantics
 
@@ -589,7 +591,7 @@ Strict validation rules (all fail closed before reading any passphrase):
 
 ## 7. Threat analysis and security implications
 
-| Threat | Attack vector | Mitigation in ADR 0039 | Residual / out-of-scope ceiling |
+| Threat | Attack vector | Mitigation in ADR 0041 | Residual / out-of-scope ceiling |
 | --- | --- | --- | --- |
 | **Caller identity / tenant spoofing** | Supplying forged `human_id`, `uid`, `role`, or `org_id` in CLI flags, env vars, or wire JSON. | Wire protocol rejects unknown identity fields; principal and org are derived solely from per-org broker + `2750` socket + kernel `SO_PEERCRED` + encrypted `member.os_uid`. | Host `root` or kernel compromise can forge any UID. |
 | **Non-owner secret extraction** | `credential_manager`, `grant_manager`, `auditor`, or agent calling `credential get`, reading vault/witness files, or reading `/proc/PID/mem` / ptrace / core dumps. | Role matrix denies `credential get` to all non-owners and agents; vault/witness are `0700`/`0600 broker_uid`; broker enforces `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, `umask(0077)`, rejects `TREMELAY_PASSPHRASE`. | Compromised `owner` (who legitimately holds passphrase & `credential get`) or host `root` can extract secrets; previously copied secrets must be rotated at upstream providers. |
@@ -605,16 +607,16 @@ Strict validation rules (all fail closed before reading any passphrase):
 
 ## 8. Dependencies, coordination with #61 and other roadmap work (OR-D5)
 
-- **Unmerged PR dependencies:** None. This branch is rooted strictly on merged `main` (`7f4078982302e7428553fba767b412289a67175f`) and builds exclusively on merged ADRs (0002, 0003, 0004, 0016, 0019, 0024, 0029, 0033, 0034, 0035, 0036, 0037).
-- **ADR numbering coordination:** At PR creation time, concurrent Wave-2 Phase A draft PRs are open against `main` using provisional `ADR 0038`: PR #177 (`#57`, database session brokering) and PR #178 (`#61`, remote MCP transport over mTLS). This PR uses provisional `ADR 0039` to avoid colliding with PR #177 while neither reserving nor renumbering any other worker's ADR; final numbering follows merge order.
+- **Unmerged PR dependencies:** None. This branch is rebased strictly onto merged `main` (`ddf98c3`) and builds exclusively on merged ADRs (0002, 0003, 0004, 0016, 0019, 0024, 0029, 0033, 0034, 0035, 0036, 0037, 0038, 0039).
+- **ADR numbering coordination:** ADR 0038 (`#57`, PR #177) and ADR 0039 (`#61`, PR #178) merged into `main`, and open PR #179 (`#58`) uses `ADR 0040`. This PR uses `ADR 0041` without reserving or renumbering any other worker's ADR.
 - **Third-party Go dependencies:** Zero new dependencies added.
 - **Coordination with Issue #61 (Remote and network MCP transport):**
-  - ADR 0039 is strictly local same-host Linux (`AF_UNIX` + `SO_PEERCRED`) and opens **no** TCP/network listener.
-  - To prevent architectural conflict with #61, all organizational authorization, role/delegation evaluation, grant provenance, and v6 audit attribution live inside `internal/vault` behind a transport-agnostic `HumanPrincipal` / `OrgSession` boundary bound from verified transport credentials—never coupled to Linux `SO_PEERCRED` inside `internal/vault`. A future #61 ADR can bind remote authenticated principals (e.g., mTLS) into the same `internal/vault` enforcement engine without changing vault format, role matrix, or audit v6.
-- **Coordination with Issues #57 (Database session brokering) and #58 (Browser form credential submission):**
-  - Both add new operations to `vault.GrantOperations()`. Because ADR 0039 validates delegation operation allowlists dynamically against `vault.GrantOperations()`, future grant operations integrate cleanly with zero schema changes.
-- **Implementation details flagged for Patrick's contract review before Phase B lock:**
-  1. **Audit version 6 (not 5):** Version 5 is already allocated to `auditGrantDenialVersion` (`eventHashV5`) on `main`; ADR 0039 assigns **version 6** for organizational audit attribution.
+  - ADR 0041 is strictly local same-host Linux (`AF_UNIX` + `SO_PEERCRED`) and opens **no** TCP/network listener.
+  - To prevent architectural conflict with #61 (ADR 0039), all organizational authorization, role/delegation evaluation, grant provenance, and v7 audit attribution live inside `internal/vault` behind a transport-agnostic `HumanPrincipal` / `OrgSession` boundary bound from verified transport credentials—never coupled to Linux `SO_PEERCRED` inside `internal/vault`.
+- **Coordination with Issues #57 (merged ADR 0038) and #58 (Browser form credential submission):**
+  - Both add new operations to `vault.GrantOperations()`. Because ADR 0041 validates delegation operation allowlists dynamically against `vault.GrantOperations()`, `db_query` and future grant operations integrate cleanly with zero schema changes.
+- **Implementation details locked for Phase B:**
+  1. **Audit version 7 (not 5 or 6):** Version 5 is allocated to `auditGrantDenialVersion` (`eventHashV5`) and version 6 is allocated to `auditDBQueryVersion` (`eventHashV6`, ADR 0038) on `main`; ADR 0041 assigns **version 7** (`auditOrgVersion = 7`) for organizational audit attribution.
   2. **Vault `format_version = 2`, `witness v2`, and `tremelay-checkpoint-v2`:** Cleanly isolates org vaults from single-user v1 vaults and guarantees old-reader refusal and cross-org restore refusal.
   3. **Mandatory rollback witness on org vaults:** All `format_version = 2` org vaults seal `witness_required: true`.
   4. **Owner-only `credential get`:** Explicitly retained for active `owner` (audited before release), unconditionally denied to all non-owners and agents.
@@ -633,7 +635,7 @@ All tests below use **runtime-generated synthetic credentials and keys only** (n
 | **OR-03** | Org A cannot enumerate, reference, administer, decrypt, invoke grants, restore backups, or read audit of Org B; forged IDs, token substitution, socket/file access, and cross-vault ciphertext/witness swaps all fail closed. | `TestOrgTwoVaultIsolationRealOS` (`cmd/tremelay/org_linux_test.go`), `TestOrgCrossVaultCiphertextAndWitnessMismatch` (`internal/vault/org_isolation_test.go`), `TestOrgCrossVaultBackupRestoreRefused` (`internal/vault/org_backup_test.go`) | Two independent live org brokers (`OrgA`, `OrgB`) on the same Linux host under distinct broker/human/agent UIDs + unit ciphertext/witness/checkpoint swap tests. |
 | **OR-04** | Independent root/DEK and protected files/witness per vault; non-admin members and agents cannot read/write vault/witness/config/broker files or inspect broker memory (`/proc/PID/mem`, `ptrace`); no member receives passphrase or DEK; host/admin compromise limits documented. | `TestOrgRealOSCustodyAndMemoryIsolation` (`cmd/tremelay/org_linux_test.go`), `TestOrgNoPassphraseOrDEKDisclosure` (`internal/vault/org_test.go`) | Real multi-UID Linux fixture attempting file read/write, `/proc/PID/mem`, `ptrace`, symlink swap, and sentinel-secret scanning across wire, audit, logs, errors, and non-owner dirs. |
 | **OR-05** | Removing a member or revoking a role refuses the next privileged request including on previously open sessions; delegated grants fail closed immediately; concurrent grant/revocation races, stale state, agent token gen, and owner-grant `--owner-grants=revoke|retain` verified. | `TestOrgOffboardingStaleSessionAndProvenance` (`internal/vault/org_offboard_test.go`), `TestOrgConcurrentGrantAndRevocationRace` (`internal/vault/org_offboard_test.go`, under `-race`), `TestOrgRealOSStaleHumanAndAgentSessions` (`cmd/tremelay/org_linux_test.go`) | Persistent open human socket + persistent open MCP/SSH agent session across member removal, role revocation, delegation revocation, and agent token rotation/revocation; `-race` concurrency stress. |
-| **OR-06** | Distinct human/agent principals, org/vault ID, and grant provenance attributable in allowed and denied v6 audit rows; no secret/payload leakage; atomic state+audit commit under fault injection; witness and chain verification pass. | `TestOrgAuditV6AttributionAndRedaction` (`internal/vault/org_audit_test.go`), `TestOrgCommitFaultInjectionAtomicity` (`internal/vault/org_audit_test.go`), `TestOrgAuditVerifyAndArchive` (`internal/vault/org_audit_test.go`) | High-entropy sentinel secrets + `commitFault` / `witnessFault` / `postCommitFault` injection at every write boundary + full `VerifyAuditWithWitness` and `VerifyAuditArchive`. |
+| **OR-06** | Distinct human/agent principals, org/vault ID, and grant provenance attributable in allowed and denied v7 audit rows; no secret/payload leakage; atomic state+audit commit under fault injection; witness and chain verification pass. | `TestOrgAuditV7AttributionAndRedaction` (`internal/vault/org_audit_test.go`), `TestOrgCommitFaultInjectionAtomicity` (`internal/vault/org_audit_test.go`), `TestOrgAuditVerifyAndArchive` (`internal/vault/org_audit_test.go`) | High-entropy sentinel secrets + `commitFault` / `witnessFault` / `postCommitFault` injection at every write boundary + full `VerifyAuditWithWitness` and `VerifyAuditArchive`. |
 | **OR-07** | Membership change, concurrent human/agent ops, backup, restore, rollback, restart, and emergency recovery preserve authority or fail closed; stale snapshot + valid historical `checkpoint v2` refused by witness v2. | `TestOrgWitnessRollbackBlocksRevivedMemberAndAgent` (`internal/vault/org_backup_test.go`), `TestOrgRealOSBackupRestoreRestartRecovery` (`cmd/tremelay/org_linux_test.go`) | Stale snapshot taken before member/role/delegation/token revocation paired with valid historical `checkpoint v2` tested against fresh unlock, daemon restart, and `RestoreWithWitness`; explicit emergency reset tested. |
 | **OR-08** | Single-user v1 vaults/interfaces unchanged; explicit `org migrate` is authenticated, atomic/recoverable under injected crash at every step; old-reader checks refuse `format_version=2`; retired M9a state remains rejected. | `TestOrgMigrationAtomicAndCrashRecovery` (`internal/vault/org_migrate_test.go`), `TestOrgDowngradeAndOldReaderRefusal` (`internal/vault/org_migrate_test.go`), `TestRetiredSharedStateFailsClosed` (existing regression in `internal/vault/attestenv_test.go`) | Pre-migration v1 vaults with existing agents/grants + fault injection before SQLite commit and between SQLite commit & witness finalize + retired M9a fixtures. |
 | **OR-09** | Operational guide documents role/custody boundaries, enrollment, multi-owner recovery, offboarding, grant review, backup/restore, and risks from compromised owners, OS admins, or copied secrets; malformed/ambiguous org membership fails closed. | `TestOrgMalformedAndAmbiguousMembershipFailsClosed` (`internal/vault/org_test.go`) + new operational guide `docs/multi-user-organizations.md` + `ARCHITECTURE.md` & `THREAT_MODEL.md` updates in Phase B | Corrupt/ambiguous document fixtures (zero owners, duplicate active `os_uid`, human/agent UID collision, missing/orphaned authority, mixed `owner`+delegation) + doc review. |
@@ -645,7 +647,7 @@ All tests below use **runtime-generated synthetic credentials and keys only** (n
 
 - **Multi-tenant single broker serving multiple organizations in one process:** Rejected for v1. Sharing one process address space and DEK cache across organizations dramatically enlarges the blast radius of any memory, routing, or policy bug. One broker process per organization achieves OS-enforced process, memory, key, file, and witness isolation with minimal code.
 - **Shared group (`tremelay-humans`) for all human members on one socket:** Rejected. Per-human `2750` setgid directories (matching ADR 0033's per-agent pattern) eliminate shared groups between humans and provide kernel VFS isolation on top of `SO_PEERCRED` and vault `os_uid` verification.
-- **Reusing audit version 5 or ADR 0015 JSON field names:** Rejected. Audit version 5 is already assigned to `auditGrantDenialVersion` (`eventHashV5`), and ADR 0015's field names (`organization`, `memberships`, `requests`, `provenance`) are explicitly pinned to fail closed by `TestRetiredSharedStateFailsClosed`. Fresh version 6 audit + `format_version = 2` + `org_custody` / `authority` prevents any accidental M9a revival or downgrade.
+- **Reusing audit versions 5/6 or ADR 0015 JSON field names:** Rejected. Audit version 5 is assigned to `auditGrantDenialVersion` (`eventHashV5`), audit version 6 is assigned to `auditDBQueryVersion` (`eventHashV6`, ADR 0038), and ADR 0015's field names (`organization`, `memberships`, `requests`, `provenance`) are explicitly pinned to fail closed by `TestRetiredSharedStateFailsClosed`. Fresh version 7 audit + `format_version = 2` + `org_custody` / `authority` prevents any accidental M9a revival or downgrade.
 - **Per-member KEK wrapping (distributing DEK wraps to every member):** Rejected for this slice. Distributing wrapped DEKs to non-owner members would give them direct ciphertext access and make offboarding impossible without rotating the DEK and assuming they never copied the DEK while active. Holding the DEK strictly in the isolated broker keeps non-owner offboarding instant and secret-free.
 - **Allowing `credential_manager` to call `credential get`:** Rejected. Separating write/rotate custody from raw secret disclosure prevents a compromised `credential_manager` from exfiltrating existing secrets across the organization.
 
@@ -654,4 +656,4 @@ All tests below use **runtime-generated synthetic credentials and keys only** (n
 ## 11. Consequences
 
 - **Phase A (this PR):** Design and acceptance contract only. No Go implementation code is modified; Issue #55 remains open until Phase B implementation is explicitly approved, implemented, verified in CI, and independently accepted against OR-01 through OR-10.
-- **Phase B (upon Patrick's explicit approval):** Rebase onto `main`, implement the locked `format_version = 2` schema, `audit v6`, `witness v2`, `checkpoint v2`, `isolated.json` v2, `TREMELAY-HUMAN/1` broker & CLI, operational guide `docs/multi-user-organizations.md`, `ARCHITECTURE.md` and `THREAT_MODEL.md` updates, and every test in Section 9.
+- **Phase B (approved):** Implemented on rebased `main` (`ddf98c3`): `format_version = 2` schema, `audit v7`, `witness v2`, `checkpoint v2`, `isolated.json` v2, `TREMELAY-HUMAN/1` broker & CLI, operational guide `docs/multi-user-organizations.md`, `ARCHITECTURE.md` and `THREAT_MODEL.md` updates, and every test in Section 9.

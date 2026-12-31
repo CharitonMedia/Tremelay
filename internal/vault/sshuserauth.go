@@ -516,6 +516,10 @@ func (s *Session) sshJudgeUnlocked(agentID string, bound agentCapGrant) (auditEv
 		ev.Result = resultDeniedExpired
 		return ev, nil, ErrDeniedExpired
 	}
+	if s.org != nil && !grantAuthorityActive(s.org, g, now) {
+		ev.Result = resultDeniedAuthority
+		return ev, nil, ErrDeniedAuthority
+	}
 	c, ok := s.credByID(bound.credID)
 	if !ok || c.Type != CredTypeEd25519 || c.Lifecycle.State != StateActive {
 		ev.Result = resultFailed

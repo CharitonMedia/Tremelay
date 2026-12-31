@@ -15,6 +15,7 @@ const (
 	auditHealthVersion      = 4
 	auditGrantDenialVersion = 5
 	auditDBQueryVersion     = 6
+	auditOrgVersion         = 7
 
 	actionCreate      = "vault_create"
 	actionUnlock      = "vault_unlock"
@@ -64,6 +65,25 @@ const (
 	// version-1 rows carrying no filesystem paths or secrets. See ADR 0034.
 	actionWitnessInit  = "witness_init"
 	actionWitnessReset = "witness_reset"
+	// Organizational custody actions (audit version 7 only, ADR 0041).
+	actionOrgCreate           = "org_create"
+	actionOrgMigrate          = "org_migrate"
+	actionOrgUnlock           = "org_unlock"
+	actionOrgLock             = "org_lock"
+	actionOrgStatus           = "org_status"
+	actionOrgMemberEnroll     = "org_member_enroll"
+	actionOrgMemberList       = "org_member_list"
+	actionOrgMemberRoleSet    = "org_member_role_set"
+	actionOrgMemberRemove     = "org_member_remove"
+	actionOrgDelegationCreate = "org_delegation_create"
+	actionOrgDelegationList   = "org_delegation_list"
+	actionOrgDelegationRevoke = "org_delegation_revoke"
+	actionOrgGrantList        = "org_grant_list"
+	actionOrgAgentList        = "org_agent_list"
+	actionOrgAuditList        = "org_audit_list"
+	actionOrgAuditGet         = "org_audit_get"
+	actionOrgAuditVerify      = "org_audit_verify"
+	actionOrgBackup           = "org_backup"
 
 	resultAllowed           = "allowed"
 	resultDenied            = "denied"
@@ -74,6 +94,10 @@ const (
 	resultDeniedExpired     = "denied_expired"
 	resultDeniedRevoked     = "denied_revoked"
 	resultDeniedMissing     = "denied_missing"
+	resultDeniedRole        = "denied_role"
+	resultDeniedDelegation  = "denied_delegation"
+	resultDeniedAuthority   = "denied_authority"
+	resultDeniedMember      = "denied_member"
 	resultDeniedDestination = "denied_destination"
 	resultDeniedOrigin      = "denied_origin"
 	resultDeniedSSRF        = "denied_ssrf"
@@ -126,14 +150,17 @@ type auditEvent struct {
 	Reasons     string `json:"reasons,omitempty"`
 	CredGen     uint64 `json:"cred_gen,omitempty"`
 	StatementID string `json:"statement_id,omitempty"`
-	// ActorID, OrgID, TargetID, RequestID, and Decision are columns of the
-	// removed shared-vault authorization. No audit version authenticates
-	// them, so any row that carries one is rejected. See ADR 0015.
-	ActorID   string `json:"actor_id,omitempty"`
-	OrgID     string `json:"org_id,omitempty"`
-	TargetID  string `json:"target_id,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-	Decision  string `json:"decision,omitempty"`
+	// ActorID, OrgID, TargetID, ActorRole, and DelegationID are authenticated
+	// solely by audit version 7 (ADR 0041). Older versions (1..6) must leave
+	// them empty. RequestID and Decision are retired ADR 0015 columns and must
+	// remain empty on ALL audit versions (1..7).
+	ActorID      string `json:"actor_id,omitempty"`
+	OrgID        string `json:"org_id,omitempty"`
+	TargetID     string `json:"target_id,omitempty"`
+	RequestID    string `json:"request_id,omitempty"`
+	Decision     string `json:"decision,omitempty"`
+	ActorRole    string `json:"actor_role,omitempty"`
+	DelegationID string `json:"delegation_id,omitempty"`
 	Prev      string `json:"prev"`
 	Hash      string `json:"hash"`
 }
@@ -197,7 +224,7 @@ func verifyAuditFull(vaultPath string, passphrase []byte) (string, fileHeader, [
 	}
 	kek := deriveKEK(passphrase, header.KDF)
 	defer wipe(kek)
-	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAAD(header.ID))
+	dek, err := openAEAD(kek, header.WrapNonce, header.WrappedDEK, dekAADFor(header.Version, header.ID, header.OrgID))
 	if err != nil {
 		return "", fileHeader{}, nil, nil, ErrUnauthenticated
 	}
@@ -249,6 +276,52 @@ func eventHashV5(prev []byte, seq uint64, timeStr, action, vaultID, credID, cred
 // statement identifier for db_query audit rows (ADR 0038).
 func eventHashV6(prev []byte, seq uint64, timeStr, action, vaultID, credID, credType, result, agentID, grantID, operation, statementID string) []byte {
 	return hashParts(prev, seq, timeStr, action, vaultID, credID, credType, result, agentID, grantID, operation, statementID)
+}
+
+// eventHashV7 authenticates organizational audit attribution (ADR 0041) with
+// an explicit version-7 domain tag and all organizational attribution columns.
+// Retired M9a columns (request_id, decision) are never part of the preimage
+// and must remain empty on every row.
+func eventHashV7(prev []byte, ev auditEvent) []byte {
+	h := sha256.New()
+	h.Write(prev)
+	var seqb [8]byte
+	binary.BigEndian.PutUint64(seqb[:], ev.Seq)
+	h.Write(seqb[:])
+	var vb [4]byte
+	binary.BigEndian.PutUint32(vb[:], uint32(auditOrgVersion))
+	h.Write(vb[:])
+	writeLP := func(s string) {
+		b := []byte(s)
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(b)))
+		h.Write(n[:])
+		h.Write(b)
+	}
+	writeLP(ev.Time)
+	writeLP(ev.Action)
+	writeLP(ev.VaultID)
+	writeLP(ev.OrgID)
+	writeLP(ev.ActorID)
+	writeLP(ev.ActorRole)
+	writeLP(ev.TargetID)
+	writeLP(ev.CredID)
+	writeLP(ev.CredType)
+	writeLP(ev.AgentID)
+	writeLP(ev.GrantID)
+	writeLP(ev.DelegationID)
+	writeLP(ev.Operation)
+	writeLP(ev.Result)
+	writeLP(ev.Class)
+	var refb [8]byte
+	binary.BigEndian.PutUint64(refb[:], ev.RefSeq)
+	h.Write(refb[:])
+	writeLP(ev.Reasons)
+	var genb [8]byte
+	binary.BigEndian.PutUint64(genb[:], ev.CredGen)
+	h.Write(genb[:])
+	writeLP(ev.StatementID)
+	return h.Sum(nil)
 }
 
 func hashParts(prev []byte, seq uint64, parts ...string) []byte {
@@ -330,6 +403,11 @@ func nextAudit(chain []auditEvent, vaultID string, partial auditEvent) (auditEve
 			return auditEvent{}, ErrAudit
 		}
 		sum = eventHashV6(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.StatementID)
+	case auditOrgVersion:
+		if err := validOrgAuditShape(ev); err != nil {
+			return auditEvent{}, ErrAudit
+		}
+		sum = eventHashV7(prev, ev)
 	default:
 		if ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
 			return auditEvent{}, ErrAudit
@@ -341,6 +419,9 @@ func nextAudit(chain []auditEvent, vaultID string, partial auditEvent) (auditEve
 }
 
 func auditVersionForEvent(ev auditEvent) int {
+	if ev.OrgID != "" || orgOnlyAction(ev.Action) {
+		return auditOrgVersion
+	}
 	if ev.Action == actionGrantCreate && ev.Reasons != "" {
 		return auditGrantDenialVersion
 	}
@@ -349,6 +430,8 @@ func auditVersionForEvent(ev auditEvent) int {
 
 func auditVersionFor(action string) int {
 	switch {
+	case orgOnlyAction(action):
+		return auditOrgVersion
 	case action == actionDBQuery:
 		return auditDBQueryVersion
 	case healthAction(action) || action == actionRotate:
@@ -363,11 +446,28 @@ func auditVersionFor(action string) int {
 }
 
 func knownAuditVersion(v int) bool {
-	return v == auditVersion || v == auditCapabilityVersion || v == auditNoticeVersion || v == auditHealthVersion || v == auditGrantDenialVersion || v == auditDBQueryVersion
+	return v == auditVersion || v == auditCapabilityVersion || v == auditNoticeVersion || v == auditHealthVersion || v == auditGrantDenialVersion || v == auditDBQueryVersion || v == auditOrgVersion
 }
 
 func sharedColumnsClear(ev auditEvent) bool {
-	return ev.ActorID == "" && ev.OrgID == "" && ev.TargetID == "" && ev.RequestID == "" && ev.Decision == ""
+	return ev.ActorID == "" && ev.OrgID == "" && ev.TargetID == "" && ev.RequestID == "" && ev.Decision == "" && ev.ActorRole == "" && ev.DelegationID == ""
+}
+
+func retiredM9aColumnsClear(ev auditEvent) bool {
+	return ev.RequestID == "" && ev.Decision == ""
+}
+
+func orgOnlyAction(action string) bool {
+	switch action {
+	case actionOrgCreate, actionOrgMigrate, actionOrgUnlock, actionOrgLock, actionOrgStatus,
+		actionOrgMemberEnroll, actionOrgMemberList, actionOrgMemberRoleSet, actionOrgMemberRemove,
+		actionOrgDelegationCreate, actionOrgDelegationList, actionOrgDelegationRevoke,
+		actionOrgGrantList, actionOrgAgentList, actionOrgAuditList, actionOrgAuditGet, actionOrgAuditVerify,
+		actionOrgBackup:
+		return true
+	default:
+		return false
+	}
 }
 
 func healthAction(action string) bool {
@@ -391,6 +491,8 @@ func hashEvent(prev []byte, ev auditEvent) []byte {
 		return eventHashV5(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.Reasons)
 	case auditDBQueryVersion:
 		return eventHashV6(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result, ev.AgentID, ev.GrantID, ev.Operation, ev.StatementID)
+	case auditOrgVersion:
+		return eventHashV7(prev, ev)
 	default:
 		return eventHash(prev, ev.Seq, ev.Time, ev.Action, ev.VaultID, ev.CredID, ev.CredType, ev.Result)
 	}
@@ -408,8 +510,12 @@ func verifyChain(events []auditEvent) error {
 	if err := verifyLinked(events); err != nil {
 		return err
 	}
-	if events[0].Seq == 1 && (events[0].Action != actionCreate || events[0].Result != resultAllowed) {
-		return ErrAudit
+	if events[0].Seq == 1 {
+		startOK := (events[0].Action == actionCreate && events[0].V == auditVersion) ||
+			(events[0].Action == actionOrgCreate && events[0].V == auditOrgVersion)
+		if !startOK || events[0].Result != resultAllowed {
+			return ErrAudit
+		}
 	}
 	return nil
 }
@@ -455,12 +561,33 @@ func verifyLinked(events []auditEvent) error {
 	if first.Seq == 1 && !bytes.Equal(prev, make([]byte, 32)) {
 		return ErrAudit
 	}
+	seenOrg := ""
 	for i, ev := range events {
 		if !knownAuditVersion(ev.V) {
 			return ErrAudit
 		}
 		if ev.V != auditVersionForEvent(ev) || ev.Seq != first.Seq+uint64(i) {
 			return ErrAudit
+		}
+		if seenOrg != "" {
+			if ev.V != auditOrgVersion || ev.OrgID != seenOrg {
+				return ErrAudit
+			}
+			if ev.Action == actionOrgCreate || ev.Action == actionOrgMigrate {
+				return ErrAudit
+			}
+		} else if ev.V == auditOrgVersion {
+			if !canonicalID(ev.OrgID) {
+				return ErrAudit
+			}
+			// A chain starting at seq 1 in org mode begins with org_create.
+			// A single-user chain transitioning to org mode must transition
+			// explicitly via org_migrate/allowed. Archived chains starting
+			// after migration may start on any valid v7 row.
+			if i > 0 && (ev.Action != actionOrgMigrate || ev.Result != resultAllowed) {
+				return ErrAudit
+			}
+			seenOrg = ev.OrgID
 		}
 		// events[:i] are already contiguous from first.Seq, so the referenced
 		// row exists exactly when RefSeq falls in that prefix.
@@ -487,6 +614,9 @@ func verifyLinked(events []auditEvent) error {
 }
 
 func knownAction(action string) bool {
+	if orgOnlyAction(action) {
+		return true
+	}
 	switch action {
 	case actionCreate, actionUnlock, actionPassphrase, actionPut, actionGet, actionList,
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
@@ -515,6 +645,12 @@ func capabilityAction(action string) bool {
 }
 
 func validAuditShape(ev auditEvent) error {
+	if !retiredM9aColumnsClear(ev) {
+		return ErrAudit
+	}
+	if ev.V == auditOrgVersion {
+		return validOrgAuditShape(ev)
+	}
 	if ev.Action == actionDBQuery {
 		return validDBQueryAudit(ev)
 	}
@@ -1041,8 +1177,17 @@ func suffixAllows(events []auditEvent, header fileHeader) error {
 		// time.Now().UTC().Format(time.RFC3339Nano). Any other metadata, a
 		// noncanonical timestamp, or a time outside [previous, now] is a
 		// forged suffix and must not be incorporated.
-		if ev.Action != actionUnlock || ev.Result != resultDenied || ev.VaultID != header.ID || ev.CredID != "" || ev.CredType != "" || ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !sharedColumnsClear(ev) {
+		if ev.Action != actionUnlock || ev.Result != resultDenied || ev.VaultID != header.ID || ev.CredID != "" || ev.CredType != "" || ev.AgentID != "" || ev.GrantID != "" || ev.Operation != "" || ev.Class != "" || ev.RefSeq != 0 || ev.Reasons != "" || ev.CredGen != 0 || ev.StatementID != "" || !retiredM9aColumnsClear(ev) {
 			return ErrAudit
+		}
+		if header.Version == formatVersionOrg {
+			if ev.V != auditOrgVersion || ev.OrgID != header.OrgID || ev.ActorID != "" || ev.ActorRole != "" || ev.TargetID != "" || ev.DelegationID != "" {
+				return ErrAudit
+			}
+		} else {
+			if ev.V != auditVersion || !sharedColumnsClear(ev) {
+				return ErrAudit
+			}
 		}
 		ts, ok := canonicalAuditTime(ev.Time)
 		if !ok || ts.Before(prevTime) || ts.After(now) {

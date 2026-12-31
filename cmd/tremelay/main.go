@@ -51,6 +51,8 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 		return cmdAudit(args[1:], getenv, stdin, stdout, stderr)
 	case "witness":
 		return cmdWitness(args[1:], getenv, stdin, stdout, stderr)
+	case "org":
+		return cmdOrg(args[1:], getenv, stdin, stdout, stderr)
 	case "mcp":
 		return cmdMCP(args[1:], getenv, stdin, stdout, stderr)
 	case "remote-mcp":
@@ -96,7 +98,8 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay grant revoke --path PATH --id ID
   tremelay capability list --path PATH --agent ID
   tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE
-  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]
+  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--start-locked]
+  tremelay org <create|migrate|unlock|lock|status|member|delegation|credential|agent|grant|audit|backup> ...
   tremelay remote-mcp serve --vault PATH --remote-config /absolute/path [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]
   tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]
   tremelay ssh-agent --token-file PATH [--socket /absolute/path] [--daemon-socket /absolute/path] [--broker-uid UID]

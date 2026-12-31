@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--start-locked]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -117,6 +117,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	alert := fs.String("alert-command", "", "executable run with high-risk alerts on stdin")
 	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
 	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
+	startLocked := fs.Bool("start-locked", false, "start organizational isolated broker locked until an enrolled owner unlocks it")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
 		*idle < minIdleTimeout || *idle > maxIdleTimeout || *lifetime < minIdleTimeout || *lifetime > defaultUnlockLifetime {
 		fmt.Fprintln(stderr, daemonUsage)
@@ -124,7 +125,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	}
 	switch *mode {
 	case daemonModeDesktop:
-		if *isolatedCfg != "" {
+		if *isolatedCfg != "" || *startLocked {
 			fmt.Fprintln(stderr, daemonUsage)
 			return 2
 		}
@@ -149,7 +150,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stop()
 	witnessPath := resolveWitness(*witness, getenv)
 	if *mode == daemonModeIsolated {
-		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, getenv, stdin, stdout, stderr)
+		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, *startLocked, getenv, stdin, stdout, stderr)
 	}
 	return serveDaemonWithOptions(ctx, *path, witnessPath, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }

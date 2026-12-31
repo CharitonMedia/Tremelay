@@ -1,0 +1,145 @@
+package vault
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestOrgAuditV7AttributionAndRedaction(t *testing.T) {
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+	cmRec, err := owner.EnrollMember(OrgMemberSpec{Label: "bob-cm", OSUID: 3002, OSGID: 3002, Roles: []string{RoleCredentialManager}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gmRec, err := owner.EnrollMember(OrgMemberSpec{Label: "carol-gm", OSUID: 3003, OSGID: 3003, Roles: []string{RoleGrantManager}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := owner.CreateAgent("ag-1", 2002, 2002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Wipe(ag.Token)
+	cred, err := env.human(cmRec.OSUID).PutCredential("api", "api_key", []byte("audit-sentinel-secret-999"), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleg, err := owner.CreateDelegation(OrgDelegationSpec{
+		MemberID: gmRec.HumanID, CredentialIDs: []string{cred.ID}, Operations: []string{OpHTTPRequest},
+		AgentIDs: []string{ag.ID}, MaxGrantTTL: time.Hour, ExpiresAt: time.Now().UTC().Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := env.human(gmRec.OSUID).IssueGrant(GrantSpec{
+		AgentID: ag.ID, CredentialID: cred.ID, Operations: []string{OpHTTPRequest},
+		Resource: "https://api.example.com/v1/items", ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
+	}, deleg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger a role denial by cm trying credential_get.
+	_, _ = env.human(cmRec.OSUID).GetCredential(cred.ID)
+	// Trigger an agent authorize carrying org_id + grant_id + delegation_id!
+	ap, err := env.s.AuthenticateBoundAgentToken(context.Background(), ag.ID, ag.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ap.Authorize(cred.ID, OpHTTPRequest, "https://api.example.com/v1/items"); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := owner.AuditHistory(AuditFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawCMPut, sawCMGetDenied, sawGMGrant, sawAgentAuth bool
+	for _, r := range rows {
+		if r.OrgID != env.orgID {
+			t.Fatalf("row seq=%d missing org_id: %+v", r.Seq, r)
+		}
+		if r.Action == actionPut && r.ActorID == cmRec.HumanID && r.ActorRole == RoleCredentialManager && r.Result == resultAllowed {
+			sawCMPut = true
+		}
+		if r.Action == actionGet && r.ActorID == cmRec.HumanID && r.Result == resultDeniedRole {
+			sawCMGetDenied = true
+		}
+		if r.Action == actionGrantCreate && r.ActorID == gmRec.HumanID && r.DelegationID == deleg.ID && r.GrantID == grant.ID && r.Result == resultAllowed {
+			sawGMGrant = true
+		}
+		if r.Action == actionAuthorize && r.ActorRole == actorRoleAgent && r.AgentID == ag.ID && r.GrantID == grant.ID && r.DelegationID == deleg.ID && r.Result == resultAllowed {
+			sawAgentAuth = true
+		}
+	}
+	if !sawCMPut || !sawCMGetDenied || !sawGMGrant || !sawAgentAuth {
+		t.Fatalf("missing expected attribution rows: cmPut=%v cmGetDenied=%v gmGrant=%v agentAuth=%v", sawCMPut, sawCMGetDenied, sawGMGrant, sawAgentAuth)
+	}
+	// Filtering by ActorID works.
+	cmRows, err := owner.AuditHistory(AuditFilter{ActorID: cmRec.HumanID, Limit: 50})
+	if err != nil || len(cmRows) < 2 {
+		t.Fatalf("ActorID filter failed: len=%d err=%v", len(cmRows), err)
+	}
+
+	// Retired M9a columns (request_id, decision) are still rejected on v7 rows.
+	if err := validOrgAuditShape(auditEvent{
+		V: auditOrgVersion, Action: actionOrgStatus, OrgID: env.orgID, Result: resultAllowed, RequestID: "ab",
+	}); !errors.Is(err, ErrAudit) {
+		t.Fatalf("expected ErrAudit for non-empty RequestID on v7, got %v", err)
+	}
+	if err := validOrgAuditShape(auditEvent{
+		V: auditOrgVersion, Action: actionOrgStatus, OrgID: env.orgID, Result: resultAllowed, Decision: "approved",
+	}); !errors.Is(err, ErrAudit) {
+		t.Fatalf("expected ErrAudit for non-empty Decision on v7, got %v", err)
+	}
+}
+
+func TestOrgCommitFaultInjectionAtomicity(t *testing.T) {
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+	beforeSeq := env.s.header.AuditSeq
+
+	// Inject SQLite commit fault during EnrollMember -> neither member nor audit persists!
+	env.s.commitFault = func() error { return errors.New("injected-sqlite-fault") }
+	if _, err := owner.EnrollMember(OrgMemberSpec{Label: "phantom", OSUID: 3090, OSGID: 3090, Roles: []string{RoleOwner}}); err == nil {
+		t.Fatal("expected error under commitFault")
+	}
+	env.s.commitFault = nil
+	if env.s.header.AuditSeq != beforeSeq {
+		t.Fatalf("audit seq moved on failed commit: %d -> %d", beforeSeq, env.s.header.AuditSeq)
+	}
+	members, err := owner.ListMembers()
+	if err != nil || len(members) != 1 {
+		t.Fatalf("phantom member leaked after failed commit: len=%d err=%v", len(members), err)
+	}
+	// Witness and audit chain still verify cleanly.
+	env.s.Lock()
+	if _, _, err := VerifyAuditWithWitness(env.vaultPath, env.witnessPath, env.pass); err != nil {
+		t.Fatalf("VerifyAuditWithWitness after rollback: %v", err)
+	}
+}
+
+func TestOrgAuditVerifyAndArchive(t *testing.T) {
+	env := newOrgTestEnv(t)
+	owner := env.human(env.ownerUID)
+	for i := 0; i < 4; i++ {
+		if _, err := owner.PutCredential("k-"+randHex(t, 4), "api_key", []byte("arch-secret-"+randHex(t, 8)), PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archPath := filepath.Join(env.dir, "org.audit.jsonl")
+	info, err := owner.ArchiveAudit(archPath, 2)
+	if err != nil {
+		t.Fatalf("ArchiveAudit: %v", err)
+	}
+	if info.FirstSeq != 1 || info.Rows == 0 {
+		t.Fatalf("unexpected archive info: %+v", info)
+	}
+	env.s.Lock()
+	if _, _, err := VerifyAuditWithWitness(env.vaultPath, env.witnessPath, env.pass, archPath); err != nil {
+		t.Fatalf("VerifyAuditWithWitness with archive: %v", err)
+	}
+}
