@@ -399,7 +399,14 @@ func (s *Session) rotateCredentialLocked(ctx context.Context, credID string, pro
 		// session, witness error, or IO failure) means minted will never be
 		// recorded; attempt best-effort revocation using the retained auth copy
 		// so we do not leave an untracked active token at the provider.
-		if mintErr == nil && validProviderRef(minted.ProviderRef) && minted.ProviderRef != targetRef && minted.ProviderRef != minted.PredecessorRef {
+		if errors.Is(err, ErrDeniedMember) || errors.Is(err, ErrDeniedRole) || errors.Is(err, ErrDeniedAuthority) {
+			// The only permitted post-denial provider call is system compensation
+			// of a valid, distinct candidate just minted by this call, as in ADR
+			// 0037 step 2. Never validate/promote it or revoke the predecessor.
+			if mintErr == nil && validateMinted(minted, currentSecret, targetRef) == nil {
+				s.compensateDeniedRotationMint(ctx, c, provider, authSecret, minted.ProviderRef)
+			}
+		} else if mintErr == nil && validProviderRef(minted.ProviderRef) && minted.ProviderRef != targetRef && minted.ProviderRef != minted.PredecessorRef {
 			s.bestEffortRevoke(ctx, provider, authSecret, minted.ProviderRef)
 		}
 		if errors.Is(err, ErrConflict) {
@@ -946,6 +953,9 @@ func (s *Session) recheckAfterRotationCallback(credID, authCredID string, expect
 	if s.defunct {
 		return ErrStale
 	}
+	if err := s.recheckRotationHumanAuthorityLocked(credID); err != nil {
+		return err
+	}
 	idx := credIndex(s.creds, credID)
 	if idx < 0 {
 		return ErrConflict
@@ -980,6 +990,42 @@ func (s *Session) recheckAfterRotationCallback(credID, authCredID string, expect
 		}
 	}
 	return nil
+}
+
+// compensateDeniedRotationMint is not a resumed human operation. It is the
+// broker's narrowly bounded orphan cleanup, with system attribution. It only
+// runs before staging, for the candidate the interrupted Mint just returned.
+func (s *Session) compensateDeniedRotationMint(ctx context.Context, c credential, provider RotationProvider, authSecret []byte, ref string) {
+	// Do not revoke any reference currently tracked by the vault, including
+	// a concurrent rotation's active or pending credential.
+	for _, other := range s.creds {
+		r := other.Rotation
+		if r == nil || r.Provider != provider.Name() {
+			continue
+		}
+		if r.ProviderRef == ref || (r.Pending != nil && (r.Pending.CandidateRef == ref || r.Pending.PredecessorRef == ref)) {
+			return
+		}
+	}
+	event := auditEvent{
+		Action: actionRotate, OrgID: s.org.OrgID, ActorRole: actorRoleSystem,
+		CredID: c.ID, CredType: c.Type, CredGen: c.Gen, Result: resultAllowed,
+	}
+	if err := s.commitRotateEvent(s.creds, event); err != nil {
+		return
+	}
+	var revokeErr error
+	s.duringCallback(func() { revokeErr = provider.Revoke(ctx, authSecret, ref) })
+	// No post-I/O human action or credential state change. Only record the
+	// compensation outcome if the verified session is still available.
+	if s.live() != nil || s.adoptLocked() != nil || s.defunct {
+		return
+	}
+	event.Result = resultAborted
+	if revokeErr != nil {
+		event.Result = resultFailed
+	}
+	_ = s.commitRotateEvent(s.creds, event)
 }
 
 func (s *Session) bestEffortRevoke(ctx context.Context, provider RotationProvider, authSecret []byte, ref string) {

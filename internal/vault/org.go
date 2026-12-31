@@ -283,6 +283,7 @@ type OrgAuditVerification struct {
 
 type activeHumanActor struct {
 	humanID      string
+	generation   uint64
 	role         string
 	targetID     string
 	delegationID string
@@ -2217,12 +2218,43 @@ func (s *Session) withActor(actor orgMemberRecord, role, targetID, delegationID 
 	prev := s.currentActor
 	s.currentActor = &activeHumanActor{
 		humanID:      actor.HumanID,
+		generation:   actor.Generation,
 		role:         role,
 		targetID:     targetID,
 		delegationID: delegationID,
 	}
 	defer func() { s.currentActor = prev }()
 	return fn()
+}
+
+// recheckRotationHumanAuthorityLocked verifies the exact actor snapshot after
+// provider I/O releases Session.mu. Do not rebind a removed/re-enrolled UID
+// or inherit a newly assigned role; the caller must start a fresh operation.
+func (s *Session) recheckRotationHumanAuthorityLocked(credID string) error {
+	if s.org == nil {
+		return nil
+	}
+	a := s.currentActor
+	if a == nil {
+		return ErrDenied
+	}
+	member, idx := s.org.memberByID(a.humanID)
+	var cause error
+	var result, role string
+	switch {
+	case idx < 0 || member.State != MemberStateActive:
+		cause, result, role = ErrDeniedMember, resultDeniedMember, actorRoleNone
+	case !memberHasRole(member, a.role):
+		cause, result, role = ErrDeniedRole, resultDeniedRole, memberAuditRole(member)
+	case member.Generation != a.generation:
+		cause, result, role = ErrDeniedAuthority, resultDeniedAuthority, memberAuditRole(member)
+	default:
+		return nil
+	}
+	if err := s.commitOrgDenialLocked(actionRotate, a.humanID, role, "", safeID(credID), "", result); err != nil {
+		return err
+	}
+	return cause
 }
 
 // --- Credential operations on HumanPrincipal ---
