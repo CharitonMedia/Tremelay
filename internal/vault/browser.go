@@ -581,7 +581,7 @@ func browserLoginResult(result string) bool {
 func browserTemplateAction(action string) bool {
 	return action == actionBrowserTemplateCreate ||
 		action == actionBrowserTemplateUpdate ||
-		action == actionBrowserTemplateDelete
+		action == actionBrowserTemplateDelete || action == actionBrowserWorkflowCreate || action == actionBrowserWorkflowUpdate || action == actionBrowserWorkflowDelete
 }
 
 func validBrowserOutcome(outcome string) bool {

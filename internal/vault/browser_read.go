@@ -117,9 +117,9 @@ func (s *Session) SaveBrowserWorkflow(id string, w BrowserWorkflow) (BrowserWork
 		return BrowserWorkflow{}, err
 	}
 	defer s.end()
-	action := actionBrowserTemplateCreate
+	action := actionBrowserWorkflowCreate
 	if id != "" {
-		action = actionBrowserTemplateUpdate
+		action = actionBrowserWorkflowUpdate
 	}
 	deny := func(e error) (BrowserWorkflow, error) { return BrowserWorkflow{}, s.denyAction(action, e) }
 	if s.org != nil || s.witness == "" {
@@ -152,6 +152,10 @@ func (s *Session) SaveBrowserWorkflow(id string, w BrowserWorkflow) (BrowserWork
 		w.Revision = current.Revision + 1
 	}
 	if validateWorkflow(w) != nil {
+		return deny(ErrInvalid)
+	}
+	raw, e := json.Marshal(w)
+	if e != nil || s.redactor.Redact(string(raw)) != string(raw) {
 		return deny(ErrInvalid)
 	}
 	w = cloneWorkflow(w)
@@ -194,14 +198,14 @@ func (s *Session) DeleteBrowserWorkflow(id string) error {
 	}
 	defer s.end()
 	if s.org != nil || s.witness == "" {
-		return s.denyAction(actionBrowserTemplateDelete, ErrBrowserUnsupported)
+		return s.denyAction(actionBrowserWorkflowDelete, ErrBrowserUnsupported)
 	}
 	next := slices.Clone(s.browserWorkflows)
 	next = slices.DeleteFunc(next, func(w BrowserWorkflow) bool { return w.ID == id })
 	if len(next) == len(s.browserWorkflows) {
-		return s.denyAction(actionBrowserTemplateDelete, ErrInvalid)
+		return s.denyAction(actionBrowserWorkflowDelete, ErrInvalid)
 	}
-	ev, err := nextEvent(s.audit, actionBrowserTemplateDelete, s.id, "", "", resultAllowed)
+	ev, err := nextEvent(s.audit, actionBrowserWorkflowDelete, s.id, "", "", resultAllowed)
 	if err != nil {
 		return err
 	}
@@ -331,4 +335,21 @@ func ParseBrowserWorkflowDefinition(raw []byte) (BrowserWorkflow, error) {
 		return BrowserWorkflow{}, ErrInvalid
 	}
 	return w, nil
+}
+
+func (s *Session) RejectBrowserWorkflowChange(op string) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+	switch op {
+	case "create":
+		return s.denyAction(actionBrowserWorkflowCreate, ErrInvalid)
+	case "update":
+		return s.denyAction(actionBrowserWorkflowUpdate, ErrInvalid)
+	case "delete":
+		return s.denyAction(actionBrowserWorkflowDelete, ErrInvalid)
+	default:
+		return ErrInvalid
+	}
 }

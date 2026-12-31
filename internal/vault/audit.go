@@ -48,6 +48,9 @@ const (
 	actionBrowserTemplateCreate = "browser_template_create"
 	actionBrowserTemplateUpdate = "browser_template_update"
 	actionBrowserTemplateDelete = "browser_template_delete"
+	actionBrowserWorkflowCreate = "browser_workflow_create"
+	actionBrowserWorkflowUpdate = "browser_workflow_update"
+	actionBrowserWorkflowDelete = "browser_workflow_delete"
 	actionAgentCap              = "agent_capability"
 	actionNotify                = "notify"
 	actionContain               = "contain"
@@ -626,7 +629,7 @@ func knownAction(action string) bool {
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionRemoteAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
 		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionDBQuery, actionBrowserLogin,
-		actionBrowserTemplateCreate, actionBrowserTemplateUpdate, actionBrowserTemplateDelete, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBrowserTemplateCreate, actionBrowserTemplateUpdate, actionBrowserTemplateDelete, actionBrowserWorkflowCreate, actionBrowserWorkflowUpdate, actionBrowserWorkflowDelete, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true

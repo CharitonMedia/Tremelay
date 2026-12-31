@@ -198,7 +198,7 @@ func cmdBrowserWorkflow(args []string, getenv func(string) string, stdin io.Read
 		switch op {
 		case "list":
 			if *id != "" || *definition != "" {
-				return vault.ErrInvalid
+				return s.RejectBrowserWorkflowChange(op)
 			}
 			v, e := s.ListBrowserWorkflows()
 			if e != nil {
@@ -207,16 +207,16 @@ func cmdBrowserWorkflow(args []string, getenv func(string) string, stdin io.Read
 			return json.NewEncoder(stdout).Encode(v)
 		case "delete":
 			if *id == "" || *definition != "" {
-				return vault.ErrInvalid
+				return s.RejectBrowserWorkflowChange(op)
 			}
 			return s.DeleteBrowserWorkflow(*id)
 		default:
 			if (op == "create") != (*id == "") || len(*definition) > 16384 {
-				return vault.ErrInvalid
+				return s.RejectBrowserWorkflowChange(op)
 			}
 			w, e := vault.ParseBrowserWorkflowDefinition([]byte(*definition))
 			if e != nil {
-				return e
+				return s.RejectBrowserWorkflowChange(op)
 			}
 			v, e := s.SaveBrowserWorkflow(*id, w)
 			if e != nil {
