@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -157,23 +158,37 @@ func bindMCPEndpoint(cap *AgentCapability, stdio, remote bool) (*MCPEndpoint, er
 		SupportedProtocolVersions: versions,
 		Logger:                    slog.New(logs),
 	})
+	entrySchema, listSchema, invokeSchema := mcpEntrySchema, mcpListOutSchema, mcpInvokeOutSchema
+	readDescription := ""
+	if b, ok := cap.broker.(agentBinder); ok && !remote && b.releaseCheck == nil && b.gen != 0 {
+		b.s.mu.Lock()
+		readEnabled := b.s.browserReadAvailable()
+		b.s.mu.Unlock()
+		if readEnabled {
+			entrySchema = strings.ReplaceAll(mcpEntrySchema, `"db_query","browser_form_login"]`, `"db_query","browser_form_login","browser_read"]`)
+			entrySchema = strings.ReplaceAll(entrySchema, `"http_request","ssh_userauth","totp_generate"]`, `"http_request","ssh_userauth","totp_generate","browser_read"]`)
+			listSchema = strings.Replace(mcpListOutSchema, mcpEntrySchema, entrySchema, 1)
+			invokeSchema = strings.TrimSuffix(mcpInvokeOutSchema, `]}`) + "," + mcpBrowserReadOutSchema + `]}`
+			readDescription = " browser_read accepts only the handle and returns the enrolled boolean/enum projection."
+		}
+	}
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolList,
 		Description:  "List this endpoint's exact credential-use capabilities.",
 		InputSchema:  json.RawMessage(mcpListInSchema),
-		OutputSchema: json.RawMessage(mcpListOutSchema),
+		OutputSchema: json.RawMessage(listSchema),
 	}, ep.onTool)
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolDescribe,
 		Description:  "Describe one exact credential-use capability by handle.",
 		InputSchema:  json.RawMessage(mcpDescribeInSchema),
-		OutputSchema: json.RawMessage(mcpEntrySchema),
+		OutputSchema: json.RawMessage(entrySchema),
 	}, ep.onTool)
 	ep.server.AddTool(&mcp.Tool{
 		Name:         toolInvoke,
-		Description:  "Invoke the exact capability named by handle. http_request, totp_generate, and browser_form_login accept only handle; http_broker and oauth_broker take method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; db_query takes a typed params object matching the human-defined read-only statement; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation.",
+		Description:  "Invoke the exact capability named by handle. http_request, totp_generate, and browser_form_login accept only handle; http_broker and oauth_broker take method and path, plus optional query, headers and body_base64, all under the handle's granted origin and prefix; db_query takes a typed params object matching the human-defined read-only statement; attestation requires a base64 payload; SSH requires one unframed base64 SSH-agent message (1–4096 bytes) after host session binding. Never replay an ambiguous or cancelled invocation." + readDescription,
 		InputSchema:  json.RawMessage(mcpInvokeInSchema),
-		OutputSchema: json.RawMessage(mcpInvokeOutSchema),
+		OutputSchema: json.RawMessage(invokeSchema),
 	}, ep.onTool)
 	return ep, nil
 }
@@ -420,7 +435,7 @@ func (e *MCPEndpoint) onTool(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	e.mu.Lock()
 	epoch := e.sshEpoch
 	e.mu.Unlock()
-	raw, err := e.cap.exchangeSSH(ctx, msg, epoch)
+	raw, err := e.cap.exchangeScoped(ctx, msg, epoch, e.remote)
 	// A required vault audit/storage failure cannot disappear behind a fixed
 	// JSON-RPC projection or a racing request cancellation.
 	if err != nil {
@@ -580,6 +595,9 @@ func projectCap(raw []byte, err error) (*mcp.CallToolResult, error) {
 	case capMethodInvoke:
 		if resp.dbResult != nil {
 			return toolValue(*resp.dbResult)
+		}
+		if resp.read != nil {
+			return toolValue(*resp.read)
 		}
 		if resp.browser != nil {
 			return toolValue(struct {
@@ -2029,3 +2047,5 @@ const mcpDBOutSchema = `{"type":"object","additionalProperties":false,"required"
 const mcpBrowserOutSchema = `{"type":"object","additionalProperties":false,"required":["outcome","status_code","template_id","template_rev","submitted_at"],"properties":{"outcome":{"type":"string","enum":["submitted","rejected"]},"status_code":{"type":"integer","minimum":200,"maximum":599,"not":{"minimum":300,"maximum":399}},"template_id":{"type":"string","minLength":32,"maxLength":32},"template_rev":{"type":"integer","minimum":1},"submitted_at":{"type":"string"}}}`
 
 const mcpInvokeOutSchema = `{"type":"object","oneOf":[` + mcpAttestOutSchema + `,` + mcpHTTPOutSchema + `,` + mcpBrokerOutSchema + `,` + mcpSSHOutSchema + `,` + mcpTOTPOutSchema + `,` + mcpDBOutSchema + `,` + mcpBrowserOutSchema + `]}`
+
+const mcpBrowserReadOutSchema = `{"type":"object","additionalProperties":false,"required":["outcome","workflow_id","workflow_rev","template_id","template_rev","fields"],"properties":{"outcome":{"type":"string","const":"read"},"workflow_id":{"type":"string","minLength":32,"maxLength":32},"workflow_rev":{"type":"integer","minimum":1},"template_id":{"type":"string","minLength":32,"maxLength":32},"template_rev":{"type":"integer","minimum":1},"fields":{"type":"object","minProperties":1,"maxProperties":8,"propertyNames":{"pattern":"^[A-Za-z][A-Za-z0-9_]{0,31}$"},"additionalProperties":{"anyOf":[{"type":"boolean"},{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$"}]}}}}`

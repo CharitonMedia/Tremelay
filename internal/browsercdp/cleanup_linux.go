@@ -5,6 +5,7 @@ package browsercdp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,16 +29,17 @@ func isRunEntryName(name string) bool {
 // broker termination (SIGKILL, crash, OOM) can still terminate all lingering
 // browser descendants and wipe orphaned profiles safely without PID-reuse bugs.
 type runMeta struct {
-	ProfileDir string `json:"profile_dir"`
-	OwnerUID   uint32 `json:"owner_uid"`
-	PID        int    `json:"pid"`
-	PGID       int    `json:"pgid"`
-	StartTime  uint64 `json:"start_time"`
-	CreatedAt  string `json:"created_at"`
+	ProfileDir string         `json:"profile_dir"`
+	OwnerUID   uint32         `json:"owner_uid"`
+	PID        int            `json:"pid"`
+	PGID       int            `json:"pgid"`
+	StartTime  uint64         `json:"start_time"`
+	CreatedAt  string         `json:"created_at"`
+	Pending    map[int]uint64 `json:"pending,omitempty"`
 }
 
-func enableSubreaper() {
-	_ = unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+func enableSubreaper() error {
+	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 }
 
 func writeRunMeta(metaPath string, meta runMeta) error {
@@ -108,12 +110,29 @@ func readProcPGID(pid int) (int, bool) {
 }
 
 func procOwnedBy(pid int, uid uint32) bool {
-	fi, err := os.Stat("/proc/" + strconv.Itoa(pid))
+	// A nondumpable launcher may expose root-owned proc files. Read the
+	// actual kernel UID tuple, never infer identity from file ownership.
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return false
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uid
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(line[4:])
+		if len(fields) != 4 {
+			return false
+		}
+		for _, f := range fields {
+			v, err := strconv.ParseUint(f, 10, 32)
+			if err != nil || uint32(v) != uid {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func procCmdlineContains(pid int, profileDir string) bool {
@@ -150,16 +169,40 @@ func verifiedProcessGroup(pid, pgid int, startTime uint64, ownerUID uint32) int 
 // killProcessTreeAndSweep kills only verified group or profile members, tracks
 // their identities across reparenting, and reaps adopted children by exact PID.
 // The bridge itself is excluded from the adopted-child wait because its exec.Cmd owns that wait.
-func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string, ownerUID uint32) {
+var errCleanupIncomplete = errors.New("browser cleanup incomplete")
+
+func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string, ownerUID uint32) error {
+	return sweepProcessTree(runMeta{PID: pid, PGID: pgid, StartTime: startTime, ProfileDir: profileDir, OwnerUID: ownerUID}, "")
+}
+
+// Persist pinned descendants before signaling the group. If cleanup is
+// interrupted after the leader exits, recovery can still identify these PIDs
+// without trusting an unverified or reused process group.
+func sweepProcessTree(meta runMeta, metaPath string) error {
+	pid, pgid, startTime, profileDir, ownerUID := meta.PID, meta.PGID, meta.StartTime, meta.ProfileDir, meta.OwnerUID
 	myPID := os.Getpid()
-	known := map[int]uint64{}
+	known := meta.Pending
+	if known == nil {
+		known = map[int]uint64{}
+	}
+	for p, st := range known {
+		if p <= 1 || p == myPID || st == 0 {
+			return errCleanupIncomplete
+		}
+	}
+	var persistErr error
+
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		trustedGroup := verifiedProcessGroup(pid, pgid, startTime, ownerUID)
-		members := findMatchingProcs(trustedGroup, profileDir, ownerUID, myPID)
+		members, scanErr := findMatchingProcs(trustedGroup, profileDir, ownerUID, myPID)
+		if scanErr != nil {
+			persistErr = errCleanupIncomplete
+		}
 		if verifiedProcessGroup(pid, pgid, startTime, ownerUID) != trustedGroup {
 			trustedGroup = 0
 		}
+		changed := false
 		for _, p := range members {
 			st, ok := readProcStartTime(p)
 			if !ok {
@@ -170,7 +213,16 @@ func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string,
 				continue
 			}
 			if current, ok := readProcStartTime(p); ok && current == st && procOwnedBy(p, ownerUID) {
-				known[p] = st
+				if known[p] != st {
+					known[p] = st
+					changed = true
+				}
+			}
+		}
+		if changed && metaPath != "" {
+			meta.Pending = known
+			if err := writeRunMeta(metaPath, meta); err != nil {
+				persistErr = errCleanupIncomplete
 			}
 		}
 		// Record identities before group kill, while descendants still have
@@ -181,8 +233,20 @@ func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string,
 		pending := false
 		for p, st := range known {
 			current, ok := readProcStartTime(p)
-			if !ok || current != st || !procOwnedBy(p, ownerUID) {
+			if !ok {
+				if _, err := os.Stat("/proc/" + strconv.Itoa(p)); os.IsNotExist(err) {
+					delete(known, p)
+					continue
+				}
+				pending = true
+				continue
+			}
+			if current != st {
 				delete(known, p)
+				continue
+			}
+			if !procOwnedBy(p, ownerUID) {
+				pending = true
 				continue
 			}
 			// pidfd pins the exact process across reuse between verification
@@ -202,8 +266,9 @@ func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string,
 				}
 				_ = unix.Close(fd)
 			}
-			if p == pid {
-				// cmd.Wait will reap the bridge after this sweep.
+			if p == pid && procIsZombie(p) {
+				// The exec.Cmd owns the group's leader wait; a zombie has
+				// exited, and must not keep the sweep pending.
 				continue
 			}
 			if _, exists := known[p]; !exists {
@@ -211,17 +276,29 @@ func killProcessTreeAndSweep(pid, pgid int, startTime uint64, profileDir string,
 			}
 			pending = true
 		}
-		if !pending || time.Now().After(deadline) {
-			return
+		if !pending {
+			return persistErr
+		}
+		if time.Now().After(deadline) {
+			return errCleanupIncomplete
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 }
 
-func findMatchingProcs(pgid int, profileDir string, ownerUID uint32, selfPID int) []int {
+func procIsZombie(pid int) bool {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	i := bytes.LastIndexByte(raw, ')')
+	return i >= 0 && i+3 < len(raw) && raw[i+2] == 'Z'
+}
+
+func findMatchingProcs(pgid int, profileDir string, ownerUID uint32, selfPID int) ([]int, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []int
 	for _, e := range entries {
@@ -248,7 +325,7 @@ func findMatchingProcs(pgid int, profileDir string, ownerUID uint32, selfPID int
 			out = append(out, p)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // RecoverOrphanedProfiles scans profileRoot for leftover run-* directories and
@@ -264,7 +341,9 @@ func RecoverOrphanedProfiles(profileRoot string, brokerUID uint32, activeDirs ma
 		return err
 	}
 	var firstErr error
-	// Pass 1: process all .meta manifests so PID/PGID/starttime kills run first.
+	// Pass 1: process manifests before directories, preserving both whenever
+	// teardown cannot be proven. The second pass must not erase failed runs.
+	blocked := map[string]bool{}
 	for _, e := range entries {
 		name := e.Name()
 		if !isRunEntryName(name) || !strings.HasSuffix(name, ".meta") {
@@ -275,19 +354,29 @@ func RecoverOrphanedProfiles(profileRoot string, brokerUID uint32, activeDirs ma
 		if activeDirs[dirPath] {
 			continue
 		}
-		if meta, err := readRunMeta(metaPath); err == nil && meta.OwnerUID == brokerUID {
-			killProcessTreeAndSweep(meta.PID, meta.PGID, meta.StartTime, dirPath, brokerUID)
-		} else {
-			killProcessTreeAndSweep(0, 0, 0, dirPath, brokerUID)
+		meta, err := readRunMeta(metaPath)
+		if err != nil || meta.OwnerUID != brokerUID || meta.ProfileDir != dirPath {
+			// Retain malformed metadata rather than losing recovery evidence.
+			blocked[dirPath] = true
+			firstErr = errCleanupIncomplete
+			continue
 		}
-		if err := os.RemoveAll(dirPath); err != nil && firstErr == nil {
-			firstErr = err
+		if err := sweepProcessTree(meta, metaPath); err != nil {
+			blocked[dirPath] = true
+			firstErr = errCleanupIncomplete
+			continue
 		}
-		if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
-			firstErr = err
+		if err := os.RemoveAll(dirPath); err != nil {
+			blocked[dirPath] = true
+			firstErr = errCleanupIncomplete
+			continue
+		}
+		if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+			blocked[dirPath] = true
+			firstErr = errCleanupIncomplete
 		}
 	}
-	// Pass 2: clean any remaining orphaned run directories or temp files without .meta.
+	// Pass 2: remaining unmanifested run directories / temporary files.
 	entries, err = os.ReadDir(profileRoot)
 	if err != nil {
 		return err
@@ -299,12 +388,15 @@ func RecoverOrphanedProfiles(profileRoot string, brokerUID uint32, activeDirs ma
 		}
 		full := filepath.Join(profileRoot, name)
 		baseDir := strings.TrimSuffix(strings.TrimSuffix(full, ".tmp"), ".meta")
-		if activeDirs[full] || activeDirs[baseDir] {
+		if activeDirs[full] || activeDirs[baseDir] || blocked[baseDir] {
 			continue
 		}
-		killProcessTreeAndSweep(0, 0, 0, baseDir, brokerUID)
-		if err := os.RemoveAll(full); err != nil && firstErr == nil {
-			firstErr = err
+		if err := killProcessTreeAndSweep(0, 0, 0, baseDir, brokerUID); err != nil {
+			firstErr = errCleanupIncomplete
+			continue
+		}
+		if err := os.RemoveAll(full); err != nil {
+			firstErr = errCleanupIncomplete
 		}
 	}
 	return firstErr

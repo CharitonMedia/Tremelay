@@ -339,7 +339,16 @@ that a browser process has no direct external network access. Tremelay enforces
 
 Every browser invocation is launched inside a **fresh Linux unprivileged user
 and network namespace** (`CLONE_NEWUSER | CLONE_NEWNET`) via Tremelay's
-internal netns bridge helper:
+internal netns bridge helper. The nondumpable isolated broker uses a fresh,
+exec-clean same-UID launcher to write the namespace UID/GID maps without ever
+relaxing its own dumpability. The launcher inherits only anonymous CDP and
+non-secret startup/control descriptors, closes redundant copies, and hardens
+itself before relaying readiness. The bridge also closes its CDP copies and
+hardens before sending readiness; only then may the broker send credentials.
+The launcher, bridge and browser are in the invocation process group with
+parent-death cleanup. This is a Linux launch compatibility detail, not a
+change to the privilege or acceptance boundary:
+
 
 1. **Zero external interfaces or routes:** Inside the new `CLONE_NEWNET`, only
    the namespace-private loopback interface `lo` (`127.0.0.1/8`, brought up via

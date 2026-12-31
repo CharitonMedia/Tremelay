@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	envNetnsBridge = "TREMELAY_INTERNAL_NETNS_BRIDGE"
-	netnsModeExec  = "exec"
-	netnsModeProbe = "probe"
+	envNetnsBridge   = "TREMELAY_INTERNAL_NETNS_BRIDGE"
+	envNetnsLauncher = "TREMELAY_INTERNAL_NETNS_LAUNCHER"
+	netnsModeExec    = "exec"
+	netnsModeProbe   = "probe"
 )
 
 type netnsBridgeSpec struct {
@@ -107,11 +108,97 @@ type netnsReadyMsg struct {
 // private loopback proxy strictly to the broker's AF_UNIX egress proxy.
 // Must be invoked early in main() (and TestMain for package tests).
 func MaybeRunNetnsBridge() {
+	if os.Getenv(envNetnsLauncher) == "1" {
+		_ = os.Unsetenv(envNetnsLauncher)
+		os.Exit(runNetnsLauncher())
+	}
 	if os.Getenv(envNetnsBridge) != "1" {
 		return
 	}
 	_ = os.Unsetenv(envNetnsBridge)
 	os.Exit(runNetnsBridge())
+}
+
+// A hardened (PR_SET_DUMPABLE=0) broker cannot write its child user
+// namespace UID/GID maps on Linux. Exec clears process memory and resets
+// dumpability, so a secret-free same-UID launcher creates the namespace
+// without ever relaxing the broker. It closes the CDP/spec descriptors and
+// hardens itself before relaying the bridge's ready message. The entire tree
+// remains in the broker-created process group with parent-death signals.
+func runNetnsLauncher() int {
+	cdpIn, cdpOut := os.NewFile(3, "launcher-cdp-in"), os.NewFile(4, "launcher-cdp-out")
+	specR, readyW := os.NewFile(5, "launcher-spec"), os.NewFile(6, "launcher-ready")
+	if cdpIn == nil || cdpOut == nil || specR == nil || readyW == nil {
+		return 1
+	}
+	defer readyW.Close()
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(4)
+	syscall.CloseOnExec(5)
+	syscall.CloseOnExec(6)
+	fail := func() int {
+		_, _ = io.WriteString(readyW, `{"error":"isolated namespace launcher failed"}`+"\n")
+		return 1
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail()
+	}
+	childReadyR, childReadyW, err := os.Pipe()
+	if err != nil {
+		return fail()
+	}
+	defer childReadyR.Close()
+	cmd := exec.Command(exe)
+	cmd.Env = []string{envNetnsBridge + "=1", "LC_ALL=C.UTF-8", "TZ=UTC"}
+	cmd.ExtraFiles = []*os.File{cdpIn, cdpOut, specR, childReadyW}
+	cmd.Stderr = os.Stderr
+	uid, gid := os.Geteuid(), os.Getegid()
+	if uid <= 0 || gid <= 0 {
+		childReadyW.Close()
+		return fail()
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: uid, Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: gid, Size: 1}},
+		GidMappingsEnableSetgroups: false,
+		Pdeathsig:                  unix.SIGKILL,
+	}
+	err = cmd.Start()
+	_ = cdpIn.Close()
+	_ = cdpOut.Close()
+	_ = specR.Close()
+	_ = childReadyW.Close()
+	if err != nil {
+		return fail()
+	}
+	if unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fail()
+	}
+	_ = childReadyR.SetReadDeadline(time.Now().Add(8 * time.Second))
+	raw, err := bufio.NewReader(io.LimitReader(childReadyR, 16*1024)).ReadBytes('\n')
+	_ = childReadyR.Close()
+	if err != nil || len(raw) == 0 {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fail()
+	}
+	if _, err := readyW.Write(raw); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return 1
+	}
+	_ = readyW.Close()
+	if err := cmd.Wait(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
+		return 1
+	}
+	return 0
 }
 
 // runNetnsBridge executes inside the outer CLONE_NEWUSER|CLONE_NEWNET where
@@ -167,6 +254,10 @@ func runNetnsBridge() int {
 	}
 
 	if spec.Mode == netnsModeProbe {
+		if unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) != nil {
+			sendMsg(netnsReadyMsg{Error: "bridge hardening failed"})
+			return 1
+		}
 		return runNetnsProbe(spec, sendMsg)
 	}
 	if spec.Mode != netnsModeExec || spec.Binary == "" || spec.EgressSock == "" {
@@ -263,6 +354,12 @@ func runNetnsBridge() int {
 	}
 	_ = cdpIn.Close()
 	_ = cdpOut.Close()
+	if unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		sendMsg(netnsReadyMsg{Error: "bridge hardening failed"})
+		return 1
+	}
 
 	sendMsg(netnsReadyMsg{ProxyPort: port, ChromePID: cmd.Process.Pid, Interfaces: len(ifaces)})
 	_ = readyFile.Close()
@@ -356,7 +453,7 @@ func bringLoopbackUp(ifIndex int) error {
 
 // launchIsolatedNetns spawns the current executable in a fresh Linux
 // CLONE_NEWUSER|CLONE_NEWNET namespace to isolate Chromium's OS network stack.
-func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStderr *limitedBuffer) (*exec.Cmd, netnsReadyMsg, error) {
+func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStderr *limitedBuffer, onStarted func(*exec.Cmd) error) (*exec.Cmd, netnsReadyMsg, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, netnsReadyMsg{}, err
@@ -396,7 +493,7 @@ func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStder
 	}
 
 	cmd := exec.Command(exe)
-	cmd.Env = []string{envNetnsBridge + "=1", "LC_ALL=C.UTF-8", "TZ=UTC"}
+	cmd.Env = []string{envNetnsLauncher + "=1", "LC_ALL=C.UTF-8", "TZ=UTC"}
 	cmd.Stdout = nil
 	if diagStderr != nil && spec.DiagStderr {
 		cmd.Stderr = diagStderr
@@ -405,19 +502,9 @@ func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStder
 	}
 	// ExtraFiles map to child FDs 3, 4, 5, 6 in exact order.
 	cmd.ExtraFiles = []*os.File{cdpIn, cdpOut, specR, readyW}
-	uid := os.Geteuid()
-	gid := os.Getegid()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
-		UidMappings: []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: uid, Size: 1},
-		},
-		GidMappings: []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: gid, Size: 1},
-		},
-		GidMappingsEnableSetgroups: false,
-		Setpgid:                    true,
-		Pdeathsig:                  unix.SIGKILL,
+		Setpgid:   true,
+		Pdeathsig: unix.SIGKILL,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -437,28 +524,43 @@ func launchIsolatedNetns(spec netnsBridgeSpec, cdpIn, cdpOut *os.File, diagStder
 		dummyR.Close()
 		dummyW.Close()
 	}
+	// The broker records the exact launcher identity before the bridge
+	// receives its spec and can spawn Chromium.
+	failStarted := func(msg netnsReadyMsg, err error) (*exec.Cmd, netnsReadyMsg, error) {
+		if onStarted != nil {
+			return cmd, msg, err
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return nil, msg, err
+	}
+	if onStarted != nil {
+		if err := onStarted(cmd); err != nil {
+			specW.Close()
+			readyR.Close()
+			return failStarted(netnsReadyMsg{}, err)
+		}
+	}
 
-	_, _ = specW.Write(rawSpec)
+	if _, err := specW.Write(rawSpec); err != nil {
+		specW.Close()
+		readyR.Close()
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
+	}
 	specW.Close()
 
 	_ = readyR.SetReadDeadline(time.Now().Add(8 * time.Second))
 	rawReady, rerr := bufio.NewReader(io.LimitReader(readyR, 16*1024)).ReadBytes('\n')
 	readyR.Close()
 	if (rerr != nil && !errors.Is(rerr, io.EOF)) || len(bytes.TrimSpace(rawReady)) == 0 {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, netnsReadyMsg{}, ErrNetnsRequired
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
 	}
 	var msg netnsReadyMsg
 	if err := json.Unmarshal(bytes.TrimSpace(rawReady), &msg); err != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, netnsReadyMsg{}, ErrNetnsRequired
+		return failStarted(netnsReadyMsg{}, ErrNetnsRequired)
 	}
 	if msg.Error != "" {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
-		return nil, msg, fmt.Errorf("%w: %s", ErrNetnsRequired, msg.Error)
+		return failStarted(msg, fmt.Errorf("%w: %s", ErrNetnsRequired, msg.Error))
 	}
 	return cmd, msg, nil
 }

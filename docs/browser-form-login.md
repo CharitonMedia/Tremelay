@@ -5,9 +5,9 @@ Tremelay's feature-flagged Linux isolated browser form credential submission
 prototype ([ADR 0040](adr/0040-browser-form-credential-submission.md),
 Issue [#58](https://github.com/CharitonMedia/Tremelay/issues/58)).
 
-> **Status:** Experimental receipt-only prototype (**off by default**).
-> Issue `#58` remains open; constrained post-login browsing requires a separate
-> approved ADR.
+> **Status:** Experimental login receipt and separately gated constrained read
+> workflow ([ADR 0042](adr/0042-browser-read-workflow.md)), both **off by default**.
+> Issue `#58` remains open until independent implementation acceptance.
 
 ## Supported platform and browser baseline
 
@@ -38,13 +38,13 @@ per-agent UIDs/GIDs):
    ```
 2. **Pin the approved Chromium binary SHA-256:**
    ```bash
-   sha256sum "$(readlink -f /usr/bin/google-chrome)"
+   sha256sum /opt/google/chrome/chrome
    ```
 3. **Create `/etc/tremelay/browser.json`** owned by `tremelay:tremelay` (`0400`):
    ```json
    {
      "version": 1,
-     "binary": "/usr/bin/google-chrome",
+     "binary": "/opt/google/chrome/chrome",
      "binary_sha256": "<64-char lowercase sha256 hex>",
      "min_chromium_major": 158,
      "profile_root": "/run/tremelay/browser-profiles",
@@ -153,3 +153,76 @@ Organizational custody (ADR 0041, isolated config v2) deliberately does not
 enable this prototype. The v1 browser configuration, encrypted template
 metadata and grant history are preserved by migration, but active browser grants
 must be explicitly revoked rather than attributed to an organizational owner.
+
+## Optional constrained post-login read (ADR 0042)
+
+The read workflow is a second, separately granted operation, not an expansion
+of a login-only grant. It is supported only in a witnessed schema-v1 Linux
+isolated local broker. Desktop, remote MCP, organizational v2 custody and
+unsupported platforms reject it. Organizational migration refuses a vault with
+workflow definitions or any historical `browser_read` grant records, including
+revoked ones; revocation does not make those records migratable. Incompatible
+workflow/grant state is never silently dropped or activated in v2.
+
+Use a patched browser and the broker-only private directories above. This
+workflow conservatively requires an origin that permits **one TLS 1.3
+connection** to carry the login GET, credential POST, and exact result GET.
+The initial TLS connection is CA-validated and checked against the optional
+SPKI pin before sending credentials. An authenticated CONNECT tunnel is
+admitted once; any speculative second CONNECT is refused before upstream dial.
+The verified connection rejects later cleartext TLS handshake records, PSK or
+early-data offers, reconnects, resumption, fallback and TLS 1.2. A server that
+closes the login connection or redirects will fail closed. No TLS interception
+or certificate-ignore flags are used. The login-only operation keeps its
+existing compatibility and grant semantics.
+
+Enroll only the exact same-origin read URL and reviewed visible text elements.
+Each field has a unique key and unique element ID matching
+`[A-Za-z][A-Za-z0-9_]{0,31}`; token text must be exactly lowercase `true` or
+`false` for booleans, or one of up to 16 enrolled ASCII enum constants matching
+`[A-Za-z][A-Za-z0-9_-]{0,31}`. No case/whitespace normalization, raw text,
+numbers, arbitrary attributes, nested/hidden text, form inputs or general DOM
+extraction are supported. The authenticated GET must load a new full HTTP 200
+document and return all enrolled fields; any mismatch withholds the entire
+result. Review the origin's GET semantics: HTTP GET alone does not prove a
+server has no side effects.
+
+Example with synthetic metadata and existing owner-enrolled login template:
+
+```bash
+sudo -u tremelay tremelay browser workflow create   --path /var/lib/tremelay/vault.db   --witness /var/lib/tremelay-witness/vault.witness   --definition '{
+    "template_id":"<TEMPLATE_ID>",
+    "template_rev":1,
+    "result_url":"https://login.example.com/account",
+    "fields":[
+      {"key":"active","element_id":"active","kind":"boolean"},
+      {"key":"state","element_id":"state","kind":"enum","enum":["ready","pending"]}
+    ]
+  }'
+
+sudo -u tremelay tremelay grant create   --path /var/lib/tremelay/vault.db   --witness /var/lib/tremelay-witness/vault.witness   --agent <AGENT_ID> --credential <CRED_ID>   --operation browser_read   --resource https://login.example.com/signin   --workflow <WORKFLOW_ID>   --expires <UTC_EXPIRY>
+```
+
+The workflow definition is revisioned separately from its pinned login template.
+Use `browser workflow update --id ID --definition JSON`, `list`, or
+`delete --id ID` with the same vault and witness paths. Updating either template
+or workflow invalidates old grant authority. Issue a new exact grant only after
+reviewing both revisions. Start the local isolated daemon with the existing
+browser flags **and** `--enable-browser-read` and the mandatory witness; an
+agent invokes only the opaque handle using the existing MCP tool. The output
+contains fixed workflow metadata and a closed typed field object, never cookies,
+browser session handles, raw page content, headers or credentials.
+
+The whole operation shares one 30-second lifetime, 10-second navigation/submit
+stage limits, a 1 MiB individual response ceiling and 4 MiB total tunnel budget.
+It never implicitly retries a POST or GET. Browser and profile are destroyed
+before witnessed completion and final live-authority handoff. An incomplete
+process sweep or profile/manifest removal withholds the entire result and
+blocks new invocations until scoped orphan recovery succeeds. The broker
+retains failed-run metadata and pinned process identities rather than
+discarding recovery evidence. Do not manually erase a failed manifest or
+profile to bypass the custody check. All later
+unauthorized steps and results are withheld. Already-sent external acts cannot
+be recalled. Remove only `--enable-browser-read` to disable the read operation
+while retaining explicitly enabled receipt-only login. Revoke read grants and
+delete workflow definitions when no longer needed.

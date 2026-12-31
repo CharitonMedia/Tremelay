@@ -104,6 +104,7 @@ type BrowserLoginReceipt struct {
 // DialContext, when non-nil (tests only), dials the validated pinned IP:port.
 type BrowserRunRequest struct {
 	Template     BrowserLoginTemplate
+	Workflow     *BrowserWorkflow
 	ApprovedHost string
 	ApprovedPort string
 	PinnedIP     net.IP
@@ -116,6 +117,7 @@ type BrowserRunResult struct {
 	Outcome    string
 	StatusCode int
 	AuditCode  string
+	ReadFields map[string]any
 }
 
 // BrowserRunner executes one isolated browser form login outside Session.mu.
@@ -137,6 +139,7 @@ func (s *Session) SetBrowserRunner(runner BrowserRunner, maxConcurrent int) erro
 		return ErrBrowserUnsupported
 	}
 	if runner == nil {
+		s.browserReadEnabled = false
 		s.browserRunner = nil
 		s.browserSem = nil
 		return nil
@@ -144,6 +147,7 @@ func (s *Session) SetBrowserRunner(runner BrowserRunner, maxConcurrent int) erro
 	if maxConcurrent < 1 || maxConcurrent > 2 {
 		return ErrInvalid
 	}
+	s.browserReadEnabled = false
 	s.browserRunner = runner
 	s.browserSem = make(chan struct{}, maxConcurrent)
 	return nil
@@ -484,7 +488,7 @@ func soleBrowserLogin(ops []string) bool {
 }
 
 func browserGrantShape(g grantRecord) bool {
-	return soleBrowserLogin(g.Operations) &&
+	return len(g.Operations) == 1 && browserOperation(g.Operations[0]) &&
 		g.CredentialClass == "" && safeID(g.CredentialID) != "" &&
 		safeID(g.TemplateID) != "" && g.TemplateRev > 0 &&
 		g.KeyID == "" && g.SSHUsername == "" && len(g.SSHHostKey) == 0 &&
@@ -492,7 +496,11 @@ func browserGrantShape(g grantRecord) bool {
 }
 
 func browserGrantOK(s *Session, ops []string, spec GrantSpec, credType string) (uint64, error) {
-	if !slices.Contains(ops, OpBrowserFormLogin) {
+	read := slices.Contains(ops, OpBrowserRead)
+	if !read && (spec.WorkflowID != "" || spec.WorkflowRev != 0) {
+		return 0, ErrInvalid
+	}
+	if !read && !slices.Contains(ops, OpBrowserFormLogin) {
 		if spec.TemplateID != "" || spec.TemplateRev != 0 {
 			return 0, ErrInvalid
 		}
@@ -501,7 +509,7 @@ func browserGrantOK(s *Session, ops []string, spec GrantSpec, credType string) (
 	if s.org != nil {
 		return 0, ErrBrowserUnsupported
 	}
-	if !soleBrowserLogin(ops) || spec.CredentialClass != "" || spec.CredentialID == "" || credType != CredTypePassword {
+	if (len(ops) != 1 || !browserOperation(ops[0])) || spec.CredentialClass != "" || spec.CredentialID == "" || credType != CredTypePassword {
 		return 0, ErrInvalid
 	}
 	if spec.SSHUsername != "" || len(spec.SSHHostKey) != 0 || len(spec.HTTPMethods) != 0 || spec.HTTPInject != "" || spec.HTTPInjectName != "" {
@@ -524,11 +532,21 @@ func browserGrantOK(s *Session, ops []string, spec GrantSpec, credType string) (
 	if !ok || c.Type != CredTypePassword || c.Lifecycle.State != StateActive {
 		return 0, ErrInvalid
 	}
+	if read {
+		now, e := s.evaluationTime()
+		if e != nil || c.Gen == 0 || c.Lifecycle.ExpiresAt != nil && !now.Before(*c.Lifecycle.ExpiresAt) {
+			return 0, ErrDeniedCredential
+		}
+		w, ok := s.workflowByID(spec.WorkflowID)
+		if !ok || !workflowMatchesTemplate(w, tpl) || s.witness == "" {
+			return 0, ErrInvalid
+		}
+	}
 	return tpl.Revision, nil
 }
 
 func validateBrowserGrant(g grantRecord, credTypes map[string]string, templates map[string]BrowserLoginTemplate) error {
-	if !slices.Contains(g.Operations, OpBrowserFormLogin) {
+	if !slices.Contains(g.Operations, OpBrowserFormLogin) && !slices.Contains(g.Operations, OpBrowserRead) {
 		if g.TemplateID != "" || g.TemplateRev != 0 {
 			return ErrCorrupt
 		}
@@ -562,7 +580,7 @@ func browserLoginResult(result string) bool {
 func browserTemplateAction(action string) bool {
 	return action == actionBrowserTemplateCreate ||
 		action == actionBrowserTemplateUpdate ||
-		action == actionBrowserTemplateDelete
+		action == actionBrowserTemplateDelete || action == actionBrowserWorkflowCreate || action == actionBrowserWorkflowUpdate || action == actionBrowserWorkflowDelete
 }
 
 func validBrowserOutcome(outcome string) bool {
@@ -648,22 +666,29 @@ func (s *Session) brokerBrowserLogin(ctx context.Context, agentID string, tokenG
 		templateID:  g.TemplateID,
 		templateRev: g.TemplateRev,
 	}
-	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck)
+	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck, nil)
 }
 
-// agentCapBrowserLogin executes one exact handle-bound browser_form_login.
-func (s *Session) agentCapBrowserLogin(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, error) {
+// agentCapBrowserRun executes one exact handle-bound login or read. The
+// separate read bytes never become fields of the public login-only receipt.
+func (s *Session) agentCapBrowserRun(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, []byte, error) {
 	if err := s.begin(); err != nil {
-		return BrowserLoginReceipt{}, err
+		return BrowserLoginReceipt{}, nil, err
 	}
 	defer s.end()
 	if err := s.checkAgentTokenLocked(agentID, tokenGen); err != nil {
-		return BrowserLoginReceipt{}, err
+		return BrowserLoginReceipt{}, nil, err
 	}
 	if s.org != nil {
-		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedOperation, OpBrowserFormLogin), ErrBrowserUnsupported)
+		r, err := s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedOperation, bound.operation), ErrBrowserUnsupported)
+		return r, nil, err
 	}
-	return s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck)
+	var read []byte
+	receipt, err := s.executeBrowserLoginLocked(ctx, agentID, tokenGen, bound, releaseCheck, &read)
+	if err != nil {
+		return BrowserLoginReceipt{}, nil, err
+	}
+	return receipt, read, nil
 }
 
 // checkAgentTokenLocked checks token generation while holding s.mu (and records
@@ -682,9 +707,9 @@ func (s *Session) checkAgentTokenLocked(agentID string, gen uint64) error {
 	return nil
 }
 
-func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck) (BrowserLoginReceipt, error) {
+func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string, tokenGen uint64, bound agentCapGrant, releaseCheck *RemoteReleaseCheck, readResult *[]byte) (BrowserLoginReceipt, error) {
 	if s.agentExists(agentID) && !s.agentActive(agentID) {
-		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedAgent, OpBrowserFormLogin), ErrDeniedAgent)
+		return s.browserDeny(s.destinationEvent(agentID, bound.credID, resultDeniedAgent, bound.operation), ErrDeniedAgent)
 	}
 	tpl, partial, cause := s.prepareExactBrowserLoginLocked(agentID, bound)
 	if cause != nil {
@@ -696,6 +721,19 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 	// Feature is off by default: a nil runner fails closed before DNS or secret copy.
 	runner := s.browserRunner
 	sem := s.browserSem
+	var wf *BrowserWorkflow
+	var readRunner BrowserReadRunner
+	if bound.operation == OpBrowserRead {
+		var ok bool
+		readRunner, ok = runner.(BrowserReadRunner)
+		if !ok || !s.browserReadAvailable() || releaseCheck != nil || tokenGen == 0 || readResult == nil {
+			partial.Result = resultFailed
+			return s.browserDeny(partial, ErrBrowserDisabled)
+		}
+		g, _ := s.grantByID(bound.grantID)
+		w, _ := s.boundWorkflow(g)
+		wf = &w
+	}
 	if runner == nil || sem == nil {
 		partial.Result = resultFailed
 		return s.browserDeny(partial, ErrBrowserDisabled)
@@ -772,6 +810,11 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 		return BrowserLoginReceipt{}, err
 	}
 
+	if wf != nil {
+		if err := s.browserStillBoundLocked(agentID, tokenGen, bound, releaseCheck); err != nil {
+			return s.browserDenyWithErr(partial, err)
+		}
+	}
 	// Copy password into a wipeable buffer only after allowed is durable.
 	secret, ok := s.copySecret(bound.credID)
 	if !ok {
@@ -809,11 +852,31 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 		DialContext:  s.dial,
 	}
 
+	if wf != nil {
+		copyWorkflow := cloneWorkflow(*wf)
+		runReq.Workflow = &copyWorkflow
+	}
 	var runRes BrowserRunResult
 	var runErr error
 	s.duringCallback(func() {
-		runRes, runErr = runner.RunLogin(runCtx, runReq, revalidate)
+		if wf != nil {
+			runRes, runErr = readRunner.RunRead(runCtx, runReq, revalidate)
+		} else {
+			runRes, runErr = runner.RunLogin(runCtx, runReq, revalidate)
+		}
 	})
+	var readRaw []byte
+	if wf != nil && runErr == nil {
+		if runCtx.Err() != nil || runRes.Outcome != BrowserOutcomeSubmitted || runRes.StatusCode != 200 {
+			runErr = ErrBrowserUpstream
+		} else {
+			readRaw, runErr = projectWorkflow(*wf, runRes.ReadFields, secret)
+			if runErr == nil && s.redactor.Redact(string(readRaw)) != string(readRaw) {
+				readRaw = nil
+				runErr = ErrBrowserUpstream
+			}
+		}
+	}
 	wipe(secret)
 
 	// Re-check session liveness and remote release custody after runner returns
@@ -862,26 +925,43 @@ func (s *Session) executeBrowserLoginLocked(ctx context.Context, agentID string,
 	}
 	// Durable completion audit (+ ADR 0034 witness finalize) MUST precede
 	// receipt release (BR-09). Failure withholds the receipt.
+	if wf != nil {
+		if runCtx.Err() != nil {
+			return s.browserDenyWithErr(partial, ErrBrowserUpstream)
+		}
+		if err := s.browserStillBoundLocked(agentID, tokenGen, bound, releaseCheck); err != nil {
+			return s.browserDenyWithErr(partial, err)
+		}
+	}
 	if err := s.browserWrite(partial, resultCompleted); err != nil {
 		return BrowserLoginReceipt{}, err
+	}
+	if wf != nil {
+		if runCtx.Err() != nil {
+			return s.browserDenyWithErr(partial, ErrBrowserUpstream)
+		}
+		if err := s.browserStillBoundLocked(agentID, tokenGen, bound, releaseCheck); err != nil {
+			return s.browserDenyWithErr(partial, err)
+		}
+		*readResult = readRaw
 	}
 	return receipt, nil
 }
 
 func (s *Session) prepareExactBrowserLoginLocked(agentID string, bound agentCapGrant) (BrowserLoginTemplate, auditEvent, error) {
 	bare := s.boundAgentDenial(agentID)
-	if safeID(agentID) == "" || !s.agentExists(agentID) || safeID(bound.grantID) == "" || bound.operation != OpBrowserFormLogin {
+	if safeID(agentID) == "" || !s.agentExists(agentID) || safeID(bound.grantID) == "" || !browserOperation(bound.operation) {
 		return BrowserLoginTemplate{}, bare, ErrInvalid
 	}
 	g, ok := s.grantByID(bound.grantID)
 	if !ok || g.AgentID != agentID || !browserGrantShape(g) ||
 		g.CredentialID != bound.credID || g.Resource != bound.resource ||
-		g.TemplateID != bound.templateID || g.TemplateRev != bound.templateRev {
+		g.TemplateID != bound.templateID || g.TemplateRev != bound.templateRev || g.WorkflowID != bound.workflowID || g.WorkflowRev != bound.workflowRev || g.Operations[0] != bound.operation {
 		return BrowserLoginTemplate{}, bare, ErrInvalid
 	}
 	partial := auditEvent{
 		AgentID: agentID, GrantID: g.ID, CredID: g.CredentialID,
-		CredType: CredTypePassword, Operation: OpBrowserFormLogin,
+		CredType: CredTypePassword, Operation: bound.operation,
 	}
 	if g.RevokedAt != nil {
 		partial.Result = resultDeniedRevoked
@@ -910,6 +990,16 @@ func (s *Session) prepareExactBrowserLoginLocked(agentID string, bound agentCapG
 		partial.Result = resultDeniedScope
 		return BrowserLoginTemplate{}, partial, ErrDeniedScope
 	}
+	if bound.operation == OpBrowserRead {
+		if g.BrowserCredGen != bound.credGen || c.Lifecycle.ExpiresAt != nil && !now.Before(*c.Lifecycle.ExpiresAt) {
+			partial.Result = resultDeniedCredential
+			return BrowserLoginTemplate{}, partial, ErrDeniedCredential
+		}
+		if _, ok := s.boundWorkflow(g); !ok {
+			partial.Result = resultDeniedScope
+			return BrowserLoginTemplate{}, partial, ErrDeniedScope
+		}
+	}
 	return tpl, partial, nil
 }
 
@@ -927,7 +1017,7 @@ func (s *Session) browserStillBoundLocked(agentID string, tokenGen uint64, bound
 }
 
 func browserCredScope(g grantRecord, op string) bool {
-	if op != OpBrowserFormLogin {
+	if !browserOperation(op) {
 		return true
 	}
 	return browserGrantShape(g)
@@ -952,7 +1042,7 @@ func (s *Session) browserStillBoundNoAdoptLocked(agentID string, tokenGen uint64
 		return ErrDeniedRevoked
 	}
 	if !browserGrantShape(g) || g.AgentID != agentID || g.CredentialID != bound.credID ||
-		g.Resource != bound.resource || g.TemplateID != bound.templateID || g.TemplateRev != bound.templateRev {
+		g.Resource != bound.resource || g.TemplateID != bound.templateID || g.TemplateRev != bound.templateRev || g.WorkflowID != bound.workflowID || g.WorkflowRev != bound.workflowRev || g.Operations[0] != bound.operation {
 		return ErrDeniedScope
 	}
 	now, err := s.evaluationTime()
@@ -969,6 +1059,17 @@ func (s *Session) browserStillBoundNoAdoptLocked(agentID string, tokenGen uint64
 	tpl, ok := s.browserTemplateByID(bound.templateID)
 	if !ok || tpl.Revision != bound.templateRev || tpl.LoginURL != bound.resource {
 		return ErrDeniedScope
+	}
+	if bound.operation == OpBrowserRead {
+		if !s.browserReadAvailable() {
+			return ErrBrowserUnsupported
+		}
+		if g.BrowserCredGen != bound.credGen || c.Lifecycle.ExpiresAt != nil && !now.Before(*c.Lifecycle.ExpiresAt) {
+			return ErrDeniedCredential
+		}
+		if _, ok := s.boundWorkflow(g); !ok {
+			return ErrDeniedScope
+		}
 	}
 	return nil
 }

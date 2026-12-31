@@ -48,13 +48,27 @@ type egressProxy struct {
 	totalByte atomic.Int64
 	denied    atomic.Int64
 
-	mu     sync.Mutex
-	closed bool
-	conns  map[net.Conn]struct{}
-	wg     sync.WaitGroup
+	// Workflow mode admits one TLS tunnel, sealed after verified TLS1.3.
+	workflow       bool
+	workflowActive atomic.Bool
+	workflowSealed atomic.Bool
+	sealMu         sync.Mutex
+
+	mu        sync.Mutex
+	closeOnce sync.Once
+	closed    bool
+	conns     map[net.Conn]struct{}
+	wg        sync.WaitGroup
 }
 
 func startEgressProxy(sockPath, approvedHost, approvedPort string, pinnedIP net.IP, maxTunnels int, maxTotalBytes int64, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) (*egressProxy, error) {
+	return startEgressProxyMode(sockPath, approvedHost, approvedPort, pinnedIP, maxTunnels, maxTotalBytes, dialFn, false)
+}
+
+func startEgressProxyMode(sockPath, approvedHost, approvedPort string, pinnedIP net.IP, maxTunnels int, maxTotalBytes int64, dialFn func(ctx context.Context, network, addr string) (net.Conn, error), workflow bool) (*egressProxy, error) {
+	if workflow && maxTunnels != 1 {
+		return nil, errors.New("invalid workflow tunnel cap")
+	}
 	if maxTunnels <= 0 {
 		maxTunnels = MaxProxyTunnels
 	}
@@ -92,6 +106,7 @@ func startEgressProxy(sockPath, approvedHost, approvedPort string, pinnedIP net.
 		proxyUser:     user,
 		proxyPass:     pass,
 		maxTunnels:    maxTunnels,
+		workflow:      workflow,
 		maxTotalBytes: maxTotalBytes,
 		dialContext:   dialFn,
 		ln:            ln,
@@ -103,19 +118,17 @@ func startEgressProxy(sockPath, approvedHost, approvedPort string, pinnedIP net.
 }
 
 func (p *egressProxy) close() {
-	p.mu.Lock()
-	if p.closed {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		_ = p.ln.Close()
+		for c := range p.conns {
+			_ = c.Close()
+		}
 		p.mu.Unlock()
-		return
-	}
-	p.closed = true
-	_ = p.ln.Close()
-	for c := range p.conns {
-		_ = c.Close()
-	}
-	p.mu.Unlock()
-	p.wg.Wait()
-	_ = os.Remove(p.sockPath)
+		p.wg.Wait()
+		_ = os.Remove(p.sockPath)
+	})
 }
 
 func (p *egressProxy) track(c net.Conn) bool {
@@ -193,7 +206,8 @@ func (p *egressProxy) handleConn(client net.Conn) {
 		clientReader = io.MultiReader(bytes.NewReader(append([]byte(nil), peeked...)), client)
 	}
 	helloBytes, sni, err := readAndVerifyTLSClientHello(clientReader, p.approvedHost)
-	if err != nil || !strings.EqualFold(sni, p.approvedHost) {
+	if err != nil || !strings.EqualFold(sni, p.approvedHost) ||
+		(p.workflow && !workflowClientHelloNoPSK(helloBytes[5:])) {
 		p.denied.Add(1)
 		return
 	}
@@ -227,9 +241,17 @@ func (p *egressProxy) handleConn(client net.Conn) {
 	if _, err := upstream.Write(helloBytes); err != nil {
 		return
 	}
+	if p.workflow {
+		p.workflowActive.Store(true)
+		defer p.workflowActive.Store(false)
+	}
 	done := make(chan struct{}, 2)
-	copyCapped := func(dst, src net.Conn) {
+	copyCapped := func(dst, src net.Conn, clientToServer bool) {
 		defer func() { done <- struct{}{} }()
+		if p.workflow {
+			p.copyWorkflowRecords(dst, src, clientToServer)
+			return
+		}
 		buf := make([]byte, 16*1024)
 		for {
 			n, rerr := src.Read(buf)
@@ -248,12 +270,80 @@ func (p *egressProxy) handleConn(client net.Conn) {
 			}
 		}
 	}
-	go copyCapped(upstream, client)
-	go copyCapped(client, upstream)
+	go copyCapped(upstream, client, true)
+	go copyCapped(client, upstream, false)
 	<-done
+	if p.workflow {
+		p.workflowActive.Store(false)
+	}
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
+}
+
+// sealWorkflowTunnel requires the sole authenticated tunnel to be live. TLS1.3
+// negotiation and the enrolled pin have already been checked by CDP.
+func (p *egressProxy) sealWorkflowTunnel() bool {
+	p.sealMu.Lock()
+	defer p.sealMu.Unlock()
+	if p.tunnels.Load() < 1 || !p.workflowActive.Load() {
+		return false
+	}
+	p.workflowSealed.Store(true)
+	return true
+}
+
+func (p *egressProxy) workflowBound() bool {
+	return p.workflowSealed.Load() && p.workflowActive.Load() && p.workflow && p.tunnels.Load() >= 1
+}
+
+func (p *egressProxy) copyWorkflowRecords(dst, src net.Conn, clientToServer bool) {
+	for {
+		var hdr [5]byte
+		if _, err := io.ReadFull(src, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[3:]))
+		if hdr[1] != 3 || n == 0 || n > 18432 {
+			return
+		}
+		body := make([]byte, n)
+		if _, err := io.ReadFull(src, body); err != nil {
+			return
+		}
+		if clientToServer && hdr[0] == 22 && body[0] == 1 && !workflowClientHelloNoPSK(body) {
+			p.denied.Add(1)
+			return
+		}
+		if !p.accountBytes(int64(5 + n)) {
+			return
+		}
+		record := append(hdr[:], body...)
+		if hdr[0] == 23 {
+			// TLS1.3 encrypted application-data records (including
+			// encrypted handshake/alert traffic) require no seal lock.
+			if n, err := dst.Write(record); err != nil || n != len(record) {
+				return
+			}
+			continue
+		}
+		// No new cleartext handshake or other plaintext TLS record may
+		// cross after the verified TLS1.3 connection is sealed. Before
+		// seal, bound the write while synchronized with seal acquisition.
+		p.sealMu.Lock()
+		if p.workflowSealed.Load() {
+			p.sealMu.Unlock()
+			p.denied.Add(1)
+			return
+		}
+		_ = dst.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		written, err := dst.Write(record)
+		_ = dst.SetWriteDeadline(time.Time{})
+		p.sealMu.Unlock()
+		if err != nil || written != len(record) {
+			return
+		}
+	}
 }
 
 func (p *egressProxy) accountBytes(n int64) bool {
@@ -288,46 +378,78 @@ func readAndVerifyTLSClientHello(r io.Reader, expectedHost string) ([]byte, stri
 	return raw, sni, nil
 }
 
-func parseClientHelloSNI(msg []byte) (string, bool) {
+func clientHelloExtensions(msg []byte) ([]byte, bool) {
 	// Handshake header: 1 byte type (0x01 ClientHello) + 3 bytes length.
 	if len(msg) < 4 || msg[0] != 0x01 {
-		return "", false
+		return nil, false
 	}
 	hsLen := int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3])
 	if hsLen+4 > len(msg) || hsLen < 38 {
-		return "", false
+		return nil, false
 	}
 	b := msg[4 : 4+hsLen]
 	// ClientVersion (2 bytes) + Random (32 bytes)
 	clientVer := binary.BigEndian.Uint16(b[0:2])
 	if clientVer < 0x0303 {
-		return "", false
+		return nil, false
 	}
 	off := 34
 	if off >= len(b) {
-		return "", false
+		return nil, false
 	}
 	sessLen := int(b[off])
 	off += 1 + sessLen
 	if off+2 > len(b) {
-		return "", false
+		return nil, false
 	}
 	csLen := int(binary.BigEndian.Uint16(b[off : off+2]))
 	off += 2 + csLen
 	if off+1 > len(b) {
-		return "", false
+		return nil, false
 	}
 	compLen := int(b[off])
 	off += 1 + compLen
 	if off+2 > len(b) {
-		return "", false
+		return nil, false
 	}
 	extTotal := int(binary.BigEndian.Uint16(b[off : off+2]))
 	off += 2
 	if off+extTotal > len(b) {
+		return nil, false
+	}
+	return b[off : off+extTotal], true
+}
+
+// A fresh workflow must never present a prior TLS session's PSK or early-data
+// offer. TLS1.3-only negotiation is verified separately by Chromium before seal.
+func workflowClientHelloNoPSK(msg []byte) bool {
+	if len(msg) < 4 || (int(msg[1])<<16|int(msg[2])<<8|int(msg[3]))+4 != len(msg) {
+		return false
+	}
+	exts, ok := clientHelloExtensions(msg)
+	if !ok {
+		return false
+	}
+	for len(exts) != 0 {
+		if len(exts) < 4 {
+			return false
+		}
+		typ := binary.BigEndian.Uint16(exts[:2])
+		n := int(binary.BigEndian.Uint16(exts[2:4]))
+		exts = exts[4:]
+		if n > len(exts) || typ == 0x0029 || typ == 0x002a {
+			return false
+		}
+		exts = exts[n:]
+	}
+	return true
+}
+
+func parseClientHelloSNI(msg []byte) (string, bool) {
+	exts, ok := clientHelloExtensions(msg)
+	if !ok {
 		return "", false
 	}
-	exts := b[off : off+extTotal]
 	for len(exts) >= 4 {
 		extType := binary.BigEndian.Uint16(exts[0:2])
 		extLen := int(binary.BigEndian.Uint16(exts[2:4]))

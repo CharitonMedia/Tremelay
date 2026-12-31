@@ -28,19 +28,19 @@ const (
 	// They never carry the token, its digest, its length or its generation:
 	// an audit row is readable by anyone who can read the chain, and any of
 	// those is a verifier for a guessed token.
-	actionAgentTokenIssue    = "agent_token_issue"
-	actionAgentTokenRotate   = "agent_token_rotate"
-	actionAgentTokenRevoke   = "agent_token_revoke"
-	actionDaemonAuth         = "daemon_auth"
-	actionRemoteAuth         = "remote_auth"
-	actionDaemonReloadPubkey = "daemon_reload_pubkey"
-	actionGrantCreate        = "grant_create"
-	actionGrantRevoke        = "grant_revoke"
-	actionAuthorize          = "capability_authorize"
-	actionCapList            = "capability_list"
-	actionBroker             = "broker_http"
-	actionOAuthRefresh       = "oauth_refresh"
-	actionLocalAttest        = "local_attest"
+	actionAgentTokenIssue       = "agent_token_issue"
+	actionAgentTokenRotate      = "agent_token_rotate"
+	actionAgentTokenRevoke      = "agent_token_revoke"
+	actionDaemonAuth            = "daemon_auth"
+	actionRemoteAuth            = "remote_auth"
+	actionDaemonReloadPubkey    = "daemon_reload_pubkey"
+	actionGrantCreate           = "grant_create"
+	actionGrantRevoke           = "grant_revoke"
+	actionAuthorize             = "capability_authorize"
+	actionCapList               = "capability_list"
+	actionBroker                = "broker_http"
+	actionOAuthRefresh          = "oauth_refresh"
+	actionLocalAttest           = "local_attest"
 	actionSSHUserAuth           = "ssh_userauth"
 	actionTOTPGenerate          = "totp_generate"
 	actionDBQuery               = "db_query"
@@ -48,18 +48,21 @@ const (
 	actionBrowserTemplateCreate = "browser_template_create"
 	actionBrowserTemplateUpdate = "browser_template_update"
 	actionBrowserTemplateDelete = "browser_template_delete"
+	actionBrowserWorkflowCreate = "browser_workflow_create"
+	actionBrowserWorkflowUpdate = "browser_workflow_update"
+	actionBrowserWorkflowDelete = "browser_workflow_delete"
 	actionAgentCap              = "agent_capability"
-	actionNotify             = "notify"
-	actionContain            = "contain"
-	actionRespond            = "respond"
-	actionReplace            = "credential_replace"
-	actionRotate             = "credential_rotate"
-	actionLifecycle          = "credential_lifecycle"
-	actionHealth             = "health_assess"
-	actionRefresh            = "health_refresh"
-	actionHealthPolicy       = "health_policy"
-	actionHealthGet          = "health_get"
-	actionHealthList         = "health_list"
+	actionNotify                = "notify"
+	actionContain               = "contain"
+	actionRespond               = "respond"
+	actionReplace               = "credential_replace"
+	actionRotate                = "credential_rotate"
+	actionLifecycle             = "credential_lifecycle"
+	actionHealth                = "health_assess"
+	actionRefresh               = "health_refresh"
+	actionHealthPolicy          = "health_policy"
+	actionHealthGet             = "health_get"
+	actionHealthList            = "health_list"
 	// actionArchive records the owner moving the oldest rows to a file. It is
 	// a version-1 row: no field of it names what was archived. The cut is in
 	// the sealed document. See ADR 0029.
@@ -138,19 +141,19 @@ const (
 )
 
 type auditEvent struct {
-	V         int    `json:"v"`
-	Seq       uint64 `json:"seq"`
-	Time      string `json:"time"`
-	Action    string `json:"action"`
-	VaultID   string `json:"vault_id"`
-	CredID    string `json:"credential_id,omitempty"`
-	CredType  string `json:"credential_type,omitempty"`
-	Result    string `json:"result"`
-	AgentID   string `json:"agent_id,omitempty"`
-	GrantID   string `json:"grant_id,omitempty"`
-	Operation string `json:"operation,omitempty"`
-	Class     string `json:"class,omitempty"`
-	RefSeq    uint64 `json:"ref_seq,omitempty"`
+	V           int    `json:"v"`
+	Seq         uint64 `json:"seq"`
+	Time        string `json:"time"`
+	Action      string `json:"action"`
+	VaultID     string `json:"vault_id"`
+	CredID      string `json:"credential_id,omitempty"`
+	CredType    string `json:"credential_type,omitempty"`
+	Result      string `json:"result"`
+	AgentID     string `json:"agent_id,omitempty"`
+	GrantID     string `json:"grant_id,omitempty"`
+	Operation   string `json:"operation,omitempty"`
+	Class       string `json:"class,omitempty"`
+	RefSeq      uint64 `json:"ref_seq,omitempty"`
 	Reasons     string `json:"reasons,omitempty"`
 	CredGen     uint64 `json:"cred_gen,omitempty"`
 	StatementID string `json:"statement_id,omitempty"`
@@ -165,8 +168,8 @@ type auditEvent struct {
 	Decision     string `json:"decision,omitempty"`
 	ActorRole    string `json:"actor_role,omitempty"`
 	DelegationID string `json:"delegation_id,omitempty"`
-	Prev      string `json:"prev"`
-	Hash      string `json:"hash"`
+	Prev         string `json:"prev"`
+	Hash         string `json:"hash"`
 }
 
 // VerifyAudit checks the hash chain, then authenticates the encrypted
@@ -626,7 +629,7 @@ func knownAction(action string) bool {
 		actionAgentCreate, actionAgentTokenIssue, actionAgentTokenRotate, actionAgentTokenRevoke,
 		actionDaemonAuth, actionRemoteAuth, actionDaemonReloadPubkey, actionGrantCreate, actionGrantRevoke, actionAuthorize, actionCapList,
 		actionBroker, actionOAuthRefresh, actionLocalAttest, actionSSHUserAuth, actionTOTPGenerate, actionDBQuery, actionBrowserLogin,
-		actionBrowserTemplateCreate, actionBrowserTemplateUpdate, actionBrowserTemplateDelete, actionAgentCap, actionNotify, actionContain, actionRespond,
+		actionBrowserTemplateCreate, actionBrowserTemplateUpdate, actionBrowserTemplateDelete, actionBrowserWorkflowCreate, actionBrowserWorkflowUpdate, actionBrowserWorkflowDelete, actionAgentCap, actionNotify, actionContain, actionRespond,
 		actionReplace, actionRotate, actionLifecycle, actionHealth, actionRefresh, actionHealthPolicy,
 		actionHealthGet, actionHealthList, actionArchive, actionWitnessInit, actionWitnessReset:
 		return true
@@ -784,7 +787,7 @@ func validAuditShape(ev auditEvent) error {
 			totpOK := ev.Result == resultFailed && ev.Operation == OpTOTPGenerate && ev.CredType == CredTypeTOTP
 			oauthOK := ev.Result == resultFailed && ev.Operation == OpOAuthBroker && ev.CredType == CredTypeOAuth
 			dbOK := ev.Result == resultFailed && ev.Operation == OpDBQuery && ev.CredType == CredTypeDatabase
-			browserOK := ev.Result == resultFailed && ev.Operation == OpBrowserFormLogin && ev.CredType == CredTypePassword
+			browserOK := ev.Result == resultFailed && browserOperation(ev.Operation) && ev.CredType == CredTypePassword
 			if (!ed25519OK && !totpOK && !oauthOK && !dbOK && !browserOK) || ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" {
 				return ErrAudit
 			}
@@ -1066,7 +1069,7 @@ func validAgentCapAudit(ev auditEvent) error {
 			if ev.CredType != CredTypeDatabase {
 				return ErrAudit
 			}
-		case OpBrowserFormLogin:
+		case OpBrowserFormLogin, OpBrowserRead:
 			if ev.CredType != CredTypePassword {
 				return ErrAudit
 			}
@@ -1109,12 +1112,12 @@ func validTOTPGenerateAudit(ev auditEvent) error {
 // validBrowserLoginAudit keeps browser_login rows on fixed codes. URLs,
 // usernames, passwords, selectors, cookies, and page content are never fields.
 func validBrowserLoginAudit(ev auditEvent) error {
-	if stringsContainComma(ev.Operation) || (ev.Operation != "" && ev.Operation != OpBrowserFormLogin) {
+	if stringsContainComma(ev.Operation) || (ev.Operation != "" && !browserOperation(ev.Operation)) {
 		return ErrAudit
 	}
 	switch ev.Result {
 	case resultAllowed, resultCompleted, resultUpstreamError, resultFailed, resultDeniedAbuse:
-		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypePassword || ev.Operation != OpBrowserFormLogin {
+		if ev.AgentID == "" || ev.GrantID == "" || ev.CredID == "" || ev.CredType != CredTypePassword || !browserOperation(ev.Operation) {
 			return ErrAudit
 		}
 	case resultDenied:

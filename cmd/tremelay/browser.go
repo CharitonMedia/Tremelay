@@ -11,6 +11,9 @@ import (
 )
 
 func cmdBrowser(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) >= 2 && args[0] == "workflow" {
+		return cmdBrowserWorkflow(args[1:], getenv, stdin, stdout, stderr)
+	}
 	if len(args) < 2 || args[0] != "template" {
 		fmt.Fprintln(stderr, "unknown command")
 		return 2
@@ -169,5 +172,57 @@ func cmdBrowserTemplateDelete(args []string, getenv func(string) string, stdin i
 		}
 		_, err := fmt.Fprintln(stdout, *id)
 		return err
+	})
+}
+
+func cmdBrowserWorkflow(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	const usage = "browser workflow create|update|list|delete --path PATH --witness PATH [--id ID] [--definition JSON]"
+	if len(args) < 1 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	op := args[0]
+	if op != "create" && op != "update" && op != "list" && op != "delete" {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	fs := newHumanFlagSet("browser workflow " + op)
+	path := fs.String("path", "", "vault file")
+	witness := fs.String("witness", "", "witness file")
+	id := fs.String("id", "", "workflow ID")
+	definition := fs.String("definition", "", "JSON definition")
+	if err := parseHumanFlags(fs, usage, stderr, args[1:]); err != nil || fs.NArg() != 0 || *path == "" {
+		return 2
+	}
+	return withSession(*path, resolveWitness(*witness, getenv), getenv, stdin, stderr, &vault.Redactor{}, func(s *vault.Session) error {
+		switch op {
+		case "list":
+			if *id != "" || *definition != "" {
+				return s.RejectBrowserWorkflowChange(op)
+			}
+			v, e := s.ListBrowserWorkflows()
+			if e != nil {
+				return e
+			}
+			return json.NewEncoder(stdout).Encode(v)
+		case "delete":
+			if *id == "" || *definition != "" {
+				return s.RejectBrowserWorkflowChange(op)
+			}
+			return s.DeleteBrowserWorkflow(*id)
+		default:
+			if (op == "create") != (*id == "") || len(*definition) > 16384 {
+				return s.RejectBrowserWorkflowChange(op)
+			}
+			w, e := vault.ParseBrowserWorkflowDefinition([]byte(*definition))
+			if e != nil {
+				return s.RejectBrowserWorkflowChange(op)
+			}
+			v, e := s.SaveBrowserWorkflow(*id, w)
+			if e != nil {
+				return e
+			}
+			return json.NewEncoder(stdout).Encode(v)
+		}
 	})
 }

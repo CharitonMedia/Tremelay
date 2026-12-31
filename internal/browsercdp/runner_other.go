@@ -31,3 +31,8 @@ func RecoverOrphanedProfiles(string, uint32, map[string]bool) error {
 
 // MaybeRunNetnsBridge is a no-op on non-Linux platforms.
 func MaybeRunNetnsBridge() {}
+
+// RunRead fails closed on non-Linux platforms.
+func (*Runner) RunRead(context.Context, vault.BrowserRunRequest, func() error) (vault.BrowserRunResult, error) {
+	return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
+}

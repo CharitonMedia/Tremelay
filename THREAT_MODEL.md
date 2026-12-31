@@ -539,3 +539,28 @@ Remaining limits:
   actions already released or secrets copied by an owner prior to departure.
   Departing-owner offboarding requires explicit `--owner-grants=revoke|retain`,
   immediate passphrase/DEK rotation, and upstream rotation of exposed secrets.
+
+
+## Constrained browser read limits
+
+[ADR 0042](docs/adr/0042-browser-read-workflow.md) permits one separately
+granted post-login GET in witnessed schema-v1 Linux isolated local mode.
+Desktop, remote MCP and organizational v2 fail closed. The browser remains
+broker-owned; cookie/session data never leaves its isolated profile for agent
+use, and all browser process/profile cleanup precedes result handoff.
+Before credentials or authenticated read are transmitted, the broker requires
+the sole verified TLS 1.3 connection (including the optional configured SPKI
+pin). The independent proxy permanently denies replacement CONNECTs before
+upstream dial, PSK/early-data offers and post-seal plaintext handshakes.
+A connection loss before or during the workflow refuses further transmission
+rather than reconnecting or relying on post-wire certificate checks.
+Only human-enrolled exact same-origin GET and complete bounded HTTP 200
+document are accepted. Fixed, visible, unique element IDs are projected in
+an isolated world into closed booleans or enum constants; no raw text or partial
+result crosses the release boundary. Exact live grant/token/workflow/template
+authority is checked at each network/extraction boundary and immediately
+after witnessed completion before handoff. Revocation cannot recall previously
+transmitted network effects. Host/root, compromised browser, and hostile or
+XSS-compromised enrolled same-origin server code remain explicit trust limits:
+typed projection is not evidence the enrolled server is honest, nor a guarantee
+against all covert channels or semantic side effects of GET.

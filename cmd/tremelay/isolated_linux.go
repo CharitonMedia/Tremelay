@@ -730,7 +730,7 @@ func loadBrowserConfig(path string, brokerUID uint32, vaultPath string, isoCfg i
 	return bcfg, nil
 }
 
-func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath, browserConfigPath string, startLocked bool, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idle, lifetime time.Duration, alertCommand, configPath, browserConfigPath string, startLocked, enableBrowserRead bool, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(message string) int {
 		fmt.Fprintln(stderr, message)
 		return 1
@@ -834,6 +834,12 @@ func serveIsolatedDaemon(ctx context.Context, vaultPath, witnessPath string, idl
 	}
 	if browserRunner != nil {
 		if err := session.SetBrowserRunner(browserRunner, browserMaxConcurrent); err != nil {
+			session.Lock()
+			return fail(err.Error())
+		}
+	}
+	if enableBrowserRead {
+		if err := session.SetBrowserReadEnabled(true); err != nil {
 			session.Lock()
 			return fail(err.Error())
 		}

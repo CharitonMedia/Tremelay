@@ -100,7 +100,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay agent token issue --path PATH --agent ID --token-file PATH
   tremelay agent token rotate --path PATH --agent ID --token-file PATH
   tremelay agent token revoke --path PATH --agent ID
-  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID]
+  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID | --workflow ID]
   tremelay grant revoke --path PATH --id ID
   tremelay browser template create|update|list|delete --path PATH ... [--witness PATH]
   tremelay capability list --path PATH --agent ID
@@ -1034,6 +1034,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 	inject := fs.String("inject", "", "http_broker credential placement: "+strings.Join(vault.InjectionStyles(), ", "))
 	injectName := fs.String("inject-name", "", "http_broker header name, basic user, or query parameter name")
 	templateID := fs.String("template", "", "browser_form_login enrolled template id")
+	workflowID := fs.String("workflow", "", "browser_read enrolled workflow ID")
 	var ops opsFlag
 	fs.Var(&ops, "operation", "permitted operation")
 	var methods opsFlag
@@ -1071,7 +1072,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 			HTTPMethods:     methods,
 			HTTPInject:      *inject,
 			HTTPInjectName:  *injectName,
-			TemplateID:      *templateID,
+			TemplateID:      *templateID, WorkflowID: *workflowID,
 		})
 		if err != nil {
 			return err
@@ -1141,11 +1142,7 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 		if fs.NArg() != 0 || *agentID == "" {
 			return session.RejectCapabilityList(vault.ErrInvalid)
 		}
-		agent, err := session.Agent(*agentID)
-		if err != nil {
-			return err
-		}
-		caps, err := agent.Capabilities()
+		caps, err := session.HumanCapabilities(*agentID)
 		if err != nil {
 			return err
 		}
@@ -1167,6 +1164,13 @@ func cmdCapabilityList(args []string, getenv func(string) string, stdin io.Reade
 				SSHHostKey:      cap.SSHHostKey,
 				DBStatementID:   cap.DBStatementID,
 				DBStatementRev:  cap.DBStatementRev,
+			}
+			if cap.WorkflowID != "" {
+				view.WorkflowID = cap.WorkflowID
+				view.WorkflowRev = cap.WorkflowRev
+				view.TemplateID = cap.TemplateID
+				view.TemplateRev = cap.TemplateRev
+				view.BrowserCredGen = cap.BrowserCredGen
 			}
 			if err := enc.Encode(view); err != nil {
 				return errors.New("stdout write failed")
@@ -1226,6 +1230,11 @@ type capabilityEntry struct {
 	SSHHostKey      []byte     `json:"ssh_host_key,omitempty"`
 	DBStatementID   string     `json:"db_statement_id,omitempty"`
 	DBStatementRev  uint64     `json:"db_statement_rev,omitempty"`
+	WorkflowID      string     `json:"workflow_id,omitempty"`
+	WorkflowRev     uint64     `json:"workflow_rev,omitempty"`
+	TemplateID      string     `json:"template_id,omitempty"`
+	TemplateRev     uint64     `json:"template_rev,omitempty"`
+	BrowserCredGen  uint64     `json:"browser_cred_gen,omitempty"`
 }
 
 type opsFlag []string

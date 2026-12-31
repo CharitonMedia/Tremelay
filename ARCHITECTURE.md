@@ -272,8 +272,8 @@ mismatches fail closed, and grant/token authority is revalidated inside
 only a bounded receipt (`outcome`, `status_code`, `template_id`,
 `template_rev`, `submitted_at`) over TLV fields `35`–`38` / MCP after
 guaranteed browser teardown, orphan crash-recovery cleanup, and version-2
-`browser_login` audit + ADR 0034 witness finalization. Issue `#58` remains open
-for future constrained post-login operations. See
+`browser_login` audit + ADR 0034 witness finalization. Receipt-only login is
+separate from the independently granted ADR 0042 read operation. See
 [docs/browser-form-login.md](docs/browser-form-login.md).
 
 ## Multi-user organizations and local role-based custody
@@ -296,3 +296,27 @@ Audit version 7 attributes human and agent principals, organization ID, and
 delegation provenance atomically while keeping audit versions 1–6 frozen and
 retired ADR 0015 (M9a) state rejected. Non-Linux platforms fail closed with no
 silent fallback. See [docs/multi-user-organizations.md](docs/multi-user-organizations.md).
+
+
+## Constrained browser read workflow
+
+[ADR 0042](docs/adr/0042-browser-read-workflow.md) adds the separately opted-in
+`browser_read` operation solely to witnessed schema-v1 Linux isolated local
+brokers. The grant pins the credential generation, workflow revision and login
+template revision. It reuses the existing browser semaphore, process/IPC
+custody, network namespace, public-IP pinning and cleanup machinery; receipt-only
+login remains distinct. A read invocation admits exactly one authenticated
+CONNECT and verifies the initial TLS 1.3 connection and optional SPKI pin
+before the credential-bearing POST. The proxy refuses every replacement tunnel,
+PSK/early-data offer and new clear handshake after the connection is sealed.
+Both the POST and one exact same-origin GET require live reauthorization and
+the same sealed active transport; post-response connection IDs are corroborative,
+not authorization. The complete bounded HTTP 200 response must bind to a new
+top-level frame/loader before one fixed isolated-world projection. Only enrolled
+boolean/enum values and fixed metadata cross the agent boundary (4 KiB total),
+carried in capability TLV field 39 with a fixed JSON envelope. The existing
+versioned audit hash grammar records `browser_login` with operation
+`browser_read`, and separate `browser_workflow_create/update/delete` actions
+attribute atomic owner workflow mutations without storing projected values.
+Session cleanup, secret-free witnessed completion and final live authority check
+precede result handoff; no general browser session is exported.

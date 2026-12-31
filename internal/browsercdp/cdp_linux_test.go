@@ -44,7 +44,18 @@ func TestCDPEventOverflowTerminatesPendingCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer browserRead.Close()
-	cdp := newCDPPipeClient(fromBrowser, toBrowser)
+	egressClosed := make(chan struct{})
+	cdp := newCDPPipeClient(fromBrowser, toBrowser, func() {
+		// The egress shutdown callback must happen before closing either
+		// pipe, even on event overflow, which would detach Fetch.
+		if _, err := fromBrowser.Stat(); err != nil {
+			t.Error("CDP input closed before egress")
+		}
+		if _, err := toBrowser.Stat(); err != nil {
+			t.Error("CDP output closed before egress")
+		}
+		close(egressClosed)
+	})
 	defer cdp.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -65,6 +76,11 @@ func TestCDPEventOverflowTerminatesPendingCalls(t *testing.T) {
 	case <-cdp.done:
 	case <-ctx.Done():
 		t.Fatal("event overflow did not terminate CDP reader")
+	}
+	select {
+	case <-egressClosed:
+	default:
+		t.Fatal("event overflow lost monitor before egress closed")
 	}
 	if !cdp.overflow.Load() {
 		t.Fatal("terminal overflow cause was not recorded")
@@ -121,7 +137,7 @@ func TestNetnsBlocksDirectExternalEgress(t *testing.T) {
 			Mode:       netnsModeProbe,
 			EgressSock: sock,
 			ProbeAddr:  target,
-		}, nil, nil, nil)
+		}, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("launchIsolatedNetns(%s) failed: %v", target, err)
 		}
@@ -570,7 +586,7 @@ func TestNetnsBridgePassesFD3AndFD4ToNestedChild(t *testing.T) {
 		TargetUID:  os.Geteuid(),
 		TargetGID:  os.Getegid(),
 		DiagStderr: true,
-	}, toChildR, fromChildW, diagBuf)
+	}, toChildR, fromChildW, diagBuf, nil)
 	toChildR.Close()
 	fromChildW.Close()
 	if err != nil {
