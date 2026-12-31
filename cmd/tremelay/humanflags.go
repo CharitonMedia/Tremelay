@@ -26,10 +26,14 @@ const (
 	agentTokenIssueUsage     = "usage: tremelay agent token issue --path PATH --agent ID --token-file PATH"
 	agentTokenRotateUsage    = "usage: tremelay agent token rotate --path PATH --agent ID --token-file PATH"
 	agentTokenRevokeUsage    = "usage: tremelay agent token revoke --path PATH --agent ID"
-	grantCreateUsage         = "usage: tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]]"
-	grantRevokeUsage         = "usage: tremelay grant revoke --path PATH --id ID"
-	capabilityListUsage      = "usage: tremelay capability list --path PATH --agent ID"
-	capabilityAuthorizeUsage = "usage: tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE"
+	grantCreateUsage           = "usage: tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID]"
+	grantRevokeUsage           = "usage: tremelay grant revoke --path PATH --id ID"
+	capabilityListUsage        = "usage: tremelay capability list --path PATH --agent ID"
+	capabilityAuthorizeUsage   = "usage: tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE"
+	browserTemplateCreateUsage = "usage: tremelay browser template create --path PATH --label LABEL --login-url URL --action-url URL (--form-id ID | --form-name NAME) (--password-field-id ID | --password-field-name NAME) (--submit-id ID | --submit-name NAME) [--username USER (--username-field-id ID | --username-field-name NAME)] [--tls-pin-sha256 HEX] [--allow-subresources] [--success-status 200] [--success-element-id ID] [--witness PATH]"
+	browserTemplateUpdateUsage = "usage: tremelay browser template update --path PATH --id ID --label LABEL --login-url URL --action-url URL (--form-id ID | --form-name NAME) (--password-field-id ID | --password-field-name NAME) (--submit-id ID | --submit-name NAME) [--username USER (--username-field-id ID | --username-field-name NAME)] [--tls-pin-sha256 HEX] [--allow-subresources] [--success-status 200] [--success-element-id ID] [--witness PATH]"
+	browserTemplateListUsage   = "usage: tremelay browser template list --path PATH [--witness PATH]"
+	browserTemplateDeleteUsage = "usage: tremelay browser template delete --path PATH --id ID [--witness PATH]"
 )
 
 func newHumanFlagSet(name string) *flag.FlagSet {

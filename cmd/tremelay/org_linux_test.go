@@ -213,6 +213,15 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 		return cmd, stderr
 	}
 
+	// ADR 0040's prototype and ADR 0041 organizational mode are separate
+	// custody slices. Refuse feature flags on v2 before asking for a secret.
+	if _, errOut, err := runAsStdout(brokerA, brokerA, []string{"PATH=" + os.Getenv("PATH"), "HOME=/tmp"}, tremelayBin,
+		"daemon", "--vault", orgA.vaultPath, "--witness", orgA.witnessPath, "--mode", "isolated",
+		"--isolated-config", orgA.cfgPath, "--start-locked", "--enable-browser-login-prototype",
+		"--browser-config", "/nonexistent/browser.json"); err == nil || !strings.Contains(errOut, vault.ErrBrowserUnsupported.Error()) {
+		t.Fatalf("v2 browser prototype was not refused: %v %q", err, errOut)
+	}
+
 	// Start Org A in --start-locked mode and Org B unlocked.
 	cmdA, _ := startOrgBroker(orgA, true)
 	t.Cleanup(func() {

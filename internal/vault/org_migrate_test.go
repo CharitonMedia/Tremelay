@@ -169,3 +169,122 @@ func TestOrgDowngradeAndOldReaderRefusal(t *testing.T) {
 		t.Fatalf("downgraded format_version=1 opened: %v", err)
 	}
 }
+
+// Preserve v1 browser data and history through the combined document commit,
+// while refusing unintended browser authority in the organizational role matrix.
+func TestOrgMigrationPreservesDormantBrowserMetadata(t *testing.T) {
+	s, path, pass, ag, cred, tpl, grant, sentinel, _ := setupBrowserVault(t, true)
+	defer Wipe(ag.Token)
+	defer Wipe(sentinel)
+	witness := s.witness
+	s.Lock()
+	if _, err := MigrateToOrgWithWitness(path, witness, "Migrated Org", 3001, 3001, "owner", MigrateGrantsAttributeOwner, pass, nil); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("cannot retain unsupported browser authority: %v", err)
+	}
+	v1, err := UnlockWithWitness(path, witness, pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, isOrg := v1.OrgInfo(); isOrg {
+		t.Fatal("refused migration changed v1")
+	}
+	if _, err := v1.Put("new single user credential", "api_key", []byte("synthetic-"+randHex(t, 16)), PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := v1.GetBrowserTemplate(tpl.ID)
+	if err != nil || data.Revision != tpl.Revision || data.LoginURL != tpl.LoginURL {
+		t.Fatalf("v1 template lost across ordinary commit: %v", err)
+	}
+	v1.Lock()
+
+	if _, err := MigrateToOrgWithWitness(path, witness, "Migrated Org", 3001, 3001, "owner", MigrateGrantsRevoke, pass, nil); err != nil {
+		t.Fatal(err)
+	}
+	org, ownerRec, err := UnlockOrgForOwnerWithWitness(path, witness, 3001, pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := org.HumanByOSUID(ownerRec.OSUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(org.browserTemplates) != 1 || org.browserTemplates[0].ID != tpl.ID || org.browserTemplates[0].Revision != tpl.Revision {
+		t.Fatal("browser template metadata lost on migration")
+	}
+	rows, err := owner.ListGrants(ag.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != grant.ID || rows[0].TemplateID != tpl.ID || rows[0].TemplateRev != tpl.Revision || rows[0].RevokedAt == nil {
+		t.Fatalf("browser grant history not preserved and revoked: %v", err)
+	}
+	c, err := owner.GetCredential(cred.ID)
+	if err != nil || !sameSecret(c.Secret, sentinel) {
+		t.Fatal("credential lost on migration")
+	}
+	Wipe(c.Secret)
+	runner := &stubBrowserRunner{}
+	if err := org.SetBrowserRunner(runner, 1); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser runner allowed: %v", err)
+	}
+	if _, err := org.CreateBrowserTemplate(sampleBrowserTemplate()); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser create allowed: %v", err)
+	}
+	if _, err := org.UpdateBrowserTemplate(tpl.ID, sampleBrowserTemplate()); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser update allowed: %v", err)
+	}
+	if err := org.DeleteBrowserTemplate(tpl.ID); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser delete allowed: %v", err)
+	}
+	if _, err := org.ListBrowserTemplates(); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser list allowed: %v", err)
+	}
+	if _, err := org.GetBrowserTemplate(tpl.ID); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser get allowed: %v", err)
+	}
+	newAgent, err := owner.CreateAgent("org-agent", 2002, 2002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Wipe(newAgent.Token)
+	if _, err := owner.IssueGrant(GrantSpec{
+		AgentID: newAgent.ID, CredentialID: cred.ID, Operations: []string{OpBrowserFormLogin},
+		Resource: tpl.LoginURL, TemplateID: tpl.ID, ExpiresAt: time.Now().Add(time.Hour).UTC(),
+	}, ""); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser grant allowed: %v", err)
+	}
+	principal, err := org.AuthenticateBoundAgentToken(context.Background(), newAgent.ID, newAgent.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := principal.BrokerBrowserLogin(context.Background(), BrowserLoginRequest{CredentialID: cred.ID, Resource: tpl.LoginURL}); !errors.Is(err, ErrBrowserUnsupported) {
+		t.Fatalf("org browser invocation allowed: %v", err)
+	}
+	if runner.calls.Load() != 0 {
+		t.Fatal("unsupported org invocation reached runner")
+	}
+	gm, err := owner.EnrollMember(OrgMemberSpec{Label: "gm", OSUID: 3002, OSGID: 3002, Roles: []string{RoleGrantManager}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.CreateDelegation(OrgDelegationSpec{MemberID: gm.HumanID, CredentialIDs: []string{cred.ID}, Operations: []string{OpBrowserFormLogin}, MaxGrantTTL: time.Hour, ExpiresAt: time.Now().Add(2 * time.Hour).UTC()}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("org browser delegation allowed: %v", err)
+	}
+	org.Lock()
+	// Denied unlock must not drop the dormant metadata from its audit reseal.
+	if _, _, err := UnlockOrgForOwnerWithWitness(path, witness, 3002, pass, nil); !errors.Is(err, ErrDeniedRole) {
+		t.Fatalf("non-owner unlocked migrated vault: %v", err)
+	}
+	reopened, _, err := UnlockOrgForOwnerWithWitness(path, witness, 3001, pass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Lock()
+	if len(reopened.browserTemplates) != 1 || reopened.browserTemplates[0].ID != tpl.ID {
+		t.Fatal("browser template metadata lost during org mutation or denied unlock")
+	}
+	finalOwner, err := reopened.HumanByOSUID(3001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := finalOwner.VerifyAuditInSession(); err != nil {
+		t.Fatal(err)
+	}
+}

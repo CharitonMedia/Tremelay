@@ -29,6 +29,16 @@ independent broker processes, keys, vaults, witnesses, and socket trees.
 Non-owner members and agents **never** receive the vault passphrase, DEK, or
 read/write access to vault, witness, or broker configuration files.
 
+### Browser prototype boundary
+
+The separate ADR 0040 browser-form prototype remains available only in
+single-user Linux isolated mode. Organizational brokers reject the browser
+prototype flags and template/agent operations rather than implicitly granting
+new human roles. Migration preserves existing encrypted browser template
+metadata. If a single-user vault has an active browser-form grant, migration
+rejects `--existing-grants=attribute-owner`; explicitly choosing `revoke`
+allows migration without carrying unsupported active browser authority into v2.
+
 ### Bounded admission
 
 Human connections remain capped at 32 globally and four per kernel-verified UID.

@@ -249,6 +249,9 @@ func TestNoGetSecretMethod(t *testing.T) {
 	if _, ok := sessionType.MethodByName("QueryDatabase"); ok {
 		t.Fatal("human session exports database brokering")
 	}
+	if _, ok := sessionType.MethodByName("BrokerBrowserLogin"); ok {
+		t.Fatal("human session exports browser form login")
+	}
 	for _, typ := range []reflect.Type{sessionType, reflect.TypeOf(&AgentPrincipal{})} {
 		for i := 0; i < typ.NumMethod(); i++ {
 			name := strings.ToLower(typ.Method(i).Name)
@@ -258,7 +261,7 @@ func TestNoGetSecretMethod(t *testing.T) {
 		}
 	}
 	typ := reflect.TypeOf(&AgentPrincipal{})
-	if typ.NumMethod() != 10 {
+	if typ.NumMethod() != 11 {
 		t.Fatalf("agent method count %d", typ.NumMethod())
 	}
 	for i := 0; i < typ.NumMethod(); i++ {
@@ -477,6 +480,55 @@ func TestNoGetSecretMethod(t *testing.T) {
 					}
 				case "Columns", "Rows":
 					if f.Type.Kind() != reflect.Slice {
+						t.Fatal(f.Name)
+					}
+				default:
+					t.Fatal(f.Name)
+				}
+			}
+		case "BrokerBrowserLogin":
+			if m.Type.NumIn() != 3 || m.Type.NumOut() != 2 {
+				t.Fatalf("BrokerBrowserLogin signature in %d out %d", m.Type.NumIn(), m.Type.NumOut())
+			}
+			if m.Type.In(1) != reflect.TypeOf((*context.Context)(nil)).Elem() {
+				t.Fatalf("browser login arg 1 %s", m.Type.In(1))
+			}
+			req := m.Type.In(2)
+			if req != reflect.TypeOf(BrowserLoginRequest{}) || req.NumField() != 2 {
+				t.Fatalf("browser login request %s", req)
+			}
+			for j := 0; j < req.NumField(); j++ {
+				f := req.Field(j)
+				if f.Type.Kind() != reflect.String {
+					t.Fatal(f.Name)
+				}
+				switch f.Name {
+				case "CredentialID", "Resource":
+				default:
+					t.Fatal(f.Name)
+				}
+			}
+			resp := m.Type.Out(0)
+			if resp != reflect.TypeOf(BrowserLoginReceipt{}) || resp.NumField() != 5 {
+				t.Fatalf("browser login receipt %s", resp)
+			}
+			for j := 0; j < resp.NumField(); j++ {
+				f := resp.Field(j)
+				switch f.Name {
+				case "Outcome", "TemplateID":
+					if f.Type.Kind() != reflect.String {
+						t.Fatal(f.Name)
+					}
+				case "StatusCode":
+					if f.Type.Kind() != reflect.Int {
+						t.Fatal(f.Name)
+					}
+				case "TemplateRev":
+					if f.Type.Kind() != reflect.Uint64 {
+						t.Fatal(f.Name)
+					}
+				case "SubmittedAt":
+					if f.Type != reflect.TypeOf(time.Time{}) {
 						t.Fatal(f.Name)
 					}
 				default:

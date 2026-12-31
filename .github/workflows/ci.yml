@@ -32,6 +32,15 @@ jobs:
           if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && ! command -v initdb >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y postgresql
           fi
+      - name: Prepare Linux userns and browser binary custody for isolated browser tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo chown root:root /opt /opt/google /opt/google/chrome 2>/dev/null || true
+          sudo chmod 0755 /opt /opt/google /opt/google/chrome 2>/dev/null || true
+          sudo chmod go-w /opt/google/chrome/chrome /opt/google/chrome/google-chrome 2>/dev/null || true
+          ls -ld /opt /opt/google /opt/google/chrome /opt/google/chrome/chrome 2>/dev/null || true
+          /opt/google/chrome/chrome --version 2>/dev/null || google-chrome --version 2>/dev/null || true
       # internal/vault can take ~10m on windows-latest; the default is 10m.
       - run: go test -timeout 20m ./...
         env:
@@ -45,6 +54,12 @@ jobs:
       - name: Remote MCP real network-namespace integration tests (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: sudo env PATH="$PATH" GOTOOLCHAIN="$GOTOOLCHAIN" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE=/tmp/tremelay-root-gocache TREMELAY_REQUIRE_REAL_REMOTE_MCP_TESTS=1 go test -buildvcs=false -v -count=1 -run TestRemoteMCPRealNetNSIntegration ./cmd/tremelay
+      - name: Controlled browser form submission real Chromium & OS-isolation tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools
+          TREMELAY_REQUIRE_REAL_BROWSER_TESTS=1 go test -race -v -count=1 -timeout 10m ./internal/browsercdp
+          sudo env PATH="$PATH" GOTOOLCHAIN="$GOTOOLCHAIN" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE=/tmp/tremelay-root-gocache TREMELAY_REQUIRE_REAL_BROWSER_TESTS=1 go test -buildvcs=false -v -count=1 -run TestBrowserLoginRealOSIsolation ./cmd/tremelay
       - run: go vet ./...
       - run: cd tools && go test ./...
       - run: cd tools && go vet ./...
@@ -61,6 +76,12 @@ jobs:
           if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && ! command -v initdb >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y postgresql
           fi
+      - name: Prepare Linux userns and browser binary custody for isolated browser tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo chown root:root /opt /opt/google /opt/google/chrome 2>/dev/null || true
+          sudo chmod 0755 /opt /opt/google /opt/google/chrome 2>/dev/null || true
+          sudo chmod go-w /opt/google/chrome/chrome /opt/google/chrome/google-chrome 2>/dev/null || true
       - run: TREMELAY_REQUIRE_REAL_PG_TESTS=1 go test -race ./...
 
   vuln:

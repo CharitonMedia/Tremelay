@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--start-locked]"
+	daemonUsage = "usage: tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--enable-browser-login-prototype --browser-config /absolute/path] [--start-locked]"
 	lockUsage   = "usage: tremelay lock"
 
 	// The handshake is one bounded line. Its only verbs are agent token
@@ -118,8 +118,14 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	mode := fs.String("mode", daemonModeDesktop, "daemon mode: desktop or isolated")
 	isolatedCfg := fs.String("isolated-config", "", "absolute path to isolated broker peer-mapping config")
 	startLocked := fs.Bool("start-locked", false, "start organizational isolated broker locked until an enrolled owner unlocks it")
+	enableBrowser := fs.Bool("enable-browser-login-prototype", false, "enable experimental Linux isolated browser_form_login prototype")
+	browserCfg := fs.String("browser-config", "", "absolute path to isolated browser login config")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *path == "" ||
 		*idle < minIdleTimeout || *idle > maxIdleTimeout || *lifetime < minIdleTimeout || *lifetime > defaultUnlockLifetime {
+		fmt.Fprintln(stderr, daemonUsage)
+		return 2
+	}
+	if *enableBrowser != (*browserCfg != "") {
 		fmt.Fprintln(stderr, daemonUsage)
 		return 2
 	}
@@ -128,6 +134,10 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 		if *isolatedCfg != "" || *startLocked {
 			fmt.Fprintln(stderr, daemonUsage)
 			return 2
+		}
+		if *enableBrowser {
+			fmt.Fprintln(stderr, vault.ErrBrowserUnsupported.Error())
+			return 1
 		}
 	case daemonModeIsolated:
 		if *isolatedCfg == "" {
@@ -150,7 +160,7 @@ func cmdDaemon(args []string, getenv func(string) string, stdin io.Reader, stdou
 	defer stop()
 	witnessPath := resolveWitness(*witness, getenv)
 	if *mode == daemonModeIsolated {
-		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, *startLocked, getenv, stdin, stdout, stderr)
+		return serveIsolatedDaemon(ctx, *path, witnessPath, *idle, *lifetime, *alert, *isolatedCfg, *browserCfg, *startLocked, getenv, stdin, stdout, stderr)
 	}
 	return serveDaemonWithOptions(ctx, *path, witnessPath, *idle, *lifetime, *alert, getenv, stdin, stdout, stderr)
 }

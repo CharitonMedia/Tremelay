@@ -405,17 +405,17 @@ func baseClass(ev auditEvent) Classification {
 	case resultDeniedDestructive:
 		return Classification{Class: ClassDestructive, Severity: SeverityHigh}
 	case resultDeniedRevoked, resultDeniedAuthority:
-		if ev.Action == actionBroker || ev.Action == actionAuthorize || ev.Action == actionLocalAttest || ev.Action == actionSSHUserAuth || ev.Action == actionTOTPGenerate {
+		if ev.Action == actionBroker || ev.Action == actionAuthorize || ev.Action == actionLocalAttest || ev.Action == actionSSHUserAuth || ev.Action == actionTOTPGenerate || ev.Action == actionBrowserLogin {
 			return Classification{Class: ClassReplay, Severity: SeverityHigh}
 		}
 		return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
 	case resultDeniedKey:
 		return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
 	case resultFailed:
-		// Notify rows are classified above. A failed attestation or TOTP
-		// generation is an ordinary non-completion. It is not audit tampering
-		// and it does not enter the broker denial lookback.
-		if ev.Action == actionLocalAttest || ev.Action == actionAuthorize || ev.Action == actionSSHUserAuth || ev.Action == actionTOTPGenerate {
+		// Notify rows are classified above. A failed attestation, TOTP, or
+		// browser login is an ordinary non-completion. It is not audit
+		// tampering and does not enter the broker denial lookback.
+		if ev.Action == actionLocalAttest || ev.Action == actionAuthorize || ev.Action == actionSSHUserAuth || ev.Action == actionTOTPGenerate || ev.Action == actionBrowserLogin {
 			return Classification{Class: ClassExpectedDenial, Severity: SeverityLow}
 		}
 		return Classification{Class: ClassAuditTamper, Severity: SeverityCritical}

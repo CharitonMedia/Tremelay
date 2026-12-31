@@ -29,6 +29,13 @@ func capEntryScopeOK(op, resource, keyID string) bool {
 		_, _, ok := parseDBResource(resource)
 		return keyID == "" && ok
 	}
+	if op == OpBrowserFormLogin {
+		if keyID != "" {
+			return false
+		}
+		_, _, _, err := canonicalBrowserHTTPSURL(resource)
+		return err == nil
+	}
 	if keyID != "" {
 		return false
 	}
@@ -63,6 +70,14 @@ func (s *Session) capGrantSupported(g grantRecord) bool {
 	if op == OpDBQuery {
 		c, ok := s.credByID(g.CredentialID)
 		return dbGrantShape(g) && ok && c.Type == CredTypeDatabase
+	}
+	if op == OpBrowserFormLogin {
+		if s.org != nil {
+			return false
+		}
+		c, ok := s.credByID(g.CredentialID)
+		_, _, _, uerr := canonicalBrowserHTTPSURL(g.Resource)
+		return browserGrantShape(g) && uerr == nil && ok && c.Type == CredTypePassword
 	}
 	if op == OpHTTPBroker && !brokerGrantShape(g) {
 		return false

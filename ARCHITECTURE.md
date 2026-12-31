@@ -249,6 +249,33 @@ audit rows). Only the existing three fixed agent capability tools
 non-Linux platforms fail closed. See [docs/remote-mcp.md](docs/remote-mcp.md)
 for provisioning, rotation, revocation, and recovery.
 
+## Controlled browser form credential submission (experimental prototype)
+
+[ADR 0040](docs/adr/0040-browser-form-credential-submission.md) adds an opt-in,
+feature-flagged Linux isolated prototype (`--enable-browser-login-prototype
+--browser-config PATH` under [ADR 0033](docs/adr/0033-isolated-broker-mode.md))
+for the `browser_form_login` grant operation (`internal/vault/browser.go`,
+`internal/browsercdp`). Human operators enroll versioned login templates
+(`tremelay browser template create|update|list|delete`) stored encrypted in the
+vault and issue grants pinned to `(credential_id, credGen, template_id,
+template_rev)`. Each invocation spawns a security-patched Chromium/Chrome
+binary (`>= 158`, sandbox enabled, `--headless=new`) inside a fresh Linux
+`CLONE_NEWUSER | CLONE_NEWNET` namespace with zero external network interfaces,
+controlled exclusively over anonymous `--remote-debugging-pipe` FDs (zero TCP
+or Unix debugging ports) and an independent broker-owned `AF_UNIX` CONNECT
+egress proxy enforcing per-invocation 256-bit auth, single-origin allowlist,
+TLS SNI checks, and pre-validated public-IP pinning with zero new Go
+dependencies. Focus/DOM mutation races, overlays, iframes, `<base>` tags,
+`3xx` redirects, `> 1 MiB` individual responses, and optional SPKI pin
+mismatches fail closed, and grant/token authority is revalidated inside
+`Fetch.requestPaused` before releasing the single `POST`. The agent receives
+only a bounded receipt (`outcome`, `status_code`, `template_id`,
+`template_rev`, `submitted_at`) over TLV fields `35`–`38` / MCP after
+guaranteed browser teardown, orphan crash-recovery cleanup, and version-2
+`browser_login` audit + ADR 0034 witness finalization. Issue `#58` remains open
+for future constrained post-login operations. See
+[docs/browser-form-login.md](docs/browser-form-login.md).
+
 ## Multi-user organizations and local role-based custody
 
 [ADR 0041](docs/adr/0041-multi-user-organizations.md) adds opt-in Linux-only

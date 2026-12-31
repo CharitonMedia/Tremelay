@@ -13,10 +13,14 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/CharitonMedia/Tremelay/internal/browsercdp"
 	"github.com/CharitonMedia/Tremelay/internal/vault"
 )
 
 func main() {
+	// Must run before hardenProcess/CLI parsing when re-execed inside Linux
+	// CLONE_NEWUSER|CLONE_NEWNET as the isolated browser network bridge (ADR 0040).
+	browsercdp.MaybeRunNetnsBridge()
 	if err := hardenProcess(); err != nil {
 		// Not fatal: a sandbox that forbids the call should not make the
 		// tool unusable. It is said once, in fixed words.
@@ -45,6 +49,8 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 		return cmdAgent(args[1:], getenv, stdin, stdout, stderr)
 	case "grant":
 		return cmdGrant(args[1:], getenv, stdin, stdout, stderr)
+	case "browser":
+		return cmdBrowser(args[1:], getenv, stdin, stdout, stderr)
 	case "capability":
 		return cmdCapability(args[1:], getenv, stdin, stdout, stderr)
 	case "audit":
@@ -94,11 +100,12 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay agent token issue --path PATH --agent ID --token-file PATH
   tremelay agent token rotate --path PATH --agent ID --token-file PATH
   tremelay agent token revoke --path PATH --agent ID
-  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]]
+  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID]
   tremelay grant revoke --path PATH --id ID
+  tremelay browser template create|update|list|delete --path PATH ... [--witness PATH]
   tremelay capability list --path PATH --agent ID
   tremelay capability authorize --path PATH --agent ID --credential ID --operation OP --resource SCOPE
-  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--start-locked]
+  tremelay daemon --vault PATH [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path] [--mode desktop|isolated] [--isolated-config /absolute/path] [--enable-browser-login-prototype --browser-config /absolute/path] [--start-locked]
   tremelay org <create|migrate|unlock|lock|status|member|delegation|credential|agent|grant|audit|backup> ...
   tremelay remote-mcp serve --vault PATH --remote-config /absolute/path [--witness PATH] [--idle-timeout 1h] [--max-unlock-time 24h] [--alert-command /absolute/path]
   tremelay mcp --daemon --token-file PATH [--daemon-socket /absolute/path] [--broker-uid UID]
@@ -619,15 +626,15 @@ func parseOptionalDuration(s string) (*time.Duration, error) {
 }
 
 type listEntry struct {
-	ID            string     `json:"id"`
-	Label         string     `json:"label"`
-	Type          string     `json:"type"`
-	State         string     `json:"state"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	ReviewDueAt   *time.Time `json:"review_due_at,omitempty"`
-	RotationDueAt *time.Time `json:"rotation_due_at,omitempty"`
+	ID            string              `json:"id"`
+	Label         string              `json:"label"`
+	Type          string              `json:"type"`
+	State         string              `json:"state"`
+	CreatedAt     time.Time           `json:"created_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
+	ExpiresAt     *time.Time          `json:"expires_at,omitempty"`
+	ReviewDueAt   *time.Time          `json:"review_due_at,omitempty"`
+	RotationDueAt *time.Time          `json:"rotation_due_at,omitempty"`
 	RotationEvery string              `json:"rotation_every"`
 	ReviewEvery   string              `json:"review_every"`
 	Rotation      *vault.RotationInfo `json:"rotation,omitempty"`
@@ -1026,6 +1033,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 	sshHost := fs.String("ssh-host-key", "", "hex ssh-ed25519 host public key blob for ssh_userauth")
 	inject := fs.String("inject", "", "http_broker credential placement: "+strings.Join(vault.InjectionStyles(), ", "))
 	injectName := fs.String("inject-name", "", "http_broker header name, basic user, or query parameter name")
+	templateID := fs.String("template", "", "browser_form_login enrolled template id")
 	var ops opsFlag
 	fs.Var(&ops, "operation", "permitted operation")
 	var methods opsFlag
@@ -1063,6 +1071,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 			HTTPMethods:     methods,
 			HTTPInject:      *inject,
 			HTTPInjectName:  *injectName,
+			TemplateID:      *templateID,
 		})
 		if err != nil {
 			return err
