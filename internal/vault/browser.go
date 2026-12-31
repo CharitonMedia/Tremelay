@@ -104,6 +104,7 @@ type BrowserLoginReceipt struct {
 // DialContext, when non-nil (tests only), dials the validated pinned IP:port.
 type BrowserRunRequest struct {
 	Template     BrowserLoginTemplate
+	Workflow     *BrowserWorkflow
 	ApprovedHost string
 	ApprovedPort string
 	PinnedIP     net.IP
@@ -116,6 +117,7 @@ type BrowserRunResult struct {
 	Outcome    string
 	StatusCode int
 	AuditCode  string
+	ReadFields map[string]any
 }
 
 // BrowserRunner executes one isolated browser form login outside Session.mu.
