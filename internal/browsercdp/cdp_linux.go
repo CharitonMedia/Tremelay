@@ -150,7 +150,7 @@ func (r *Runner) createProfile(profileDir string) error {
 }
 
 // RunLogin executes the 6-stage lockstep browser login defined in ADR 0040.
-func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (vault.BrowserRunResult, error) {
+func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, revalidate func() error) (result vault.BrowserRunResult, runErr error) {
 	if r == nil {
 		return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
 	}
@@ -200,6 +200,13 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 			_ = pipeClient.call(closeCtx, "", "Browser.close", nil, nil)
 			closeCancel()
 			pipeClient.close()
+			// No successful receipt if monitoring lost any event, including
+			// a race with the final response or teardown.
+			<-pipeClient.done
+			if pipeClient.overflow.Load() {
+				result = vault.BrowserRunResult{AuditCode: "upstream_error"}
+				runErr = vault.ErrBrowserUpstream
+			}
 		}
 		if killTree != nil {
 			killTree()
@@ -588,6 +595,9 @@ func (r *Runner) driveCDP(
 	}
 
 	getAbort := func() (string, error) {
+		if cdp.overflow.Load() {
+			return "upstream_error", vault.ErrBrowserUpstream
+		}
 		stMu.Lock()
 		defer stMu.Unlock()
 		return abortAuditCode, abortErr
@@ -604,6 +614,9 @@ func (r *Runner) driveCDP(
 		for {
 			select {
 			case <-evCtx.Done():
+				return
+			case <-cdp.done:
+				triggerAbort("upstream_error", vault.ErrBrowserUpstream)
 				return
 			case ev, ok := <-cdp.events:
 				if !ok {
@@ -1300,6 +1313,9 @@ func (r *Runner) driveCDP(
 			outcome = vault.BrowserOutcomeRejected
 		}
 	}
+	if code, aerr := getAbort(); aerr != nil {
+		return vault.BrowserRunResult{AuditCode: code}, aerr
+	}
 	return vault.BrowserRunResult{
 		Outcome:    outcome,
 		StatusCode: status,
@@ -1685,12 +1701,13 @@ type cdpPipeClient struct {
 	w      *os.File
 	events chan cdpEvent
 
-	wMu     sync.Mutex
-	mu      sync.Mutex
-	nextID  atomic.Int64
-	pending map[int64]chan cdpReply
-	closed  bool
-	done    chan struct{}
+	wMu      sync.Mutex
+	mu       sync.Mutex
+	nextID   atomic.Int64
+	pending  map[int64]chan cdpReply
+	closed   bool
+	overflow atomic.Bool // terminal: security-relevant event delivery was incomplete
+	done     chan struct{}
 }
 
 func newCDPPipeClient(r, w *os.File) *cdpPipeClient {
@@ -1747,14 +1764,14 @@ func (c *cdpPipeClient) readLoop() {
 		if len(raw) > 0 && raw[len(raw)-1] == 0 {
 			raw = raw[:len(raw)-1]
 		}
-		if len(raw) > 0 {
-			c.dispatch(raw)
+		if len(raw) > 0 && !c.dispatch(raw) {
+			return
 		}
 		frame.Reset()
 	}
 }
 
-func (c *cdpPipeClient) dispatch(raw []byte) {
+func (c *cdpPipeClient) dispatch(raw []byte) bool {
 	var env struct {
 		ID        int64           `json:"id"`
 		SessionID string          `json:"sessionId"`
@@ -1767,7 +1784,7 @@ func (c *cdpPipeClient) dispatch(raw []byte) {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return
+		return true
 	}
 	if env.ID > 0 {
 		c.mu.Lock()
@@ -1783,14 +1800,19 @@ func (c *cdpPipeClient) dispatch(raw []byte) {
 			}
 			ch <- cdpReply{Result: env.Result, Err: rerr}
 		}
-		return
+		return true
 	}
 	if env.Method != "" {
 		select {
 		case c.events <- cdpEvent{SessionID: env.SessionID, Method: env.Method, Params: env.Params}:
 		default:
+			// Never block the read loop: pending commands may need its
+			// replies. Stop instead of continuing without security events.
+			c.overflow.Store(true)
+			return false
 		}
 	}
+	return true
 }
 
 func (c *cdpPipeClient) call(ctx context.Context, sessionID, method string, params any, out any) error {

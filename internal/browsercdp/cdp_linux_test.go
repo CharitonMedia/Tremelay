@@ -32,6 +32,56 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestCDPEventOverflowTerminatesPendingCalls(t *testing.T) {
+	fromBrowser, browserWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browserWrite.Close()
+	browserRead, toBrowser, err := os.Pipe()
+	if err != nil {
+		fromBrowser.Close()
+		t.Fatal(err)
+	}
+	defer browserRead.Close()
+	cdp := newCDPPipeClient(fromBrowser, toBrowser)
+	defer cdp.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	callDone := make(chan error, 1)
+	go func() { callDone <- cdp.call(ctx, "", "Network.enable", nil, nil) }()
+	// Observe the outbound request, ensuring a real command waits for a reply.
+	if _, err := bufio.NewReader(browserRead).ReadString(0); err != nil {
+		t.Fatal(err)
+	}
+	// Never drain events. The first event beyond capacity must terminate the
+	// read loop instead of silently dropping a security-relevant event.
+	for i := 0; i <= cap(cdp.events); i++ {
+		if _, err := browserWrite.WriteString(`{"method":"Network.dataReceived","params":{"requestId":"fixture","dataLength":65536}}` + "\x00"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-cdp.done:
+	case <-ctx.Done():
+		t.Fatal("event overflow did not terminate CDP reader")
+	}
+	if !cdp.overflow.Load() {
+		t.Fatal("terminal overflow cause was not recorded")
+	}
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("pending command succeeded after event loss")
+		}
+	case <-ctx.Done():
+		t.Fatal("pending command was not released on overflow")
+	}
+	if err := cdp.call(ctx, "", "Fetch.continueRequest", nil, nil); err == nil {
+		t.Fatal("terminal CDP client still accepts commands")
+	}
+}
+
 func TestNetnsBlocksDirectExternalEgress(t *testing.T) {
 	// Start a real TCP listener in the host network namespace AND an AF_UNIX socket.
 	hostLn, err := net.Listen("tcp4", "127.0.0.1:0")

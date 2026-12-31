@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -58,26 +57,26 @@ var (
 // inside the encrypted vault document. Every update monotonically increments
 // Revision, invalidating grants pinned to earlier revisions.
 type BrowserLoginTemplate struct {
-	ID                         string `json:"id"`
-	Revision                   uint64 `json:"revision"`
-	Label                      string `json:"label"`
-	LoginURL                   string `json:"login_url"`
-	ActionURL                  string `json:"action_url"`
-	Method                     string `json:"method"`
-	Enctype                    string `json:"enctype"`
-	FormID                     string `json:"form_id,omitempty"`
-	FormName                   string `json:"form_name,omitempty"`
-	Username                   string `json:"username,omitempty"`
-	UsernameFieldID            string `json:"username_field_id,omitempty"`
-	UsernameFieldName          string `json:"username_field_name,omitempty"`
-	PasswordFieldID            string `json:"password_field_id,omitempty"`
-	PasswordFieldName          string `json:"password_field_name,omitempty"`
-	SubmitControlID            string `json:"submit_control_id,omitempty"`
-	SubmitControlName          string `json:"submit_control_name,omitempty"`
-	TLSPinSHA256               string `json:"tls_pin_sha256,omitempty"`
-	AllowSameOriginSubresources bool  `json:"allow_same_origin_subresources,omitempty"`
-	SuccessStatus              []int  `json:"success_status"`
-	SuccessElementID           string `json:"success_element_id,omitempty"`
+	ID                          string `json:"id"`
+	Revision                    uint64 `json:"revision"`
+	Label                       string `json:"label"`
+	LoginURL                    string `json:"login_url"`
+	ActionURL                   string `json:"action_url"`
+	Method                      string `json:"method"`
+	Enctype                     string `json:"enctype"`
+	FormID                      string `json:"form_id,omitempty"`
+	FormName                    string `json:"form_name,omitempty"`
+	Username                    string `json:"username,omitempty"`
+	UsernameFieldID             string `json:"username_field_id,omitempty"`
+	UsernameFieldName           string `json:"username_field_name,omitempty"`
+	PasswordFieldID             string `json:"password_field_id,omitempty"`
+	PasswordFieldName           string `json:"password_field_name,omitempty"`
+	SubmitControlID             string `json:"submit_control_id,omitempty"`
+	SubmitControlName           string `json:"submit_control_name,omitempty"`
+	TLSPinSHA256                string `json:"tls_pin_sha256,omitempty"`
+	AllowSameOriginSubresources bool   `json:"allow_same_origin_subresources,omitempty"`
+	SuccessStatus               []int  `json:"success_status"`
+	SuccessElementID            string `json:"success_element_id,omitempty"`
 }
 
 // BrowserLoginRequest is one agent-facing call to execute a bound browser login.
@@ -302,11 +301,11 @@ func validBrowserIdent(s string) bool {
 }
 
 func validBrowserUsername(s string) bool {
-	if len(s) > maxBrowserUsernameLen || !utf8.ValidString(s) {
+	if len(s) > maxBrowserUsernameLen {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+		if s[i] < 0x20 || s[i] > 0x7e {
 			return false
 		}
 	}

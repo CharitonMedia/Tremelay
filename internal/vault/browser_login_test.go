@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,18 +49,18 @@ func syntheticSentinel(t *testing.T) []byte {
 
 func sampleBrowserTemplate() BrowserLoginTemplate {
 	return BrowserLoginTemplate{
-		Label:             "portal-login",
-		LoginURL:          "https://login.trusted.example/signin",
-		ActionURL:         "https://login.trusted.example/session",
-		Method:            "POST",
-		Enctype:           BrowserLoginEnctypeForm,
-		FormID:            "login-form",
-		Username:          "svc-bot",
-		UsernameFieldID:   "user",
-		PasswordFieldID:   "pass",
-		SubmitControlID:   "submit-btn",
-		SuccessStatus:     []int{200},
-		SuccessElementID:  "logged-in-ok",
+		Label:            "portal-login",
+		LoginURL:         "https://login.trusted.example/signin",
+		ActionURL:        "https://login.trusted.example/session",
+		Method:           "POST",
+		Enctype:          BrowserLoginEnctypeForm,
+		FormID:           "login-form",
+		Username:         "svc-bot",
+		UsernameFieldID:  "user",
+		PasswordFieldID:  "pass",
+		SubmitControlID:  "submit-btn",
+		SuccessStatus:    []int{200},
+		SuccessElementID: "logged-in-ok",
 	}
 }
 
@@ -427,8 +428,14 @@ func TestBrowserLoginTemplateAndGrantValidation(t *testing.T) {
 		mod  func(*BrowserLoginTemplate)
 	}{
 		{"http_login", func(b *BrowserLoginTemplate) { b.LoginURL = "http://login.trusted.example/signin" }},
-		{"loopback", func(b *BrowserLoginTemplate) { b.LoginURL = "https://localhost/signin"; b.ActionURL = "https://localhost/session" }},
-		{"ip_literal", func(b *BrowserLoginTemplate) { b.LoginURL = "https://93.184.216.34/signin"; b.ActionURL = "https://93.184.216.34/session" }},
+		{"loopback", func(b *BrowserLoginTemplate) {
+			b.LoginURL = "https://localhost/signin"
+			b.ActionURL = "https://localhost/session"
+		}},
+		{"ip_literal", func(b *BrowserLoginTemplate) {
+			b.LoginURL = "https://93.184.216.34/signin"
+			b.ActionURL = "https://93.184.216.34/session"
+		}},
 		{"cross_origin_action", func(b *BrowserLoginTemplate) { b.ActionURL = "https://other.trusted.example/session" }},
 		{"get_method", func(b *BrowserLoginTemplate) { b.Method = "GET" }},
 		{"bad_enctype", func(b *BrowserLoginTemplate) { b.Enctype = "multipart/form-data" }},
@@ -437,6 +444,10 @@ func TestBrowserLoginTemplateAndGrantValidation(t *testing.T) {
 		{"missing_pass_id", func(b *BrowserLoginTemplate) { b.PasswordFieldID = ""; b.PasswordFieldName = "" }},
 		{"bad_tls_pin", func(b *BrowserLoginTemplate) { b.TLSPinSHA256 = "not-hex" }},
 		{"redirect_success_status", func(b *BrowserLoginTemplate) { b.SuccessStatus = []int{302} }},
+		{"username_non_ascii", func(b *BrowserLoginTemplate) { b.Username = "josé" }},
+		{"username_control", func(b *BrowserLoginTemplate) { b.Username = "user\nname" }},
+		{"username_del", func(b *BrowserLoginTemplate) { b.Username = "user\x7f" }},
+		{"username_too_long", func(b *BrowserLoginTemplate) { b.Username = strings.Repeat("x", 257) }},
 		{"query_in_login_url", func(b *BrowserLoginTemplate) { b.LoginURL = "https://login.trusted.example/signin?x=1" }},
 	}
 	for _, tc := range badTemplates {
@@ -447,6 +458,16 @@ func TestBrowserLoginTemplateAndGrantValidation(t *testing.T) {
 				t.Fatalf("%s: expected ErrInvalid, got %v", tc.name, err)
 			}
 		})
+	}
+	badUpdate := sampleBrowserTemplate()
+	badUpdate.Username = "josé"
+	if _, err := s.UpdateBrowserTemplate(tpl.ID, badUpdate); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("non-ASCII username update should fail: %v", err)
+	}
+	asciiBoundary := sampleBrowserTemplate()
+	asciiBoundary.Username = " " + strings.Repeat("x", 254) + "~"
+	if _, err := s.CreateBrowserTemplate(asciiBoundary); err != nil {
+		t.Fatalf("printable ASCII boundary username should succeed: %v", err)
 	}
 	// Reject class grants, non-password creds, mixed ops, and template fields on non-browser ops.
 	apiCred, err := s.Put("api-k", "api_key", syntheticSentinel(t), PutOptions{})
