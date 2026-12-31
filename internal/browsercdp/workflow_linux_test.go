@@ -406,3 +406,59 @@ func TestWorkflowResponseAndAggregateLimitsRealChromium(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowReadTimeoutAndCancellationRealChromium(t *testing.T) {
+	bin := findPatchedChromium(t)
+	const host = "login.trusted.example"
+	pki := buildTestPKI(t, host)
+	for _, tc := range []struct {
+		name       string
+		cancelRead bool
+	}{{"read_timeout", false}, {"cancel_during_read", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			readStarted := make(chan struct{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				switch r.URL.Path {
+				case "/signin":
+					_, _ = io.WriteString(w, standardLoginHTML("/session", "POST", ""))
+				case "/session":
+					posts.Add(1)
+					_, _ = io.WriteString(w, `<div id="ok-banner">Welcome</div>`)
+				case "/result":
+					if reads.Add(1) == 1 {
+						close(readStarted)
+					}
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					_, _ = io.WriteString(w, `<div id="state">ready</div>`)
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(15 * time.Second):
+					}
+				}
+			}))
+			if tc.cancelRead {
+				go func() {
+					select {
+					case <-readStarted:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			runner, prof := newRealRunner(t, bin, pki.nssDBDir)
+			tpl, wf := baseTemplate(host), workflowFixture(host)
+			runner.NavTimeout = 3 * time.Second
+			res, err := runner.RunRead(ctx, vault.BrowserRunRequest{Template: tpl, Workflow: &wf, ApprovedHost: host, ApprovedPort: "443", PinnedIP: net.ParseIP("93.184.216.34"), Password: makeSentinel(t), DialContext: dialServer(srv)}, func() error { return nil })
+			if err == nil || len(res.ReadFields) != 0 || posts.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("incomplete read not denied exactly once: post=%d read=%d err=%v", posts.Load(), reads.Load(), err)
+			}
+			assertProfileRootEmpty(t, prof)
+		})
+	}
+}
