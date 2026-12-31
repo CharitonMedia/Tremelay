@@ -442,10 +442,14 @@ func TestOrgRealOSIdentitiesEndToEnd(t *testing.T) {
 	_ = cmdA.Wait()
 
 	restoreTarget := filepath.Join(orgA.stagingDir, "revived.db")
-	bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath), "TREMELAY_PASSPHRASE=" + orgA.pass}
-	if out, err := runAs(brokerA, brokerA, bEnv, nil, tremelayBin,
-		"vault", "restore", "--input", staleBackup, "--path", restoreTarget, "--checkpoint-file", cpFile, "--witness", orgA.witnessPath); err == nil {
+	bEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Dir(orgA.vaultPath)}
+	out, err := runAsWithPipePass(brokerA, brokerA, bEnv, orgA.pass, tremelayBin,
+		"vault", "restore", "--input", staleBackup, "--path", restoreTarget, "--checkpoint-file", cpFile, "--witness", orgA.witnessPath)
+	if err == nil {
 		t.Fatalf("stale restore unexpectedly succeeded: %s", out)
+	}
+	if !strings.Contains(out, vault.ErrWitness.Error()) {
+		t.Fatalf("stale restore failed for unexpected reason: %v\n%s", err, out)
 	}
 
 	// Restart Org A broker and verify GM remains denied after restart.
@@ -575,10 +579,17 @@ func runOrgProbe(t *testing.T, probe string) {
 		if err != nil {
 			t.Fatalf("read list after GM removal: %v (%s)", err, stderr.String())
 		}
+		var foundRevoked bool
 		for _, e := range capabilityEntries(t, afterList) {
 			if e.Resource == "org-a:release" {
-				t.Fatalf("delegated grant still listed active on open agent session after GM removal: %q", afterList)
+				if e.Status != "revoked" {
+					t.Fatalf("delegated grant status = %q on open agent session after GM removal, want revoked: %q", e.Status, afterList)
+				}
+				foundRevoked = true
 			}
+		}
+		if !foundRevoked {
+			t.Fatalf("expected revoked entry for org-a:release after GM removal: %q", afterList)
 		}
 		_ = in.Close()
 		_ = cmd.Wait()
