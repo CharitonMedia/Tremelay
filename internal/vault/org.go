@@ -729,7 +729,7 @@ func validateOrgCustody(doc document, header fileHeader, events []auditEvent) er
 			return ErrCorrupt
 		}
 		normOps, _, err := normalizeOps(d.Operations)
-		if err != nil || !slices.Equal(normOps, d.Operations) || slices.Contains(normOps, OpBrowserFormLogin) {
+		if err != nil || !slices.Equal(normOps, d.Operations) || (slices.Contains(normOps, OpBrowserFormLogin) || slices.Contains(normOps, OpBrowserRead)) {
 			return ErrCorrupt
 		}
 		for _, aid := range d.AgentIDs {
@@ -1196,7 +1196,7 @@ func UnlockOrgForOwnerWithWitness(path, witnessPath string, ownerUID uint32, pas
 		sTmp := &Session{
 			path: path, file: fileIdentity(path), id: header.ID, dek: dek,
 			witness: absWitness, witnessRequired: true, header: header,
-			creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates,
+			creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates, browserWorkflows: doc.BrowserWorkflows,
 			audit: events, base: doc.AuditBase, detection: doc.Detection, denials: idx,
 			notices: noticeIndex(events), suspensions: suspensionFromAudit(events),
 			redactor: &Redactor{}, logger: logger, db: db, hpolicy: doc.HealthPolicy,
@@ -1223,7 +1223,7 @@ func UnlockOrgForOwnerWithWitness(path, witnessPath string, ownerUID uint32, pas
 	s := &Session{
 		path: path, file: fileIdentity(path), id: header.ID, dek: dek,
 		witness: absWitness, witnessRequired: true, header: header,
-		creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates,
+		creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates, browserWorkflows: doc.BrowserWorkflows,
 		audit: events, base: doc.AuditBase, detection: doc.Detection, denials: idx,
 		notices: noticeIndex(events), suspensions: suspensionFromAudit(events),
 		redactor: red, logger: logger, db: db, hpolicy: doc.HealthPolicy,
@@ -1347,6 +1347,14 @@ func migrateToOrgWithWitnessFault(path, witnessPath, orgName string, ownerUID, o
 	if err != nil {
 		return OrgStatus{}, err
 	}
+	if len(doc.BrowserWorkflows) != 0 {
+		return OrgStatus{}, ErrBrowserUnsupported
+	}
+	for _, g := range doc.Grants {
+		if slices.Contains(g.Operations, OpBrowserRead) {
+			return OrgStatus{}, ErrBrowserUnsupported
+		}
+	}
 	hasActiveGrant := false
 	for _, g := range doc.Grants {
 		if g.RevokedAt == nil && now.Before(g.ExpiresAt) {
@@ -1457,7 +1465,7 @@ func migrateToOrgWithWitnessFault(path, witnessPath, orgName string, ownerUID, o
 	s := &Session{
 		path: path, file: fileIdentity(path), id: header.ID,
 		dek: append([]byte(nil), dek...), witness: "", witnessRequired: true,
-		header: header, creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates,
+		header: header, creds: doc.Credentials, agents: doc.Agents, grants: doc.Grants, browserTemplates: doc.BrowserTemplates, browserWorkflows: doc.BrowserWorkflows,
 		audit: events, base: doc.AuditBase, detection: doc.Detection, denials: idx,
 		notices: noticeIndex(events), suspensions: suspensionFromAudit(events),
 		redactor: &Redactor{}, logger: logger, db: db, hpolicy: doc.HealthPolicy,
@@ -2064,7 +2072,7 @@ func (h *HumanPrincipal) CreateDelegation(spec OrgDelegationSpec) (OrgDelegation
 		}
 	}
 	ops, _, err := normalizeOps(spec.Operations)
-	if err != nil || slices.Contains(ops, OpBrowserFormLogin) {
+	if err != nil || (slices.Contains(ops, OpBrowserFormLogin) || slices.Contains(ops, OpBrowserRead)) {
 		return fail(spec.MemberID, ErrInvalid)
 	}
 	var agentIDs []string

@@ -309,6 +309,7 @@ type document struct {
 	// BrowserTemplates stores human-enrolled versioned login form templates
 	// (ADR 0040). Older binaries fail closed on unknown fields.
 	BrowserTemplates []BrowserLoginTemplate `json:"browser_templates,omitempty"`
+	BrowserWorkflows []BrowserWorkflow      `json:"browser_workflows,omitempty"`
 }
 
 // Session is an unlocked vault. Lock zeroes the master key and cached secrets.
@@ -316,17 +317,19 @@ type Session struct {
 	path string
 	// file identifies the file opened at path, so a later replacement of
 	// that path can be told from a transient read failure.
-	file             os.FileInfo
-	id               string
-	dek              []byte
-	witness          string
-	witnessRequired  bool
-	header           fileHeader
-	creds            []credential
-	agents           []agentRecord
-	grants           []grantRecord
-	browserTemplates []BrowserLoginTemplate
-	audit            []auditEvent
+	file               os.FileInfo
+	id                 string
+	dek                []byte
+	witness            string
+	witnessRequired    bool
+	header             fileHeader
+	creds              []credential
+	agents             []agentRecord
+	grants             []grantRecord
+	browserTemplates   []BrowserLoginTemplate
+	browserWorkflows   []BrowserWorkflow
+	browserReadEnabled bool
+	audit              []auditEvent
 	// base is the last archived audit row, nil until an archive. audit[0]
 	// follows it.
 	base     *auditBase
@@ -657,18 +660,18 @@ func Unlock(path string, passphrase []byte, logger *log.Logger) (*Session, error
 		creds:            doc.Credentials,
 		agents:           doc.Agents,
 		grants:           doc.Grants,
-		browserTemplates: doc.BrowserTemplates,
-		audit:            events,
-		base:             doc.AuditBase,
-		detection:        doc.Detection,
-		denials:          idx,
-		notices:          noticeIndex(events),
-		suspensions:      suspensionFromAudit(events),
-		redactor:         red,
-		logger:           logger,
-		db:               db,
-		hpolicy:          doc.HealthPolicy,
-		dekReloadPubKey:  append([]byte(nil), doc.DEKReloadPubKey...),
+		browserTemplates: doc.BrowserTemplates, browserWorkflows: doc.BrowserWorkflows,
+		audit:           events,
+		base:            doc.AuditBase,
+		detection:       doc.Detection,
+		denials:         idx,
+		notices:         noticeIndex(events),
+		suspensions:     suspensionFromAudit(events),
+		redactor:        red,
+		logger:          logger,
+		db:              db,
+		hpolicy:         doc.HealthPolicy,
+		dekReloadPubKey: append([]byte(nil), doc.DEKReloadPubKey...),
 	}
 	if err := s.persistEvent(actionUnlock, "", "", resultAllowed); err != nil {
 		s.Lock()
@@ -720,6 +723,8 @@ func (s *Session) lockLocked() {
 	s.agents = nil
 	s.grants = nil
 	s.browserTemplates = nil
+	s.browserWorkflows = nil
+	s.browserReadEnabled = false
 	s.browserRunner = nil
 	s.browserSem = nil
 	s.audit = nil
@@ -1127,6 +1132,7 @@ func (s *Session) reloadLocked() error {
 	s.grants = doc.Grants
 	s.org = cloneOrgCustody(doc.OrgCustody)
 	s.browserTemplates = doc.BrowserTemplates
+	s.browserWorkflows = doc.BrowserWorkflows
 	s.reconcileActiveDBLocked()
 	s.audit = events
 	s.base = doc.AuditBase
@@ -1377,14 +1383,14 @@ func (s *Session) commitBatchWrapInner(events []auditEvent, creds []credential, 
 }
 
 func (s *Session) commitBatchOrgInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, orgNext *orgCustodyState, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
-	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, orgNext, s.browserTemplates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, orgNext, s.browserTemplates, s.browserWorkflows, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
 }
 
 func (s *Session) commitBatchWrapTemplates(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, templates []BrowserLoginTemplate, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
-	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, s.org, templates, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
+	return s.commitBatchOrgTemplatesInner(events, creds, agents, grants, s.org, templates, s.browserWorkflows, withResp, policy, wrap, rot, cut, onFile, witnessHeld)
 }
 
-func (s *Session) commitBatchOrgTemplatesInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, orgNext *orgCustodyState, templates []BrowserLoginTemplate, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
+func (s *Session) commitBatchOrgTemplatesInner(events []auditEvent, creds []credential, agents []agentRecord, grants []grantRecord, orgNext *orgCustodyState, templates []BrowserLoginTemplate, workflows []BrowserWorkflow, withResp bool, policy *healthPolicy, wrap *passphraseWrap, rot *dekRotation, cut *auditBase, onFile func() bool, witnessHeld bool) error {
 	if s == nil || s.db == nil || len(s.dek) != keyLen {
 		return ErrUnauthenticated
 	}
@@ -1449,7 +1455,7 @@ func (s *Session) commitBatchOrgTemplatesInner(events []auditEvent, creds []cred
 		witnessReq = true
 	}
 	plain, err := json.Marshal(document{
-		Credentials: creds, Agents: agents, Grants: grants, BrowserTemplates: templates, Detection: det, HealthPolicy: pol,
+		Credentials: creds, Agents: agents, Grants: grants, BrowserTemplates: templates, BrowserWorkflows: workflows, Detection: det, HealthPolicy: pol,
 		DEKReloadPubKey: s.dekReloadPubKey, AuditBase: docBase, WitnessRequired: witnessReq,
 		OrgCustody: orgNext,
 	})
@@ -1640,6 +1646,7 @@ func (s *Session) commitBatchOrgTemplatesInner(events []auditEvent, creds []cred
 	s.agents = agents
 	s.grants = grants
 	s.browserTemplates = templates
+	s.browserWorkflows = workflows
 	s.reconcileActiveDBLocked()
 	s.detection = det
 	s.denials = nextDenials
@@ -1853,6 +1860,9 @@ func validateDocument(doc document) error {
 	if err := validateStored(doc.Credentials); err != nil {
 		return err
 	}
+	if err := validateWorkflowsStored(doc); err != nil {
+		return err
+	}
 	if err := validateBrowserTemplatesStored(doc.BrowserTemplates); err != nil {
 		return err
 	}
@@ -1967,4 +1977,8 @@ func unmarshalStrict(data []byte, v any) error {
 		return ErrCorrupt
 	}
 	return nil
+}
+
+func (s *Session) commitWorkflows(ev auditEvent, workflows []BrowserWorkflow) error {
+	return s.commitBatchOrgTemplatesInner([]auditEvent{ev}, s.creds, s.agents, s.grants, s.org, s.browserTemplates, workflows, true, nil, nil, nil, nil, nil, false)
 }

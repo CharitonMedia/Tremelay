@@ -100,7 +100,7 @@ Agent and grant commands manage capability authority. They do not retrieve raw s
   tremelay agent token issue --path PATH --agent ID --token-file PATH
   tremelay agent token rotate --path PATH --agent ID --token-file PATH
   tremelay agent token revoke --path PATH --agent ID
-  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID]
+  tremelay grant create --path PATH --agent ID (--credential ID | --class TYPE) --operation OP --resource SCOPE --expires RFC3339 [--ssh-user USER --ssh-host-key HEX] [--method M ... --inject STYLE [--inject-name NAME]] [--template ID | --workflow ID]
   tremelay grant revoke --path PATH --id ID
   tremelay browser template create|update|list|delete --path PATH ... [--witness PATH]
   tremelay capability list --path PATH --agent ID
@@ -1034,6 +1034,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 	inject := fs.String("inject", "", "http_broker credential placement: "+strings.Join(vault.InjectionStyles(), ", "))
 	injectName := fs.String("inject-name", "", "http_broker header name, basic user, or query parameter name")
 	templateID := fs.String("template", "", "browser_form_login enrolled template id")
+	workflowID := fs.String("workflow", "", "browser_read enrolled workflow ID")
 	var ops opsFlag
 	fs.Var(&ops, "operation", "permitted operation")
 	var methods opsFlag
@@ -1071,7 +1072,7 @@ func cmdGrantCreate(args []string, getenv func(string) string, stdin io.Reader, 
 			HTTPMethods:     methods,
 			HTTPInject:      *inject,
 			HTTPInjectName:  *injectName,
-			TemplateID:      *templateID,
+			TemplateID:      *templateID, WorkflowID: *workflowID,
 		})
 		if err != nil {
 			return err

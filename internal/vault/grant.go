@@ -39,7 +39,7 @@ const (
 
 // grantOperations is the closed set of capability operations. Secret retrieval
 // is not in the set.
-var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate, OpDBQuery, OpBrowserFormLogin}
+var grantOperations = []string{OpHTTPRequest, OpSign, OpHTTPBroker, OpOAuthBroker, OpLocalArtifactAttest, OpSSHUserAuth, OpTOTPGenerate, OpDBQuery, OpBrowserFormLogin, OpBrowserRead}
 
 // GrantOperations returns a copy of the operation allowlist.
 func GrantOperations() []string {
@@ -83,6 +83,8 @@ type GrantSpec struct {
 	// forbidden on every other operation. See ADR 0040.
 	TemplateID  string
 	TemplateRev uint64
+	WorkflowID  string
+	WorkflowRev uint64
 }
 
 // Grant is a persisted capability. It does not carry credential plaintext.
@@ -119,9 +121,12 @@ type Grant struct {
 	DBBindingDigest string
 	// TemplateID and TemplateRev are required for browser_form_login and
 	// forbidden on every other operation. See ADR 0040.
-	TemplateID  string
-	TemplateRev uint64
-	Authority   *GrantAuthority
+	TemplateID     string
+	TemplateRev    uint64
+	WorkflowID     string
+	WorkflowRev    uint64
+	BrowserCredGen uint64
+	Authority      *GrantAuthority
 }
 
 // GrantAuthority records organizational issuance provenance for a grant (ADR 0041).
@@ -164,8 +169,11 @@ type Capability struct {
 	DBBindingDigest string
 	// TemplateID and TemplateRev are required for browser_form_login and
 	// forbidden on every other operation. See ADR 0040.
-	TemplateID  string
-	TemplateRev uint64
+	TemplateID     string
+	TemplateRev    uint64
+	WorkflowID     string
+	WorkflowRev    uint64
+	BrowserCredGen uint64
 }
 
 type agentRecord struct {
@@ -218,6 +226,9 @@ type grantRecord struct {
 	DBBindingDigest string          `json:"db_binding_digest,omitempty"`
 	TemplateID      string          `json:"template_id,omitempty"`
 	TemplateRev     uint64          `json:"template_rev,omitempty"`
+	WorkflowID      string          `json:"workflow_id,omitempty"`
+	WorkflowRev     uint64          `json:"workflow_rev,omitempty"`
+	BrowserCredGen  uint64          `json:"browser_cred_gen,omitempty"`
 	Authority       *grantAuthority `json:"authority,omitempty"`
 }
 
@@ -280,7 +291,11 @@ func (b agentBinder) listCapabilities(agentID string) ([]Capability, error) {
 	if err := b.bound(agentID); err != nil {
 		return nil, err
 	}
-	return b.s.listCapabilities(agentID)
+	caps, err := b.s.listCapabilities(agentID)
+	if b.releaseCheck != nil {
+		caps = slices.DeleteFunc(caps, func(c Capability) bool { return slices.Contains(c.Operations, OpBrowserRead) })
+	}
+	return caps, err
 }
 
 func (b agentBinder) authorizeCapability(agentID, credentialID, operation, resource string) (string, error) {
@@ -866,6 +881,24 @@ func (s *Session) issueGrantLocked(spec GrantSpec, auth *grantAuthority) (Grant,
 	if err := dbGrantOK(ops, spec, credType); err != nil {
 		return deny(err)
 	}
+	var workflowRev, browserCredGen uint64
+	if slices.Contains(ops, OpBrowserRead) {
+		if s.org != nil {
+			return deny(ErrBrowserUnsupported)
+		}
+		w, ok := s.workflowByID(spec.WorkflowID)
+		if !ok || spec.WorkflowRev != 0 && spec.WorkflowRev != w.Revision || spec.TemplateID != "" && spec.TemplateID != w.TemplateID || spec.TemplateRev != 0 && spec.TemplateRev != w.TemplateRev {
+			return deny(ErrInvalid)
+		}
+		spec.TemplateID = w.TemplateID
+		spec.TemplateRev = w.TemplateRev
+		workflowRev = w.Revision
+		c, ok := s.credByID(spec.CredentialID)
+		if !ok {
+			return deny(ErrInvalid)
+		}
+		browserCredGen = c.Gen
+	}
 	templateRev, err := browserGrantOK(s, ops, spec, credType)
 	if err != nil {
 		return deny(err)
@@ -965,7 +998,7 @@ func (s *Session) issueGrantLocked(spec GrantSpec, auth *grantAuthority) (Grant,
 		DBBindingDigest: dbBindDigest,
 		Authority:       cloneGrantAuthority(auth),
 		TemplateID:      spec.TemplateID,
-		TemplateRev:     templateRev,
+		TemplateRev:     templateRev, WorkflowID: spec.WorkflowID, WorkflowRev: workflowRev, BrowserCredGen: browserCredGen,
 	}
 	if spec.CredentialID != "" {
 		rec.CredentialID = credID
@@ -1248,6 +1281,8 @@ func (s *Session) listCapabilities(agentID string) ([]Capability, error) {
 		return nil, ErrAgentNotFound
 	}
 	caps := capabilitiesForOrg(s.org, s.grants, agentID, now)
+	// Browser read is only exposed by the opaque handle protocol.
+	caps = slices.DeleteFunc(caps, func(c Capability) bool { return slices.Contains(c.Operations, OpBrowserRead) })
 	if err := s.finish(auditEvent{Action: actionCapList, Result: resultAllowed, AgentID: agentID}, nil); err != nil {
 		return nil, err
 	}
@@ -1274,6 +1309,10 @@ func (s *Session) authorizeCapability(agentID, credentialID, operation, resource
 	}
 	if cause == nil && operation == OpDBQuery {
 		partial, cause = s.screenDBCred(partial)
+	}
+	if cause == nil && operation == OpBrowserRead {
+		partial.Result = resultDeniedOperation
+		cause = ErrBrowserUnsupported
 	}
 	if cause == nil && operation == OpBrowserFormLogin {
 		partial, cause = s.screenBrowserLogin(partial)
@@ -1575,7 +1614,7 @@ func (g grantRecord) capability(now time.Time) Capability {
 		DBStatementRev:  g.DBStatementRev,
 		DBBindingDigest: g.DBBindingDigest,
 		TemplateID:      g.TemplateID,
-		TemplateRev:     g.TemplateRev,
+		TemplateRev:     g.TemplateRev, WorkflowID: g.WorkflowID, WorkflowRev: g.WorkflowRev, BrowserCredGen: g.BrowserCredGen,
 	}
 }
 
@@ -1620,7 +1659,7 @@ func (g grantRecord) public() Grant {
 		DBBindingDigest: g.DBBindingDigest,
 		Authority:       auth,
 		TemplateID:      g.TemplateID,
-		TemplateRev:     g.TemplateRev,
+		TemplateRev:     g.TemplateRev, WorkflowID: g.WorkflowID, WorkflowRev: g.WorkflowRev, BrowserCredGen: g.BrowserCredGen,
 	}
 }
 
@@ -1819,6 +1858,9 @@ func validateAgentsAndGrants(doc document) error {
 			return err
 		}
 		if err := validateDBGrant(g, credTypes); err != nil {
+			return err
+		}
+		if err := validateReadGrantStored(doc, g); err != nil {
 			return err
 		}
 		if err := validateBrowserGrant(g, credTypes, templates); err != nil {

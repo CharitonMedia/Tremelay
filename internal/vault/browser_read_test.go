@@ -1,0 +1,138 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+type stubReadRunner struct {
+	stubBrowserRunner
+	read      func(context.Context, BrowserRunRequest, func() error) (BrowserRunResult, error)
+	readCalls int
+}
+
+func (r *stubReadRunner) RunRead(ctx context.Context, req BrowserRunRequest, check func() error) (BrowserRunResult, error) {
+	r.readCalls++
+	if r.read != nil {
+		return r.read(ctx, req, check)
+	}
+	for i := 0; i < 4; i++ {
+		if err := check(); err != nil {
+			return BrowserRunResult{}, err
+		}
+	}
+	return BrowserRunResult{Outcome: BrowserOutcomeSubmitted, StatusCode: 200, ReadFields: map[string]any{"active": true, "tier": "Gold"}}, nil
+}
+func testReadWorkflow(t *testing.T, s *Session, tpl BrowserLoginTemplate) BrowserWorkflow {
+	t.Helper()
+	w, e := s.SaveBrowserWorkflow("", BrowserWorkflow{TemplateID: tpl.ID, TemplateRev: tpl.Revision, ResultURL: "https://login.trusted.example/result", Fields: []BrowserReadField{{Key: "active", ElementID: "active", Kind: "boolean"}, {Key: "tier", ElementID: "tier", Kind: "enum", Enum: []string{"Gold", "Silver"}}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	return w
+}
+func readHandle(t *testing.T, a *AgentCapability) ([32]byte, bool) {
+	t.Helper()
+	req, _ := encodeCapList()
+	raw, e := a.Exchange(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, e := decodeCapResponse(raw)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, entry := range v.entries {
+		if entry.operation == OpBrowserRead {
+			return entry.handle, true
+		}
+	}
+	return [32]byte{}, false
+}
+func TestBrowserReadHandleWitnessAndFinalRevocation(t *testing.T) {
+	s, path, pass, agent, cred, tpl, _, sentinel, _ := setupBrowserVault(t, true)
+	w := testReadWorkflow(t, s, tpl)
+	g, e := s.IssueGrant(GrantSpec{AgentID: agent.ID, CredentialID: cred.ID, Operations: []string{OpBrowserRead}, WorkflowID: w.ID, Resource: tpl.LoginURL, ExpiresAt: time.Now().Add(time.Hour)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	p, e := s.AuthenticateAgentToken(context.Background(), agent.Token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a, e := BindAgentCapability(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := &stubReadRunner{}
+	if e = s.SetBrowserRunner(r, 1); e != nil {
+		t.Fatal(e)
+	}
+	if _, ok := readHandle(t, a); ok {
+		t.Fatal("disabled read discovered")
+	}
+	if e = s.SetBrowserReadEnabled(true); e != nil {
+		t.Fatal(e)
+	}
+	h, ok := readHandle(t, a)
+	if !ok {
+		t.Fatal("read missing")
+	}
+	req, _ := encodeCapInvoke(h, nil)
+	raw, e := a.Exchange(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	result, e := decodeCapResponse(raw)
+	if e != nil || result.read == nil || result.read.Fields["active"] != true || result.read.Fields["tier"] != "Gold" || bytes.Contains(raw, sentinel) {
+		t.Fatalf("unexpected read result %v %v", result.code, e)
+	}
+	r.read = func(_ context.Context, _ BrowserRunRequest, check func() error) (BrowserRunResult, error) {
+		if e := check(); e != nil {
+			return BrowserRunResult{}, e
+		}
+		if e := s.RevokeGrant(g.ID); e != nil {
+			t.Fatal(e)
+		}
+		// Malicious/buggy runner reporting success after revocation must not return fields.
+		return BrowserRunResult{Outcome: BrowserOutcomeSubmitted, StatusCode: 200, ReadFields: map[string]any{"active": true, "tier": "Gold"}}, nil
+	}
+	raw, e = a.Exchange(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	result, e = decodeCapResponse(raw)
+	if e != nil || result.read != nil || result.code != capDeniedRevoked {
+		t.Fatalf("expected revoked, got %s %v", result.code, e)
+	}
+	witness := s.witness
+	s.Lock()
+	if _, _, e = VerifyAuditWithWitness(path, witness, pass); e != nil {
+		t.Fatal(e)
+	}
+}
+func TestBrowserReadWorkflowStrictValidation(t *testing.T) {
+	s, _, _, _, _, tpl, _, _, _ := setupBrowserVault(t, true)
+	w := testReadWorkflow(t, s, tpl)
+	if _, e := ParseBrowserWorkflowDefinition([]byte(`{"result_url":"https://login.trusted.example/result","unknown":true}`)); !errors.Is(e, ErrInvalid) {
+		t.Fatal("unknown key accepted")
+	}
+	for _, value := range []any{"true", 1, nil} {
+		if _, e := projectWorkflow(w, map[string]any{"active": value, "tier": "Gold"}, nil); e == nil {
+			t.Fatal("bad boolean accepted")
+		}
+	}
+	for _, value := range []any{"gold", " Gold", "Gold ", "other", 1, nil} {
+		if _, e := projectWorkflow(w, map[string]any{"active": true, "tier": value}, nil); e == nil {
+			t.Fatal("bad enum accepted")
+		}
+	}
+	w.Fields[0].Key = "tamper"
+	list, e := s.ListBrowserWorkflows()
+	if e != nil || len(list) != 1 || list[0].Fields[0].Key != "active" {
+		t.Fatal("mutable definition")
+	}
+}

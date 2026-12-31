@@ -420,7 +420,7 @@ func (e *MCPEndpoint) onTool(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	e.mu.Lock()
 	epoch := e.sshEpoch
 	e.mu.Unlock()
-	raw, err := e.cap.exchangeSSH(ctx, msg, epoch)
+	raw, err := e.cap.exchangeScoped(ctx, msg, epoch, e.remote)
 	// A required vault audit/storage failure cannot disappear behind a fixed
 	// JSON-RPC projection or a racing request cancellation.
 	if err != nil {
@@ -580,6 +580,9 @@ func projectCap(raw []byte, err error) (*mcp.CallToolResult, error) {
 	case capMethodInvoke:
 		if resp.dbResult != nil {
 			return toolValue(*resp.dbResult)
+		}
+		if resp.read != nil {
+			return toolValue(*resp.read)
 		}
 		if resp.browser != nil {
 			return toolValue(struct {
