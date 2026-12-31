@@ -470,14 +470,14 @@ func TestCustodyRejectsWritableBinaryAndWrongDigest(t *testing.T) {
 	}
 	uid := uint32(os.Geteuid())
 	// Wrong SHA-256 fails closed.
-	if err := verifyBinaryCustody(bin, strings.Repeat("0", 64), uid); err == nil {
+	if _, err := verifyBinaryCustody(bin, strings.Repeat("0", 64), uid); err == nil {
 		t.Fatal("expected digest mismatch refusal")
 	}
 	// Group/world-writable binary fails closed.
 	if err := os.Chmod(bin, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyBinaryCustody(bin, "", uid); err == nil {
+	if _, err := verifyBinaryCustody(bin, "", uid); err == nil {
 		t.Fatal("expected writable binary refusal")
 	}
 	// Profile root with wider mode than 0700 fails closed.
@@ -487,6 +487,55 @@ func TestCustodyRejectsWritableBinaryAndWrongDigest(t *testing.T) {
 	}
 	if err := verifyProfileRootCustody(prof, uid, uint32(os.Getegid())); err == nil {
 		t.Fatal("expected 0755 profile_root refusal")
+	}
+}
+
+func TestBinaryCustodyBindsTrustedResolvedPath(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "tremelay-binary-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	bin := filepath.Join(root, "approved-chrome")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Geteuid())
+	trustedLink := filepath.Join(root, "trusted-link")
+	if err := os.Symlink("approved-chrome", trustedLink); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := verifyBinaryCustody(trustedLink, "", uid)
+	if err != nil || resolved != bin {
+		t.Fatalf("trusted link did not bind to resolved executable: %q %v", resolved, err)
+	}
+	writable := filepath.Join(root, "untrusted")
+	if err := os.Mkdir(writable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(writable, "swappable-link")
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyBinaryCustody(link, "", uid); err == nil {
+		t.Fatal("untrusted configured link passed custody")
+	}
+	chain := filepath.Join(root, "indirect-link")
+	if err := os.Symlink(link, chain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyBinaryCustody(chain, "", uid); err == nil {
+		t.Fatal("trusted link through untrusted intermediate link passed custody")
+	}
+	dirLink := filepath.Join(root, "indirect-dir")
+	if err := os.Symlink(writable, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyBinaryCustody(filepath.Join(dirLink, "swappable-link"), "", uid); err == nil {
+		t.Fatal("untrusted configured ancestor passed custody")
 	}
 }
 

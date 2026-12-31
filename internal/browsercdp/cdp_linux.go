@@ -71,7 +71,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if uid == 0 || gid == 0 {
 		return nil, ErrCustody
 	}
-	if err := verifyBinaryCustody(cfg.Binary, cfg.BinarySHA256, uid); err != nil {
+	if _, err := verifyBinaryCustody(cfg.Binary, cfg.BinarySHA256, uid); err != nil {
 		return nil, fmt.Errorf("%w: binary", err)
 	}
 	if err := verifyProfileRootCustody(cfg.ProfileRoot, uid, gid); err != nil {
@@ -155,7 +155,8 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 		return vault.BrowserRunResult{}, vault.ErrBrowserUnsupported
 	}
 	// Re-verify binary and profile_root custody before every invocation.
-	if err := verifyBinaryCustody(r.cfg.Binary, r.cfg.BinarySHA256, r.brokerUID); err != nil {
+	verifiedBinary, err := verifyBinaryCustody(r.cfg.Binary, r.cfg.BinarySHA256, r.brokerUID)
+	if err != nil {
 		return vault.BrowserRunResult{AuditCode: "failed"}, vault.ErrBrowserUnsupported
 	}
 	if err := verifyProfileRootCustody(r.cfg.ProfileRoot, r.brokerUID, r.brokerGID); err != nil {
@@ -233,7 +234,6 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 
 	// Start independent broker-owned AF_UNIX egress CONNECT proxy outside netns.
 	egressSock := filepath.Join(profileDir, "e.sock")
-	var err error
 	proxy, err = startEgressProxy(
 		egressSock,
 		req.ApprovedHost,
@@ -276,7 +276,7 @@ func (r *Runner) RunLogin(ctx context.Context, req vault.BrowserRunRequest, reva
 	spec := netnsBridgeSpec{
 		Mode:       netnsModeExec,
 		EgressSock: egressSock,
-		Binary:     r.cfg.Binary,
+		Binary:     verifiedBinary,
 		Args:       chromeArgs,
 		Env:        chromeEnv,
 		TargetUID:  int(r.brokerUID),
@@ -1388,8 +1388,15 @@ func focusPinnedElement(ctx context.Context, cdp *cdpPipeClient, sid string, wor
 		if (!st || st.dirty || st.focusEscaped || document.activeElement !== st.%s || st.%s.form !== st.form) {
 			return false;
 		}
-		st.expectFocus = st.%s;
-		return true;
+		const el = st.%s;
+		st.expectFocus = el;
+		// Replace any prefilled input value without reading it or injecting
+		// credential bytes into script. The isolated-world native setter also
+		// supports email inputs, unlike setSelectionRange.
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, "");
+		return !st.dirty && !st.focusEscaped && el.isConnected && el.form === st.form &&
+			document.activeElement === el && el.value.length === 0 &&
+			st.visibleAndTopmost(el) && st.verifyOtherLengths(el);
 	})()`, slot, slot, slot)
 	if err := cdp.call(ctx, sid, "Runtime.evaluate", map[string]any{
 		"contextId":     worldID,
@@ -1961,48 +1968,68 @@ func verifyTrustedAncestors(path string, brokerUID uint32) error {
 	return nil
 }
 
-func verifyBinaryCustody(binPath, expectedSHA256 string, brokerUID uint32) error {
+func verifyBinaryCustody(binPath, expectedSHA256 string, brokerUID uint32) (string, error) {
 	if !validCanonicalPOSIXPath(binPath) {
-		return fmt.Errorf("%w: path", ErrCustody)
+		return "", fmt.Errorf("%w: path", ErrCustody)
 	}
-	resolved, err := filepath.EvalSymlinks(binPath)
-	if err != nil {
-		return fmt.Errorf("%w: symlink", ErrCustody)
+	// Each configured link and every link destination must reside in
+	// trusted, non-symlink directories. Resolve only after checking custody.
+	resolved := binPath
+	var fi os.FileInfo
+	for hops := 0; ; hops++ {
+		if hops >= 40 || !validCanonicalPOSIXPath(resolved) {
+			return "", fmt.Errorf("%w: symlink", ErrCustody)
+		}
+		if err := verifyTrustedAncestors(resolved, brokerUID); err != nil {
+			return "", fmt.Errorf("%w: ancestor", ErrCustody)
+		}
+		var err error
+		fi, err = os.Lstat(resolved)
+		if err != nil {
+			return "", fmt.Errorf("%w: type", ErrCustody)
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || (st.Uid != 0 && st.Uid != brokerUID) {
+			return "", fmt.Errorf("%w: owner", ErrCustody)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		target, err := os.Readlink(resolved)
+		if err != nil {
+			return "", fmt.Errorf("%w: symlink", ErrCustody)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(resolved), target)
+		}
+		resolved = filepath.Clean(target)
 	}
-	if err := verifyTrustedAncestors(resolved, brokerUID); err != nil {
-		return fmt.Errorf("%w: ancestor", ErrCustody)
-	}
-	fi, err := os.Lstat(resolved)
-	if err != nil || !fi.Mode().IsRegular() {
-		return fmt.Errorf("%w: type", ErrCustody)
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: type", ErrCustody)
 	}
 	if fi.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
-		return fmt.Errorf("%w: setid", ErrCustody)
+		return "", fmt.Errorf("%w: setid", ErrCustody)
 	}
 	perm := fi.Mode().Perm()
 	if perm&0o022 != 0 || perm&0o111 == 0 {
-		return fmt.Errorf("%w: mode", ErrCustody)
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || (st.Uid != 0 && st.Uid != brokerUID) {
-		return fmt.Errorf("%w: owner", ErrCustody)
+		return "", fmt.Errorf("%w: mode", ErrCustody)
 	}
 	if expectedSHA256 != "" {
 		f, err := os.Open(resolved)
 		if err != nil {
-			return fmt.Errorf("%w: open", ErrCustody)
+			return "", fmt.Errorf("%w: open", ErrCustody)
 		}
 		defer f.Close()
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
-			return fmt.Errorf("%w: read", ErrCustody)
+			return "", fmt.Errorf("%w: read", ErrCustody)
 		}
 		got := hex.EncodeToString(h.Sum(nil))
 		if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSHA256)) != 1 {
-			return fmt.Errorf("%w: digest", ErrCustody)
+			return "", fmt.Errorf("%w: digest", ErrCustody)
 		}
 	}
-	return nil
+	return resolved, nil
 }
 
 func verifyProfileRootCustody(rootPath string, brokerUID, brokerGID uint32) error {

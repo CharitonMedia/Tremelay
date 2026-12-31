@@ -339,6 +339,48 @@ func TestBrowserLoginHappyPathRealChromium(t *testing.T) {
 	assertProfileRootEmpty(t, profRoot)
 }
 
+func TestBrowserLoginReplacesPrefilledPinnedInputs(t *testing.T) {
+	bin := findPatchedChromium(t)
+	const host = "login.trusted.example"
+	pki := buildTestPKI(t, host)
+	for _, typ := range []string{"text", "email"} {
+		t.Run(typ, func(t *testing.T) {
+			sentinel := makeSentinel(t)
+			var posts atomic.Int32
+			var exact atomic.Bool
+			srv := startFixtureServer(t, pki.leafCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				if r.URL.Path == "/signin" {
+					html := standardLoginHTML("/session", "POST", "")
+					html = strings.Replace(html, `name="user" type="text"`, `name="user" type="`+typ+`" value="old@example.test"`, 1)
+					html = strings.Replace(html, `name="pass" type="password"`, `name="pass" type="password" value="old-fixture-value"`, 1)
+					html = strings.Replace(html, "</form>", `<input type="hidden" name="unchanged" value="fixture-marker"></form>`, 1)
+					_, _ = io.WriteString(w, html)
+					return
+				}
+				posts.Add(1)
+				_ = r.ParseForm()
+				exact.Store(r.FormValue("user") == "new@example.test" &&
+					r.FormValue("pass") == string(sentinel) &&
+					r.FormValue("unchanged") == "fixture-marker")
+				_, _ = io.WriteString(w, `<!doctype html><html><body><div id="ok-banner">Welcome</div></body></html>`)
+			}))
+			runner, profRoot := newRealRunner(t, bin, pki.nssDBDir)
+			tpl := baseTemplate(host)
+			tpl.Username = "new@example.test"
+			res, err := runner.RunLogin(context.Background(), vault.BrowserRunRequest{
+				Template: tpl, ApprovedHost: host, ApprovedPort: "443",
+				PinnedIP: net.ParseIP("93.184.216.34"), Password: sentinel,
+				DialContext: dialServer(srv),
+			}, func() error { return nil })
+			if err != nil || res.Outcome != vault.BrowserOutcomeSubmitted || posts.Load() != 1 || !exact.Load() {
+				t.Fatalf("prefilled form did not submit exact replacement values: err=%v outcome=%s posts=%d exact=%t", err, res.Outcome, posts.Load(), exact.Load())
+			}
+			assertProfileRootEmpty(t, profRoot)
+		})
+	}
+}
+
 func TestBrowserLoginPreWireRevalidationBlocksPost(t *testing.T) {
 	bin := findPatchedChromium(t)
 	const host = "login.trusted.example"
